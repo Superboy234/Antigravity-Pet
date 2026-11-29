@@ -1,0 +1,11 @@
+const fs=require('node:fs'),path=require('node:path'),{spawnSync}=require('node:child_process');
+const root=path.resolve(__dirname,'..'),data=path.resolve(root,'../../.work/qa/gemini-desktop-pet/smoke');
+const {initial,apply}=require('../dist/core');const s=initial(),cid='00000000-0000-4000-8000-000000000003';
+s.settings.systemNotifications=false;s.settings.x=100;s.settings.y=100;
+apply(s,{version:1,id:'offline-smoke',cid,at:Date.now(),event:'Stop',fullyIdle:true,source:'hook',title:'離線示範 · 通知卡片',public:'這是獨立測試資料，沒有連接或傳送 Gemini 訊息。'});
+fs.mkdirSync(data,{recursive:true});fs.writeFileSync(path.join(data,'state.json'),JSON.stringify(s));
+const exe=process.env.GEMINI_PET_ELECTRON;if(!exe||!fs.existsSync(exe))throw Error('請指定既有 GEMINI_PET_ELECTRON');
+const result=spawnSync(exe,[path.join(root,'dist/main.js'),'--smoke'],{cwd:root,windowsHide:false,timeout:20000,encoding:'utf8',env:{...process.env,GEMINI_PET_DATA:data,GEMINI_PET_TEST:'1'}});
+if(result.stdout)process.stdout.write(result.stdout);if(result.stderr)process.stderr.write(result.stderr);
+const report=path.join(data,'smoke-report.json');console.log(JSON.stringify({exit:result.status,error:result.error?.code,report:fs.existsSync(report)?report:null}));
+process.exitCode=result.status===0&&fs.existsSync(report)?0:1;

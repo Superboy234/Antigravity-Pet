@@ -1,0 +1,10 @@
+node_modules/
+dist/
+bridge-sdk/
+__pycache__/
+*.pyc
+*.log
+*.zip
+.env
+.work/
+.dev-data/

@@ -1,0 +1,7 @@
+const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const root=path.resolve(__dirname,'..'),work=path.resolve(root,'..');process.env.AGY_BRIDGE_DATA=path.join(work,'bridge-live-data');process.env.AGY_BRIDGE_PIPE_SCOPE='gemini-v3-live';const {BridgeClient}=require('../dist/client');const client=new BridgeClient();
+(async()=>{const file=path.join(work,'bridge-official-followup.json');if(fs.existsSync(file))throw Error('followup-already-attempted-no-retry');
+ const cid=JSON.parse(fs.readFileSync(path.join(work,'bridge-native-create-desktop.json'),'utf8')).result.cid;const metadata=await client.request('chat.inspect',{cid});if(metadata.status!=='confirmed'||metadata.value?.projectKind!=='outside'||!metadata.value.nativeSummaryPresent)throw Error('preflight-not-confirmed');
+ const report={at:new Date().toISOString(),cid,requestId:randomUUID(),attempted:true,marker:'PETV3_SAME_CID_OFFICIAL_FOLLOWUP_20261107'};fs.writeFileSync(file,JSON.stringify(report,null,2),{flag:'wx'});
+ const response=await client.request('chat.send',{cid,text:'Plain text follow-up validation in this same conversation. Do not use tools or modify files. Reply only PETV3_SAME_CID_OFFICIAL_FOLLOWUP_20261107.'},report.requestId);report.result={status:response.status,code:response.code,cid:response.value?.cid};fs.writeFileSync(file,JSON.stringify(report,null,2));console.log(JSON.stringify(report));
+})().catch(e=>{console.error(e.message);process.exitCode=1}).finally(()=>client.close());

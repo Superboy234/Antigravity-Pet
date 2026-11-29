@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "pet-actions": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp.js"
+      ]
+    }
+  }
+}

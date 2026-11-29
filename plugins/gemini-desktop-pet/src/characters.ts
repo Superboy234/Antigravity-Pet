@@ -1,0 +1,17 @@
+import fs from 'node:fs';import path from 'node:path';import {read,DATA,atomic} from './io';import {Character,validateCharacter} from './core';import {atlasImages} from './character-render';
+export interface CharacterPack{manifest:Character;imagePath:string;imagePaths:string[];}
+const ROOT=path.resolve(__dirname,'..');
+export function characterAssetPath(catalog:ReadonlyMap<string,CharacterPack>,url:URL){
+ const atlas=/^\/atlas\/(\d+)$/.exec(url.pathname);
+ const id=url.searchParams.get('character');
+ if(url.protocol!=='pet-asset:'||url.hostname!=='current'||!atlas||!id)return;
+ return catalog.get(id)?.imagePaths[Number(atlas[1])];
+}
+function pack(base:string,manifestPath=path.join(base,'character.json')):CharacterPack{const m=read<Character>(manifestPath,{} as Character);validateCharacter(m);const realBase=fs.realpathSync(base).toLowerCase()+path.sep;const imagePaths=atlasImages(m).map(image=>{const file=fs.realpathSync(path.resolve(base,image)),stat=fs.statSync(file);if(!file.toLowerCase().startsWith(realBase)||!stat.isFile()||stat.size>20*1024*1024)throw Error('角色資產超出目錄或過大');return file;});return {manifest:m,imagePath:imagePaths[0],imagePaths};}
+export function characters():CharacterPack[]{const built=pack(ROOT,path.join(ROOT,'assets/character.json'));const result=[built];const dir=path.join(DATA,'characters');if(fs.existsSync(dir))for(const name of fs.readdirSync(dir)){if(!/^[a-z0-9-]+$/.test(name))continue;try{const p=pack(path.join(dir,name));if(p.manifest.id!==built.manifest.id&&!result.some(x=>x.manifest.id===p.manifest.id))result.push(p);}catch{}}return result;}
+export function selectedCharacter():CharacterPack{const list=characters(),state=read<any>(path.join(DATA,'state.json'),{});return list.find(p=>p.manifest.id===state.settings?.character)??list[0];}
+export function importCharacter(file:string):CharacterPack{if(fs.statSync(file).size>131072)throw Error('角色 manifest 過大');const obj=read<any>(file,{});const base=path.dirname(file);
+  let manifest:Character=obj;
+  if(obj.version===1&&obj.layout&&obj.states){const actions:Character['actions']={};for(const [id,frames] of Object.entries(obj.states))actions[id]={frames:frames as number[],fps:Math.min(30,obj.animation?.fps||5),loop:true};manifest={apiVersion:1,id:'imported-'+Date.now(),name:'匯入姿態角色',image:'assets/atlas.png',columns:obj.layout.columns,rows:obj.layout.rows,cellWidth:obj.layout.cell[0],cellHeight:obj.layout.cell[1],anchor:[.5,1],hitbox:[0,0,1,1],fallback:'idle',actions};const src=path.resolve(base,obj.image||'atlas.png');const dest=path.join(DATA,'characters',manifest.id);fs.mkdirSync(path.join(dest,'assets'),{recursive:true});if(!fs.realpathSync(src).toLowerCase().startsWith(fs.realpathSync(base).toLowerCase()+path.sep)||fs.statSync(src).size>20*1024*1024)throw Error('舊角色資產不合法');fs.copyFileSync(src,path.join(dest,'assets/atlas.png'));validateCharacter(manifest);atomic(path.join(dest,'character.json'),manifest);return pack(dest);}
+  validateCharacter(manifest);const input=pack(base,file);const dest=path.join(DATA,'characters',manifest.id);if(fs.existsSync(dest)||manifest.id==='gemini-purple')throw Error('相同角色 ID 已存在；請使用新 ID，未覆寫');const images=atlasImages(manifest);for(let i=0;i<images.length;i++){const target=path.join(dest,images[i]);fs.mkdirSync(path.dirname(target),{recursive:true});fs.copyFileSync(input.imagePaths[i],target);}atomic(path.join(dest,'character.json'),manifest);return pack(dest);
+}

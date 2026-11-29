@@ -1,0 +1,37 @@
+{
+  "name": "gemini-desktop-pet",
+  "version": "0.3.24",
+  "private": true,
+  "description": "Versioned Antigravity desktop companion",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node scripts/sync-bridge-sdk.cjs && tsc && node scripts/build-renderer.cjs && node scripts/build.cjs",
+    "check": "tsc --noEmit && node scripts/build-renderer.cjs --check",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "start": "node scripts/develop.cjs",
+    "diagnose": "node dist/manage.js diagnose",
+    "validate": "node dist/manage.js validate",
+    "install:plugin": "node dist/manage.js install",
+    "rollback": "node dist/manage.js rollback",
+    "replay": "node dist/replay.js",
+    "smoke": "npm run build && node scripts/smoke.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "electron": "45.2.3",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "dependencies": {
+    "@radix-ui/react-dropdown-menu": "2.2.1",
+    "@radix-ui/react-switch": "1.4.1",
+    "@radix-ui/react-tabs": "1.2.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "command": "node",
+  "args": [],
+  "restart_policy": "on-failure",
+  "display_name": "Gemini Desktop Pet"
+}

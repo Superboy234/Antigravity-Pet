@@ -1,0 +1,1 @@
+{"$schema":"https://antigravity.google/schemas/v1/plugin.json","name":"gemini-desktop-pet","displayName":"Gemini Desktop Pet","version":"0.3.24","description":"Electron desktop companion with public activity, animated characters and safe follow-up.","logo":"assets/preview.png","suggestedPrompts":["使用桌寵查看 Gemini 工作；只顯示公開進度，透過角色動作工具播放宣告的動作。"]}

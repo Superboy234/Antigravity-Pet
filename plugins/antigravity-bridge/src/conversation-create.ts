@@ -1,0 +1,35 @@
+import type {RpcClient} from './context';
+import {conversationRoute, localWorkspaceUris, OUTSIDE_PROJECT, sameLocalWorkspaces} from './projects';
+
+export function startConversation(rpc: RpcClient, cid: string, model: number, projectId?: string) {
+  return rpc.call('StartCascade', {
+    cascadeId: cid, source: 21, workspaceUris: [], overrideWorkspaceUris: [], requestedModel: model,
+    projectEnvConfig: {projectId: projectId ?? OUTSIDE_PROJECT, defaultProjectEnvironment: {}},
+  }, 40000);
+}
+
+export async function verifyCreatedRoute(rpc: RpcClient, cid: string, nativeEnvUris: unknown, projectId?: string,
+  expectedUris?: readonly string[]) {
+  const route = await conversationRoute(rpc, cid).catch(() => undefined);
+  if (!route || route.projectId !== projectId) return {code: 'created-project-unconfirmed'} as const;
+  const envUris = localWorkspaceUris(nativeEnvUris);
+  const workspaceUris = route.workspaceUris.length ? route.workspaceUris : envUris;
+  const invalidEnv = nativeEnvUris !== undefined && (!Array.isArray(nativeEnvUris) ||
+    nativeEnvUris.some(uri => typeof uri !== 'string' || !envUris.includes(uri)));
+  if (route.invalidWorkspace || invalidEnv || expectedUris && (!sameLocalWorkspaces(workspaceUris, expectedUris) ||
+      envUris.length > 0 && !sameLocalWorkspaces(envUris, expectedUris)) ||
+      !projectId && (route.hasWorkspace || envUris.length > 0)) return {code: 'created-workspace-unconfirmed'} as const;
+  return {workspaceUris};
+}
+
+export async function registerConversation(rpc: RpcClient, cid: string, text: string, workspaceUris: string[], projectId?: string) {
+  const createdTime = new Date().toISOString();
+  // The sidebar entry comes from the native summary. Merge recency into existing annotations.
+  await rpc.call('JetboxWriteSummary', {cascadeId: cid, summary: {
+    summary: text.replace(/\s+/g, ' ').slice(0, 120) || 'New conversation',
+    workspaces: workspaceUris.map(uri => ({workspaceFolderAbsoluteUri: uri})),
+    lastUserInputTime: createdTime, createdTime, cloud: false,
+    trajectoryMetadata: {projectId: projectId ?? OUTSIDE_PROJECT, workspaceUris},
+  }});
+  await rpc.call('UpdateConversationAnnotations', {cascadeIds: [cid], annotations: {lastUserViewTime: createdTime}, mergeAnnotations: true});
+}

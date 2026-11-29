@@ -1,0 +1,11 @@
+const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
+const root=path.resolve(__dirname,'..'),scratch=path.resolve(root,'../../.work/qa/gemini-desktop-pet'); fs.mkdirSync(scratch,{recursive:true});
+const data=fs.mkdtempSync(path.join(scratch,'resource-')),exe=process.env.GEMINI_PET_ELECTRON;
+if(!exe||!fs.existsSync(exe))throw Error('GEMINI_PET_ELECTRON required');
+const plugin=process.env.GEMINI_PET_PROFILE_PLUGIN?path.resolve(process.env.GEMINI_PET_PROFILE_PLUGIN):root;
+if(require(path.join(plugin,'plugin.json')).name!=='gemini-desktop-pet')throw Error('Gemini Pet package required');
+const {initial}=require(path.join(plugin,'dist/core.js')),state=initial();state.settings.idleActions=false;state.settings.systemNotifications=false;state.settings.visible=true;state.settings.x=100;state.settings.y=100;fs.writeFileSync(path.join(data,'state.json'),JSON.stringify(state));
+const child=spawn(exe,[path.join(plugin,'dist/main.js'),'--resource-profile'],{cwd:plugin,windowsHide:false,stdio:'inherit',env:{...process.env,GEMINI_PET_TEST:'1',GEMINI_PET_DATA:data,AGY_BRIDGE_DATA:'',AGY_BRIDGE_PIPE_SCOPE:'profile-'+require('node:crypto').randomUUID()}});
+console.log(JSON.stringify({scope:'isolated-own-app-only',plugin,data}));
+const timeout=setTimeout(()=>{fs.mkdirSync(path.join(data,'inbox'),{recursive:true});fs.writeFileSync(path.join(data,'inbox/profile-timeout.json'),JSON.stringify({event:'quit'}));process.exitCode=1;},30000+5*(Number(process.env.GEMINI_PET_PROFILE_SECONDS)||12)*1000);
+child.on('exit',code=>{clearTimeout(timeout);const report=path.join(data,'resource-profile.json');console.log(JSON.stringify({exit:code,report:fs.existsSync(report)?report:null}));process.exitCode=code===0&&fs.existsSync(report)?0:1;});

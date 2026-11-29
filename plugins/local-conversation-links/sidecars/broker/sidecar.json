@@ -1,0 +1,6 @@
+{
+  "command": "python",
+  "args": [],
+  "restart_policy": "on-failure",
+  "display_name": "Local Conversation Links"
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "local-conversation-links",
+  "displayName": "Local Conversation Links",
+  "version": "0.3.10",
+  "logo": "assets/logo.svg",
+  "description": "Compatibility entry for agy-local URIs; navigation delegates to antigravity-bridge.",
+  "suggestedPrompts": [
+    "產生目前對話的 agy-local 深鏈結。"
+  ]
+}
