@@ -9,6 +9,7 @@
 **Windows desktop pet, AI companion, and local `agy-local://` deep-link plugin suite for Google Antigravity.**
 
 [![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)](plugins/antigravity-bridge/package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](plugins/gemini-desktop-pet/package.json)
@@ -155,4 +156,4 @@ No. `agy-local://` links are strictly local deep links for your own Windows mach
 
 ## License
 
-No repository-level `LICENSE` file is currently included. Bundled third-party runtimes (Node.js, Electron, Python) in the release ZIP carry their respective licenses inside the package `runtime` directory.
+This project is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Superboy234`). Bundled third-party runtimes (Node.js, Electron, Python) in the release ZIP carry their respective licenses inside the package `runtime` directory.

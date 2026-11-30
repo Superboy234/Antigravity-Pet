@@ -9,6 +9,7 @@
 **專為 Windows 上 Google Antigravity 打造的桌面寵物、AI 陪伴互動與 `agy-local://` 本機對話深鏈結插件套件。**
 
 [![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)](plugins/antigravity-bridge/package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](plugins/gemini-desktop-pet/package.json)
@@ -156,4 +157,4 @@ python -m unittest discover -s plugins/local-conversation-links/tests -v
 
 ## 授權資訊
 
-本倉庫目前尚未包含根目錄 `LICENSE` 檔案；Release 預建安裝包內含的 Node.js、Electron 與 Python 執行環境，其第三方授權文件皆置於安裝包的 `runtime` 目錄中。
+本專案以 [MIT License](LICENSE) 授權釋出（`Copyright (c) 2026 Superboy234`）。Release 預建安裝包內含的 Node.js、Electron 與 Python 執行環境，其第三方授權文件皆置於安裝包的 `runtime` 目錄中。
