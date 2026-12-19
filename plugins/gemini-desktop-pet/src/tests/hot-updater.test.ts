@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {
+ DEFAULT_SOURCE_DIR,
+ REQUIRED_SOURCE_FILES,
+ checkUpdate,
+ computeBuildHash,
+ countPendingReceipts,
+ hasRollbackBackup,
+ isManagedRelativePath,
+ isProtectedPath,
+ readUpdaterPrefs,
+ rollbackFromBackup,
+ syncFromSource,
+ writeUpdaterPrefs,
+} from '../hot-updater';
+import {createTestDirectory} from './scratch';
+
+function writeTree(root:string,files:Record<string,string>){
+ for(const [rel,content] of Object.entries(files)){
+  const abs=path.join(root,rel);
+  fs.mkdirSync(path.dirname(abs),{recursive:true});
+  fs.writeFileSync(abs,content,'utf8');
+ }
+}
+
+function makeBasePluginFiles(tag:string):Record<string,string>{
+ return {
+  'plugin.json':JSON.stringify({id:'gemini-desktop-pet',version:'0.3.25',tag}),
+  'package.json':JSON.stringify({name:'gemini-desktop-pet',version:'0.3.25'}),
+  'dist/main.js':`// main ${tag}`,
+  'dist/host.js':`// host ${tag}`,
+  'dist/renderer.js':`// renderer ${tag}`,
+  'dist/preload.js':`// preload ${tag}`,
+  'ui/style.css':`/* style ${tag} */`,
+  'ui/antigravity-settings-pane.js':`// pane ${tag}`,
+  'src/sample.ts':`export const tag=${JSON.stringify(tag)};`,
+ };
+}
+
+test('computeBuildHash is deterministic and ignores protected directories/files',()=>{
+ const dir=createTestDirectory();
+ writeTree(dir,{
+  ...makeBasePluginFiles('v1'),
+  'sidecars/companion/sidecar.json':'{"node":"installed-node"}',
+  'mcp_config.json':'{"mcp":"installed-mcp"}',
+  'node_modules/pkg/index.js':'module.exports=1;',
+  'data/state.json':'{"schemaVersion":3}',
+ });
+ const h1=computeBuildHash(dir);
+ assert.match(h1,/^[0-9a-f]{12}$/);
+ // Modifying protected files must not affect buildHash.
+ writeTree(dir,{
+  'sidecars/companion/sidecar.json':'{"node":"changed-node"}',
+  'mcp_config.json':'{"mcp":"changed-mcp"}',
+  'node_modules/pkg/index.js':'module.exports=2;',
+  'data/state.json':'{"schemaVersion":3,"x":1}',
+ });
+ assert.equal(computeBuildHash(dir),h1);
+ // Modifying a managed file changes buildHash.
+ writeTree(dir,{'ui/style.css':'/* updated */'});
+ assert.notEqual(computeBuildHash(dir),h1);
+
+ assert.equal(isProtectedPath('sidecars/companion/sidecar.json'),true);
+ assert.equal(isProtectedPath('mcp_config.json'),true);
+ assert.equal(isProtectedPath('../escape.js'),true);
+ assert.equal(isProtectedPath('node_modules/x.js'),true);
+ assert.equal(isProtectedPath('data/state.json'),true);
+ assert.equal(isManagedRelativePath('sidecars/companion/sidecar.json'),false);
+ assert.equal(isManagedRelativePath('mcp_config.json'),false);
+ assert.equal(isManagedRelativePath('dist/main.js'),true);
+ assert.equal(isManagedRelativePath('ui/antigravity-settings-pane.js'),true);
+ assert.equal(isManagedRelativePath('plugin.json'),true);
+ assert.equal(isManagedRelativePath('assets/app-avatar.png'),true);
+ assert.equal(isManagedRelativePath('assets/app-avatar-64.png'),true);
+ assert.equal(isManagedRelativePath('assets/app-icon.ico'),true);
+ assert.equal(isManagedRelativePath('platform/win/dcomp-underlay.cs'),true);
+ assert.equal(isManagedRelativePath('platform/win/dcomp-underlay.exe'),true);
+ assert.equal(isManagedRelativePath('assets/preview.png'),false);
+});
+
+test('checkUpdate validates required built files and reports exact changedFiles',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));
+ // Missing required files should fail.
+ writeTree(source,{'plugin.json':'{"version":"0.3.25"}'});
+ const bad=checkUpdate(installed,source);
+ assert.equal(bad.ok,false);
+ assert.ok(bad.error&&bad.error.includes('dist/main.js'));
+ assert.equal(REQUIRED_SOURCE_FILES.length,7);
+
+ // Identical source reports no changes.
+ writeTree(source,makeBasePluginFiles('v1'));
+ const same=checkUpdate(installed,source);
+ assert.equal(same.ok,true);
+ assert.equal(same.hasChanges,false);
+ assert.deepEqual(same.changedFiles,[]);
+ assert.equal(same.installedHash,same.sourceHash);
+
+ // Differing files are reported sorted.
+ writeTree(source,{'ui/style.css':'/* v2 */','dist/new-mod.js':'// added'});
+ const diff=checkUpdate(installed,source);
+ assert.equal(diff.ok,true);
+ assert.equal(diff.hasChanges,true);
+ assert.deepEqual(diff.changedFiles,['dist/new-mod.js','ui/style.css']);
+});
+
+test('syncFromSource and rollbackFromBackup strictly preserve sidecar.json and mcp_config.json',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const installedSidecar='{"command":"C:\\\\installed\\\\node.exe","protected":true}';
+ const installedMcp='{"server":"installed-only"}';
+ writeTree(installed,{
+  ...makeBasePluginFiles('v1'),
+  'assets/app-avatar.png':'avatar-v1',
+  'assets/app-avatar-64.png':'avatar64-v1',
+  'assets/app-icon.ico':'ico-v1',
+  'platform/win/dcomp-underlay.cs':'// cs v1',
+  'platform/win/dcomp-underlay.exe':'exe-v1',
+  'dist/obsolete.js':'// old file to prune',
+  'sidecars/companion/sidecar.json':installedSidecar,
+  'mcp_config.json':installedMcp,
+ });
+ writeTree(source,{
+  ...makeBasePluginFiles('v2'),
+  'assets/app-avatar.png':'avatar-v2',
+  'assets/app-avatar-64.png':'avatar64-v2',
+  'assets/app-icon.ico':'ico-v2',
+  'platform/win/dcomp-underlay.cs':'// cs v2',
+  'platform/win/dcomp-underlay.exe':'exe-v2',
+  'dist/added.js':'// brand new',
+  // Even if source contains different sidecar/mcp templates, they must NEVER overwrite installed!
+  'sidecars/companion/sidecar.json':'{"command":"WRONG-TEMPLATE"}',
+  'mcp_config.json':'{"server":"WRONG-TEMPLATE"}',
+ });
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(hasRollbackBackup(dataDir),false);
+
+ // Self-sync must be rejected.
+ const selfSync=syncFromSource(installed,installed,dataDir);
+ assert.equal(selfSync.ok,false);
+
+ // Sync v1 -> v2.
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.ok,true);
+ assert.equal(synced.previousHash,v1Hash);
+ assert.equal(synced.newHash,computeBuildHash(source));
+ assert.equal(hasRollbackBackup(dataDir),true);
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+ assert.equal(fs.existsSync(path.join(installed,'dist/added.js')),true);
+ assert.equal(fs.existsSync(path.join(installed,'dist/obsolete.js')),false);
+ assert.equal(fs.readFileSync(path.join(installed,'assets/app-icon.ico'),'utf8'),'ico-v2');
+ assert.equal(fs.readFileSync(path.join(installed,'platform/win/dcomp-underlay.exe'),'utf8'),'exe-v2');
+ // Protected files remained 100% untouched.
+ assert.equal(fs.readFileSync(path.join(installed,'sidecars/companion/sidecar.json'),'utf8'),installedSidecar);
+ assert.equal(fs.readFileSync(path.join(installed,'mcp_config.json'),'utf8'),installedMcp);
+
+ // Rollback v2 -> v1.
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(computeBuildHash(installed),v1Hash);
+ assert.equal(fs.existsSync(path.join(installed,'dist/added.js')),false);
+ assert.equal(fs.existsSync(path.join(installed,'dist/obsolete.js')),true);
+ assert.equal(fs.readFileSync(path.join(installed,'assets/app-icon.ico'),'utf8'),'ico-v1');
+ assert.equal(fs.readFileSync(path.join(installed,'platform/win/dcomp-underlay.exe'),'utf8'),'exe-v1');
+ assert.equal(fs.readFileSync(path.join(installed,'sidecars/companion/sidecar.json'),'utf8'),installedSidecar);
+ assert.equal(fs.readFileSync(path.join(installed,'mcp_config.json'),'utf8'),installedMcp);
+});
+
+test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
+ assert.equal(DEFAULT_SOURCE_DIR,path.join(os.homedir(),'Documents','Projects','Gemini Pet','plugins','gemini-desktop-pet'));
+ const dataDir=createTestDirectory();
+ assert.equal(countPendingReceipts(dataDir),0);
+ fs.writeFileSync(path.join(dataDir,'chat-receipts.json'),JSON.stringify([
+  {operationId:'a',status:'confirmed',phase:'finished',code:'ok',at:1},
+  {operationId:'b',status:'pending',phase:'sending',code:'awaiting-receipt',at:2},
+  {operationId:'c',status:'pending',phase:'sending',code:'awaiting-receipt',at:3,dismissed:true},
+  {operationId:'d',status:'unknown',phase:'sending',code:'unknown',at:4},
+  {operationId:'e',status:'pending',phase:'intent',code:'awaiting-receipt',at:5},
+ ]),'utf8');
+ assert.equal(countPendingReceipts(dataDir),2);
+
+ writeUpdaterPrefs(dataDir,{sourceDir:'  C:\\example\\source  '});
+ assert.deepEqual(readUpdaterPrefs(dataDir),{sourceDir:'C:\\example\\source'});
+});
+
+test('host.js enforces pending receipt guard, supports hotRestart, and auto-rolls back crashing hotUpdate',{
+ timeout:30000,
+},async()=>{
+ const pluginDir=createTestDirectory();
+ const sourceGood=createTestDirectory();
+ const sourceBad=createTestDirectory();
+ const dataDir=createTestDirectory();
+ fs.mkdirSync(path.join(dataDir,'inbox'),{recursive:true});
+ const distDir=path.join(pluginDir,'dist');
+ fs.mkdirSync(distDir,{recursive:true});
+
+ // Copy real compiled host.js, io.js, hot-updater.js into temp pluginDir.
+ for(const file of ['host.js','io.js','hot-updater.js']){
+  fs.copyFileSync(path.join(__dirname,'..',file),path.join(distDir,file));
+ }
+
+ const mockMainGood=`
+  const fs=require('node:fs'),path=require('node:path');
+  const data=process.env.GEMINI_PET_DATA,host=Number(process.env.GEMINI_PET_HOST_PID);
+  const inbox=path.join(data,'inbox'),resDir=path.join(data,'command-results');
+  fs.mkdirSync(inbox,{recursive:true});fs.mkdirSync(resDir,{recursive:true});
+  fs.writeFileSync(path.join(data,'runtime.json'),JSON.stringify({pid:process.pid,started:Date.now(),version:'0.3.25'}));
+  fs.writeFileSync(path.join(data,'ui-state.json'),JSON.stringify({version:'0.3.25',pid:process.pid,bootId:process.env.GEMINI_PET_BOOT_ID||'',glassEngine:'dcomp',glassTransparency:84,tag:'GOOD'}));
+  setInterval(()=>{
+   for(const name of fs.readdirSync(inbox).filter(v=>v.endsWith('.json'))){
+    const file=path.join(inbox,name);
+    let e;try{e=JSON.parse(fs.readFileSync(file,'utf8'));fs.unlinkSync(file);}catch{continue;}
+    if(e.event==='quit'&&e.pid===process.pid&&e.hostPid===host){process.exit(0);}
+    if(e.op==='configure'&&e.id){
+     fs.writeFileSync(path.join(resDir,e.id+'.json'),JSON.stringify({id:e.id,ok:true,result:{saved:true,glassTransparency:e.payload.glassTransparency},at:Date.now()}));
+    }
+   }
+  },25);
+ `;
+ const mockMainBad=`process.exit(42);`;
+
+ // Mock cdp-settings-bridge.js exercises SettingsBridgeHost methods and writes a report file!
+ const reportFile=path.join(dataDir,'bridge-report.json');
+ const startedLock=path.join(dataDir,'bridge-started.lock');
+ const reloadLog=path.join(dataDir,'bridge-reloads.txt');
+ const mockBridge=`
+  const fs=require('node:fs'),path=require('node:path');
+  exports.startSettingsBridge=function(host){
+   fs.appendFileSync(${JSON.stringify(reloadLog)},'start\\n');
+   const lockPath=${JSON.stringify(startedLock)};
+   const reportPath=${JSON.stringify(reportFile)};
+   if(!fs.existsSync(lockPath)){
+    fs.writeFileSync(lockPath,'1');
+    (async()=>{
+     const waitReady=async()=>{
+      for(let i=0;i<80;i++){
+       const s=await host.getState();
+       if(s.running && s.uiState && s.uiState.tag==='GOOD')return s;
+       await new Promise(r=>setTimeout(r,40));
+      }
+      throw Error('mock main did not become ready');
+     };
+     try{
+      const initial=await waitReady();
+      // Exercise DATA/host-control channel (used by Tray and standalone settings window).
+      const ctlDir=path.join(initial.dataDir,'host-control');
+      const ctlResDir=path.join(initial.dataDir,'host-control-results');
+      fs.mkdirSync(ctlDir,{recursive:true});
+      const ctlId='ctl-status-1';
+      fs.writeFileSync(path.join(ctlDir,ctlId+'.json'),JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
+      let hostControlStatus=null;
+      for(let i=0;i<80;i++){
+       const f=path.join(ctlResDir,ctlId+'.json');
+       if(fs.existsSync(f)){hostControlStatus=JSON.parse(fs.readFileSync(f,'utf8'));break;}
+       await new Promise(r=>setTimeout(r,40));
+      }
+      const cmd=await host.sendCommand('configure',{glassTransparency:72});
+      // Inject pending receipt and confirm hotRestart blocks without force.
+      fs.writeFileSync(path.join(initial.dataDir,'chat-receipts.json'),JSON.stringify([{operationId:'op1',status:'pending',phase:'sending',code:'awaiting',at:Date.now()}]));
+      const blocked=await host.hotRestart();
+      const forcedRestart=await host.hotRestart({force:true});
+      await new Promise(r=>setTimeout(r,250));
+      // Clear pending receipts then test crashing hotUpdate -> auto rollback!
+      fs.writeFileSync(path.join(initial.dataDir,'chat-receipts.json'),'[]');
+      const crashedUpdate=await host.hotUpdate({sourceDir:${JSON.stringify(sourceBad)},force:true});
+      await new Promise(r=>setTimeout(r,250));
+      const afterRollback=await host.getState();
+      fs.writeFileSync(reportPath,JSON.stringify({ok:true,initial,hostControlStatus,cmd,blocked,forcedRestart,crashedUpdate,afterRollback},null,2));
+     }catch(err){
+      fs.writeFileSync(reportPath,JSON.stringify({ok:false,error:err.message,stack:err.stack},null,2));
+     }
+    })();
+   }
+   return {async stop(){},async reinjectAll(){}};
+  };
+ `;
+
+ const protectedSidecar='{"keep":"sidecar-intact"}';
+ const protectedMcp='{"keep":"mcp-intact"}';
+ writeTree(pluginDir,{
+  'plugin.json':JSON.stringify({id:'gemini-desktop-pet',version:'0.3.25'}),
+  'package.json':JSON.stringify({name:'gemini-desktop-pet',version:'0.3.25'}),
+  'dist/main.js':mockMainGood,
+  'dist/renderer.js':'// renderer',
+  'dist/preload.js':'// preload',
+  'dist/cdp-settings-bridge.js':mockBridge,
+  'ui/style.css':'/* css */',
+  'ui/antigravity-settings-pane.js':'// pane',
+  'assets/app-avatar-64.png':'PNG_SAMPLE_AVATAR',
+  'sidecars/companion/sidecar.json':protectedSidecar,
+  'mcp_config.json':protectedMcp,
+ });
+ // Build sourceBad with crashing main.js and hostile sidecar/mcp templates.
+ writeTree(sourceBad,{
+  'plugin.json':JSON.stringify({id:'gemini-desktop-pet',version:'0.3.26'}),
+  'package.json':JSON.stringify({name:'gemini-desktop-pet',version:'0.3.26'}),
+  'dist/main.js':mockMainBad,
+  'dist/host.js':fs.readFileSync(path.join(distDir,'host.js'),'utf8'),
+  'dist/io.js':fs.readFileSync(path.join(distDir,'io.js'),'utf8'),
+  'dist/hot-updater.js':fs.readFileSync(path.join(distDir,'hot-updater.js'),'utf8'),
+  'dist/renderer.js':'// renderer v2',
+  'dist/preload.js':'// preload v2',
+  'dist/cdp-settings-bridge.js':mockBridge,
+  'ui/style.css':'/* css v2 */',
+  'ui/antigravity-settings-pane.js':'// pane v2',
+  'sidecars/companion/sidecar.json':'{"keep":"OVERWRITTEN-BAD"}',
+  'mcp_config.json':'{"keep":"OVERWRITTEN-BAD"}',
+ });
+ writeTree(sourceGood,makeBasePluginFiles('unused'));
+
+ const hostProc=spawn(process.execPath,[path.join(distDir,'host.js')],{
+  windowsHide:true,
+  stdio:'ignore',
+  env:{
+   ...process.env,
+   GEMINI_PET_DATA:dataDir,
+   GEMINI_PET_ELECTRON:process.execPath,
+   GEMINI_PET_TEST:'1',
+   GEMINI_PET_CDP_PORT_FILE:path.join(dataDir,'dummy-port'),
+   ANTIGRAVITY_LS_ADDRESS:'',
+  },
+ });
+ try{
+  const deadline=Date.now()+20000;
+  while(Date.now()<deadline&&!fs.existsSync(reportFile))await delay(50);
+  assert.ok(fs.existsSync(reportFile),'bridge-report.json was not produced in time');
+  const report=JSON.parse(fs.readFileSync(reportFile,'utf8'));
+  assert.equal(report.ok,true,report.error);
+  assert.equal(report.initial.glassEngine,'dcomp');
+  assert.equal(report.initial.uiState.bootId,report.initial.bootId);
+  assert.ok(typeof report.initial.avatarDataUri==='string'&&report.initial.avatarDataUri.startsWith('data:image/png;base64,'));
+  assert.ok(report.hostControlStatus&&report.hostControlStatus.ok===true);
+  assert.equal(report.hostControlStatus.bootId,report.initial.bootId);
+  assert.equal(report.hostControlStatus.glassEngine,'dcomp');
+  assert.equal(report.cmd.ok,true);
+  assert.equal(report.cmd.result.glassTransparency,72);
+  assert.equal(report.blocked.ok,false);
+  assert.equal(report.blocked.pendingReceipts,1);
+  assert.equal(report.forcedRestart.ok,true);
+  assert.notEqual(report.forcedRestart.bootId,report.initial.bootId);
+  assert.notEqual(report.forcedRestart.childPid,report.initial.childPid);
+  assert.equal(report.crashedUpdate.ok,false);
+  assert.equal(report.crashedUpdate.rolledBack,true);
+  assert.equal(report.afterRollback.running,true);
+  assert.equal(report.afterRollback.version,'0.3.25');
+  const reloads=fs.readFileSync(reloadLog,'utf8').trim().split('\n').filter(Boolean);
+  assert.ok(reloads.length>=3,`expected >=3 bridge starts (initial + restart + rollback), got ${reloads.length}`);
+  assert.equal(fs.readFileSync(path.join(pluginDir,'sidecars/companion/sidecar.json'),'utf8'),protectedSidecar);
+  assert.equal(fs.readFileSync(path.join(pluginDir,'mcp_config.json'),'utf8'),protectedMcp);
+ }finally{
+  if(hostProc.exitCode===null&&hostProc.signalCode===null){
+   hostProc.kill('SIGTERM');
+   await delay(400);
+   if(hostProc.exitCode===null&&hostProc.signalCode===null)hostProc.kill('SIGKILL');
+  }
+ }
+});

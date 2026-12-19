@@ -26,12 +26,13 @@ export function PromptFields({item,onCancel,onAttached}:{
    if(active.current)setSaving(false);
   }
  };
- return <form className="prompt-fields" onSubmit={e=>e.preventDefault()}
+ return <form className="prompt-fields" onSubmit={e=>{e.preventDefault();void attach();}}
   onKeyDown={e=>{
    if(e.nativeEvent.isComposing||e.keyCode===229)return;
    if(e.key==='Escape'){e.preventDefault();onCancel();}
+   else if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!saving&&!missingRequired){e.preventDefault();void attach();}
   }}>
-  <div className="candidate-heading"><span>{item.label}</span><button type="button" aria-label="關閉參數" onClick={onCancel}>×</button></div>
+  <div className="candidate-heading"><span>{item.label}</span><button type="button" className="mini-close" aria-label="關閉參數" title="關閉參數 (Esc)" onClick={onCancel}>×</button></div>
   {fields.map((field,index)=><label key={field.name}>
    <span>{field.name}{field.required?'（必填）':''}</span>
    {field.description&&<small>{field.description}</small>}
@@ -41,7 +42,7 @@ export function PromptFields({item,onCancel,onAttached}:{
      setValues(old=>old.map((current,i)=>i===index?value:current));
     }}/>
   </label>)}
-  {error&&<div role="status">無法加入 MCP 提示</div>}
-  <button type="button" className="primary" disabled={saving||missingRequired} onClick={()=>void attach()}>加入提示</button>
+  {error&&<div role="status" className="send-status">無法加入 MCP 提示</div>}
+  <button type="submit" className="primary" disabled={saving||missingRequired}>{saving?'加入中…':'加入提示'}</button>
  </form>;
 }

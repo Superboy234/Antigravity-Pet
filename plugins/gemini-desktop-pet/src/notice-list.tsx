@@ -1,0 +1,291 @@
+import React,{useCallback,useEffect,useRef,useState} from 'react';
+import {noticeDestination,noticeTitle,type Notice,type PetState} from './core';
+import {Icon} from './icons';
+
+export function StatusIcon({status}:{status:string}){
+  const name=status==='done'?'check':status==='waiting'||status==='unknown'?'wait':status==='error'?'alert':'spark';
+  return <i className="status-icon" data-status={status}><Icon name={name} size={13} strokeWidth={1.85}/></i>;
+}
+
+const SWIPE_START_PX=8;
+const SWIPE_RATIO=0.55;
+const SWIPE_FLICK_OFFSET_PX=24;
+const SWIPE_FLICK_VELOCITY=600;
+const SWIPE_MAX_LEFT_OVERFLOW=18;
+const SWIPE_EXIT_MS=220;
+
+const NO_SWIPE_SELECTOR='textarea,input,select,code,.activity-options,.activity-actions,.activity-dismiss-float,.cmd-copy-btn,.follow,.dismiss-notice,.notice-clear-all,.notice-collapse-btn,[data-no-swipe]';
+
+export interface SwipeDismissOptions {
+  enabled:boolean;
+  reduced?:boolean;
+  onDismiss:()=>void;
+}
+
+export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOptions){
+  const [offset,setOffset]=useState(0);
+  const [swiping,setSwiping]=useState(false);
+  const [exiting,setExiting]=useState(false);
+  const onDismissRef=useRef(onDismiss);
+  onDismissRef.current=onDismiss;
+
+  const drag=useRef<{
+    id:number;
+    startX:number;
+    startY:number;
+    width:number;
+    active:boolean;
+    lastX:number;
+    lastTime:number;
+    velocity:number;
+  }|undefined>(undefined);
+  const suppressClick=useRef(false);
+  const exitTimer=useRef<number|undefined>(undefined);
+
+  useEffect(()=>()=>{
+    clearTimeout(exitTimer.current);
+  },[]);
+
+  useEffect(()=>{
+    if(!enabled){
+      drag.current=undefined;
+      setSwiping(false);
+      setOffset(0);
+    }
+  },[enabled]);
+
+  const finish=useCallback((element:HTMLElement|null,pointerId:number,commit:boolean)=>{
+    const current=drag.current;
+    if(!current||current.id!==pointerId)return;
+    drag.current=undefined;
+    if(element?.hasPointerCapture(pointerId)){
+      try{element.releasePointerCapture(pointerId);}catch{}
+    }
+    if(!current.active){
+      setSwiping(false);
+      return;
+    }
+    const dx=current.lastX-current.startX;
+    const width=Math.max(120,current.width);
+    const shouldDismiss=commit&&(dx>=width*SWIPE_RATIO||(dx>=SWIPE_FLICK_OFFSET_PX&&current.velocity>=SWIPE_FLICK_VELOCITY));
+    setSwiping(false);
+    suppressClick.current=true;
+    window.setTimeout(()=>{suppressClick.current=false;},0);
+    if(shouldDismiss){
+      if(reduced){
+        setOffset(0);
+        onDismissRef.current();
+        return;
+      }
+      setExiting(true);
+      setOffset(width+28);
+      clearTimeout(exitTimer.current);
+      exitTimer.current=window.setTimeout(()=>{
+        onDismissRef.current();
+      },SWIPE_EXIT_MS);
+    }else{
+      setOffset(0);
+    }
+  },[reduced]);
+
+  const handlers={
+    onPointerDown:(e:React.PointerEvent<HTMLElement>)=>{
+      if(!enabled||exiting||e.button!==0)return;
+      if(e.target instanceof Element&&e.target.closest(NO_SWIPE_SELECTOR))return;
+      const rect=e.currentTarget.getBoundingClientRect();
+      drag.current={
+        id:e.pointerId,
+        startX:e.clientX,
+        startY:e.clientY,
+        width:rect.width||330,
+        active:false,
+        lastX:e.clientX,
+        lastTime:e.timeStamp||performance.now(),
+        velocity:0,
+      };
+    },
+    onPointerMove:(e:React.PointerEvent<HTMLElement>)=>{
+      const current=drag.current;
+      if(!current||current.id!==e.pointerId)return;
+      const dx=e.clientX-current.startX;
+      const dy=e.clientY-current.startY;
+      if(!current.active){
+        if(Math.abs(dy)>Math.abs(dx)&&Math.abs(dy)>=SWIPE_START_PX){
+          drag.current=undefined;
+          return;
+        }
+        if(Math.abs(dx)<SWIPE_START_PX||Math.abs(dx)<=Math.abs(dy)*1.2)return;
+        current.active=true;
+        try{e.currentTarget.setPointerCapture(e.pointerId);}catch{}
+        setSwiping(true);
+      }
+      const now=e.timeStamp||performance.now();
+      const dt=now-current.lastTime;
+      if(dt>=8){
+        const instant=((e.clientX-current.lastX)/dt)*1000;
+        current.velocity=current.velocity*0.35+instant*0.65;
+        current.lastX=e.clientX;
+        current.lastTime=now;
+      }else{
+        current.lastX=e.clientX;
+      }
+      const visualOffset=dx>=0?dx:SWIPE_MAX_LEFT_OVERFLOW*Math.tanh(dx/SWIPE_MAX_LEFT_OVERFLOW);
+      setOffset(visualOffset);
+    },
+    onPointerUp:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,true),
+    onPointerCancel:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,false),
+    onLostPointerCapture:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,false),
+    onClickCapture:(e:React.MouseEvent<HTMLElement>)=>{
+      if(suppressClick.current){
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+  };
+
+  const progress=Math.min(1,Math.max(0,offset/220));
+  const style:React.CSSProperties={
+    transform:offset||exiting?`translateX(${offset.toFixed(1)}px)`:undefined,
+    opacity:exiting?0:swiping&&offset>0?Math.max(0.35,1-progress*0.55):undefined,
+    transition:swiping||reduced?'none':exiting
+      ?`transform ${SWIPE_EXIT_MS}ms cubic-bezier(.22,1,.36,1), opacity ${SWIPE_EXIT_MS-20}ms ease-out`
+      :'transform 240ms cubic-bezier(.22,1.2,.36,1), opacity 180ms ease-out',
+  };
+
+  return {swiping,exiting,offset,style,handlers};
+}
+
+interface NoticeRowProps {
+  notice:Notice;
+  state:PetState;
+  opening:boolean;
+  busy:boolean;
+  reduced:boolean;
+  onAction:(op:string,payload?:unknown)=>void;
+  onSyncGlass?:()=>void;
+}
+
+function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:NoticeRowProps){
+  const title=noticeTitle(state,notice)??'未命名對話';
+  const status=notice.kind==='done'?'已完成':notice.kind==='error'?'發生錯誤':'需要處理';
+  const swipe=useSwipeDismiss({
+    enabled:!opening,
+    reduced,
+    onDismiss:()=>onAction('dismiss',{id:notice.id}),
+  });
+
+  useEffect(()=>{
+    onSyncGlass?.();
+  },[swipe.offset,swipe.exiting,onSyncGlass]);
+
+  return <article
+    className="notice-row card codex-glass glass"
+    aria-label={status}
+    data-glass-id={swipe.exiting?undefined:`notice-${notice.id}`}
+    data-glass-radius="18"
+    data-swiping={swipe.swiping?'true':undefined}
+    data-dismissing={swipe.exiting?'true':undefined}
+    style={swipe.style}
+    {...swipe.handlers}>
+    <button
+      type="button"
+      className="notice-row-main card-main"
+      aria-label={`開啟對話：${title}`}
+      aria-busy={opening}
+      disabled={busy}
+      onClick={()=>onAction('navigate',{id:notice.id})}>
+      <StatusIcon status={notice.kind}/>
+      <span className="card-copy">
+        <strong>{title}</strong>
+        <span>{opening?'正在開啟對話…':notice.caption||status}</span>
+      </span>
+    </button>
+    <div className="notice-row-actions">
+      <button
+        type="button"
+        className="follow"
+        aria-label="跟進"
+        data-tip="回覆"
+        data-tip-pos="left"
+        disabled={busy}
+        onClick={()=>onAction('chat',{cid:noticeDestination(notice)})}>
+        <Icon name="reply" size={14}/>
+      </button>
+      <button
+        type="button"
+        className="dismiss-notice"
+        aria-label="關閉這則通知"
+        data-tip="關閉"
+        data-tip-pos="left"
+        disabled={opening}
+        onClick={()=>onAction('dismiss',{id:notice.id})}>
+        <Icon name="close" size={12} strokeWidth={1.85}/>
+      </button>
+    </div>
+  </article>;
+}
+
+export interface NoticeListProps {
+  state:PetState;
+  openingId?:string;
+  busy:boolean;
+  reduced?:boolean;
+  height?:number;
+  rowHeight?:number;
+  syncRegions?:React.RefObject<()=>void>;
+  onScrollTopChange?:(scrollTop:number)=>void;
+  onSyncGlass?:()=>void;
+  onError:(error:unknown)=>void;
+}
+
+export function NoticeList({
+  state,openingId,busy,reduced=false,onScrollTopChange,onSyncGlass,onError,
+}:NoticeListProps){
+  const {notices}=state;
+  const action=useCallback((op:string,p?:unknown)=>{
+    void window.pet.invoke(op,p).catch(onError);
+  },[onError]);
+
+  if(!notices.length)return null;
+  const ordered=notices.slice().reverse();
+
+  return <section
+    id="notifications"
+    className="notice-sheet"
+    aria-label="通知">
+    <header className="notice-sheet-head">
+      <span className="notice-sheet-badge codex-glass glass" data-glass-id="notice-count-pill" data-glass-radius="13">
+        通知 {notices.length}
+      </span>
+      <button
+        type="button"
+        className="notice-clear-all codex-glass glass"
+        data-glass-id="notice-clear-pill"
+        data-glass-radius="13"
+        aria-label="全部清除通知"
+        disabled={busy}
+        onClick={()=>action('dismiss-all')}>
+        <Icon name="clearAll" size={13}/>
+        <span>全部清除</span>
+      </button>
+    </header>
+    <div
+      className="notice-sheet-list"
+      onScroll={event=>{
+        onScrollTopChange?.(event.currentTarget.scrollTop);
+        onSyncGlass?.();
+      }}>
+      {ordered.map(notice=>(
+        <NoticeRow
+          key={notice.id}
+          notice={notice}
+          state={state}
+          opening={openingId===notice.id}
+          busy={busy}
+          reduced={reduced}
+          onAction={action}
+          onSyncGlass={onSyncGlass}/>
+      ))}
+    </div>
+  </section>;
+}

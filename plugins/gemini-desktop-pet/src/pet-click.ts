@@ -5,7 +5,7 @@ export interface PetClick {
   at: number;
 }
 
-const doubleClickMs = 500;
+const doubleClickMs = 260;
 const doubleClickDistance = 6;
 
 export class PetClicks {

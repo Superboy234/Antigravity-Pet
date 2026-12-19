@@ -8,9 +8,9 @@
 
 **專為 Windows 上 Google Antigravity 打造的桌面寵物、AI 陪伴互動與 `agy-local://` 本機對話深鏈結插件套件。**
 
-[![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)](plugins/antigravity-bridge/package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](plugins/gemini-desktop-pet/package.json)
 [![Node.js](https://img.shields.io/badge/Node.js-24-339933?logo=nodedotjs&logoColor=white)](plugins/gemini-desktop-pet/package.json)
@@ -31,6 +31,7 @@
 - **Electron 動畫桌面寵物（`gemini-desktop-pet`）**：
   - 內建多圖集平滑插畫角色 **Gemini · 紫星 0.3**（`gemini-purple`，包含 11 種狀態與動作：`idle`、`thinking`、`working`、`waiting`、`done`、`error`、`dragging`、`wave`、`celebrate`、`stretch`、`look`），支援固定腳底錨點、頭／身點擊互動區、點擊壓扁回彈與粒子效果、精簡控制列模式、減少動畫選項，以及自訂角色包匯入。
   - 即時在桌面與 Windows 系統匣呈現 Antigravity 公開工作狀態（待命、思考中、工作中、需要處理、完成、錯誤）。
+  - 內建純 GPU DirectComposition 液態玻璃引擎（提供 4 組透明度預設檔，預設經典 35%）、極簡同心圓單藥丸工具列與精修單線圖標，並支援整合至 Antigravity 原生設定頁與背景免重啟熱更新／熱重啟／回滾。
 - **對話通知與快速輸入（Mini Composer）**：
   - 針對「需要處理（`waiting`）」、「錯誤（`error`）」與「完成（`done`）」提供桌面卡片與 Windows 系統通知。
   - 支援在桌寵快捷視窗直接背景送訊（`chat.create`／`chat.send`）、切換專案路由、輸入 `@` 提及與 `/` 操作、引用瀏覽器上下文，並可拖放或貼上檔案附件（每則訊息最多 5 個附件、合計 20 MiB）。
@@ -53,10 +54,10 @@
 
 ### 預建安裝包（建議使用）
 
-[下載 Gemini Pet 0.3.35 Windows x64 安裝包與 SHA-256 校驗檔](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[下載 Gemini Pet 0.3.36 Windows x64 安裝包與 SHA-256 校驗檔](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 
 1. 先安裝並開啟一次 **Google Antigravity 桌面版**，並安裝[官方 Antigravity CLI（`agy`）](https://antigravity.google/docs/getting-started?tab=cli)。
-2. 將 `Gemini-Pet-0.3.35-Windows-x64.zip` 完整解壓，關閉 Antigravity，雙擊 `Install.cmd` 並輸入 `Y` 確認。
+2. 將 `Gemini-Pet-0.3.36-Windows-x64.zip` 完整解壓，關閉 Antigravity，雙擊 `Install.cmd` 並輸入 `Y` 確認。
    - 若想在安裝前先驗證安裝包完整性，可在解壓資料夾執行 `Install.cmd --check`。
    - 首次安裝需要網路連線，以便從 PyPI 下載並以 SHA-256 校驗 Python 元件（`pyside6_essentials==6.10.2`、`shiboken6==6.10.2`、`uiautomation==2.0.29`、`comtypes==1.4.17`）。
 3. 安裝完成後重開 Antigravity。桌寵會隨插件自動啟動，也可從 Windows 通知區（系統匣）開啟。
@@ -73,9 +74,9 @@
 | 元件 | 版本 | 技術棧 | 職責 |
 | --- | --- | --- | --- |
 | [`plugins/antigravity-bridge`](plugins/antigravity-bridge/) | `0.3.33` | TypeScript、Node.js 24、Python | 受管理本機 Sidecar、生命週期 Hooks（`hooks.json`）、原生能力檢查、背景送訊、上下文候選、專案路由、字型同步與視窗導航 |
-| [`plugins/gemini-desktop-pet`](plugins/gemini-desktop-pet/) | `0.3.24` | Electron 45、React 19、Radix UI、TypeScript | 桌面寵物透明視窗、系統匣與設定面板、對話通知、快速輸入視窗、碎碎念與記憶管理，以及 `pet-actions` MCP 伺服器（`dist/mcp.js`） |
+| [`plugins/gemini-desktop-pet`](plugins/gemini-desktop-pet/) | `0.3.25` | Electron 45、React 19、Radix UI、TypeScript | 桌面寵物透明視窗、DirectComposition 液態玻璃引擎、系統匣與設定面板、對話通知、快速輸入視窗、碎碎念與記憶管理、熱更新與 `pet-actions` MCP 伺服器（`dist/mcp.js`） |
 | [`plugins/local-conversation-links`](plugins/local-conversation-links/) | `0.3.10` | Python、Bridge SDK | 處理 `agy-local://` 對話連結（`receive.py`／`broker.py`），並將視窗導航委派給 `antigravity-bridge` |
-| [`tools/release/windows-setup`](tools/release/windows-setup/) | `0.3.35` | Node.js、Python、Batch | 可攜式 Windows x64 安裝入口（`Install.cmd`、`install.cjs`）與封存打包工具（`build.py`） |
+| [`tools/release/windows-setup`](tools/release/windows-setup/) | `0.3.36` | Node.js、Python、Batch | 可攜式 Windows x64 安裝入口（`Install.cmd`、`install.cjs`）與封存打包工具（`build.py`） |
 
 ```text
 Google Antigravity 桌面版 / CLI
@@ -127,7 +128,7 @@ npm test --prefix plugins/gemini-desktop-pet
 python -m unittest discover -s plugins/local-conversation-links/tests -v
 ```
 
-> **關於重打封存安裝包**：預建安裝包與 `.sha256` 校驗檔放在 [GitHub Releases](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)。安裝入口與打包工具原始碼位於 [`tools/release/windows-setup`](tools/release/windows-setup/)，若要重新打包封存版，另需該版本的凍結候選檔與驗收紀錄。
+> **關於重打封存安裝包**：預建安裝包與 `.sha256` 校驗檔放在 [GitHub Releases](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)。安裝入口與打包工具原始碼位於 [`tools/release/windows-setup`](tools/release/windows-setup/)，若要重新打包封存版，另需該版本的凍結候選檔與驗收紀錄。
 
 ## 常見問題（FAQ）
 

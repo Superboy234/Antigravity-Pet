@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {initial,apply,preferred,notificationIds,acknowledge,migrate,PetEvent} from '../core';
-import {DragController,clampOrigin,notificationSide,overlayPlacement,physicalCard,framePlacement,scaleRect} from '../geometry';
+import {DragController,clampOrigin,miniCompactHeight,miniComposerChromeHeight,miniDraftMinHeight,notificationSide,notificationWidth,overlayPlacement,physicalCard,framePlacement,scaleRect} from '../geometry';
 import {ForegroundTracker} from '../foreground';
 const a='57e2d580-df43-4eda-b90f-a05b06594033',b='9c65da71-b4c2-4ef0-961a-b5a3c853a725';let seq=0;
 const event=(p:Partial<PetEvent>={}):PetEvent=>({version:1,id:String(++seq),cid:a,at:1000+seq,event:'PreInvocation',source:'hook',...p});
@@ -79,7 +79,7 @@ test('the character reaches the work area edge independently of the toolbar',()=
  assert.deepEqual(bottom,{x:-2130,y:360});
  const bottomPlacement=overlayPlacement(p,{...area,x:area.x-bottom.x,y:area.y-bottom.y},780,false);
  assert.equal(bottom.y+p.y+p.height,area.y+area.height);
- assert.equal(bottomPlacement.toolbar.y,p.y+p.height+4);
+ assert.ok(bottomPlacement.toolbar.y+bottomPlacement.toolbar.height<=p.y);
  assert.equal(notificationSide(bottomPlacement,84,1),'above');
  const x=clampOrigin({x:9999,y:-9999},p,area);assert.ok(x.x+p.x+p.width<=0);assert.ok(x.y+p.y>=-200);
  const silhouette={x:.175,y:.125,width:.65,height:.85};
@@ -117,8 +117,15 @@ test('capture loss and menu cancellation cannot become a click on a late release
  assert.deepEqual(d.finish(true),{moved:false,click:false});
  d.arm(point,origin);assert.deepEqual(d.finish(true),{moved:false,click:true});
 });
-test('physical card geometry is invariant across DPI and crop sizes do not rescale the character',()=>{
- for(const scale of [1,1.25,1.5,2]){const card=physicalCard(scale);assert.equal(card.width*scale,494);assert.equal(card.height*scale,84);}
+test('Codex card and mini capsule geometry stay DIP-consistent across DPI and crop sizes do not rescale the character',()=>{
+ for(const scale of [1,1.25,1.5,2]){
+  const card=physicalCard(scale);
+  assert.equal(card.width,330);assert.equal(card.height,56);
+  assert.equal(notificationWidth(1920,scale),330);
+  assert.equal(notificationWidth(300,scale),268);
+ }
+ assert.equal(miniCompactHeight,40);
+ assert.equal(miniDraftMinHeight+miniComposerChromeHeight,40);
  const c={cellWidth:200,cellHeight:200,anchor:[.5,1] as [number,number]},one=framePlacement(c,[0,0,150,180],180),two=framePlacement(c,[0,0,180,200],180);assert.equal(one.x,two.x);assert.equal(one.y,two.y);assert.equal(one.width/150,two.width/180);
 });
 test('activity card reserves room separately from notices and flips at the screen edge',()=>{

@@ -1,224 +1,462 @@
-import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import * as Dropdown from '@radix-ui/react-dropdown-menu';
-import {PetView,characterMask,usePetDrag} from './pet-view';
+import {Icon} from './icons';
+import type {GlassRegion} from './glass';
+import {PetArcControls,PetView,characterMask,type PetDockStatus} from './pet-view';
+import {CardView} from './card-view';
 import {MiniView,type TransferState} from './mini-view';
-import type {FileTransferSource,QuestionView} from './bridge';
+import type {FileTransferSource} from './bridge';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
-import {noticeTitle,Character,Notice} from './core';
-import {notificationWidth,physicalCard,questionCardHeight,scaleRect,type NoticeSide,type Rect} from './geometry';
-declare global {interface Window {pet:{invoke:(op:string,p?:any)=>Promise<any>;on:(name:string,cb:(p:any)=>void)=>()=>void;onFileTransfer:(capacity:(source:FileTransferSource)=>number,report:(value:TransferState)=>void)=>()=>void}}}
-const api=window.pet,view=new URLSearchParams(location.search).get('view');
-const labels:Record<string,string>={idle:'待命',thinking:'思考中',working:'工作中',waiting:'需要處理',done:'完成',error:'錯誤',unknown:'狀態待確認',dragging:'拖曳',wave:'揮手',celebrate:'慶祝',stretch:'伸懶腰',look:'張望'};
-const plus=[['file','檔案'],['folder','Folder'],['mention','提及（@）'],['operation','操作（/）'],['browser','瀏覽器']];
-const run=(op:string,p?:any)=>api.invoke(op,p);
-interface ActivityCardView {cid:string;status:string;title:string;count:number;tool?:string;question?:QuestionView;answering:boolean;opening:boolean;}
-const permissionSubmitting='正在核准永久授權…';
-const permissionApproved='已永久允許';
-const permissionChanged='此權限提示已變更，請查看原對話';
-const permissionUnknown='核准結果待確認，請在 Antigravity 查看';
-const permissionFailed='永久授權未完成，請查看原對話';
-function Overlay({data,onError}:{data:any;onError:(e:any)=>void}){
- const [hover,setHover]=useState(false),[dragging,setDragging]=useState(false),[mask,setMask]=useState<{id:string;rows:Rect[]}>(),regions=useRef<HTMLDivElement>(null),leave=useRef<number|undefined>(undefined);
- const [permissionFeedback,setPermissionFeedback]=useState<{id:string;cid:string;text:string}>();
- const d=data.layout,p=d.pet,area=d.area,cards=physicalCard(d.scaleFactor),notices:Notice[]=data.state.settings.notifications?data.state.notices:[],activity:ActivityCardView|undefined=data.activity,count=data.activeCount??0;
- const controlsOnly=data.state.settings.mini;
- const reduced=data.state.settings.reducedMotion||matchMedia('(prefers-reduced-motion: reduce)').matches;
- const wasMiniOpen=useRef(false),noticePane=useRef<HTMLElement>(null);
- const syncNoticeRegions=useRef<()=>void>(()=>{});
- const flipStart=useRef<number|undefined>(undefined);
- const [panelSide,setPanelSide]=useState<NoticeSide>(d.noticeSide);
- const [panelVisible,setPanelVisible]=useState(false);
- const desiredSide:NoticeSide=d.noticeSide,panelsAbove=panelSide==='above';
- const toolbarDrag=usePetDrag<HTMLSpanElement>(controlsOnly&&!data.miniOpen&&!data.contextMenu,onError);
- useEffect(()=>{const a=api.on('proximity',(inside:boolean)=>{clearTimeout(leave.current);if(inside)setHover(true);else leave.current=window.setTimeout(()=>setHover(false),600);}),b=api.on('dragging',setDragging);return()=>{a();b();clearTimeout(leave.current);};},[]);
- useLayoutEffect(()=>{
-  if(wasMiniOpen.current&&!data.miniOpen){
-   clearTimeout(leave.current);
-   setHover(true);leave.current=window.setTimeout(()=>setHover(false),600);
+import type {Character} from './core';
+import {overlayRow,scaleRect,type Rect} from './geometry';
+
+declare global {
+  interface Window {
+    pet:{
+      invoke:(op:string,p?:any)=>Promise<any>;
+      on:(name:string,cb:(p:any)=>void)=>()=>void;
+      onFileTransfer:(capacity:(source:FileTransferSource)=>number,report:(value:TransferState)=>void)=>()=>void;
+    };
   }
-  wasMiniOpen.current=data.miniOpen;
- },[data.miniOpen]);
- useEffect(()=>{
-  let canceled=false;
-  const character:Character=data.character;
-  async function measure(){
-   const {bounds,rows}=await characterMask(character).catch(error=>{
-    if(!canceled)onError(error);
-    return {bounds:null,rows:[]};
-   });
-   if(canceled)return;
-   await run('character-bounds',{id:character.id,bounds});
-   if(!canceled)setMask({id:character.id,rows});
-  }
-  void measure().catch(error=>{if(!canceled)onError(error);});
-  return()=>{canceled=true;};
- },[data.character.id]);
- useLayoutEffect(()=>{
-  const sync=()=>{
-   const rects:Rect[]=[];
-   if(!controlsOnly&&mask&&mask.id===data.character.id){
-    rects.push(...mask.rows.map(row=>scaleRect(p,row)));
-   }
-   for(const node of regions.current?.querySelectorAll('[data-region]')??[]){
-    const {x,y,width,height}=node.getBoundingClientRect();
-    if(width&&height)rects.push({x,y,width,height});
-   }
-   run('regions',rects).catch(onError);
-  };
-  syncNoticeRegions.current=sync;
-  sync();
-  const observer=new ResizeObserver(sync);
-  if(noticePane.current)observer.observe(noticePane.current);
-  return ()=>observer.disconnect();
- },[data,hover,mask,panelSide]);
- useEffect(()=>{if(!data.state.settings.idleActions||data.state.settings.reducedMotion)return;const timer=setInterval(()=>{if(document.hidden||count||!data.state.settings.visible)return;const ids=['wave','stretch','look'].filter(id=>data.character.actions[id]);if(ids.length)run('action',{id:ids[Math.floor(Math.random()*ids.length)]}).catch(()=>{});},Math.max(15,data.state.settings.idleFrequency??45)*1000);return()=>clearInterval(timer);},[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible]);
- const {toolbar,activityTop,activityHeight,noticeTop,noticeBottom,space}=d.placement;
- const center=p.x+p.width/2;
- const cardWidth=notificationWidth(area.width,d.scaleFactor);
- const cardLeft=Math.max(area.x+6,Math.min(center-cardWidth/2,area.x+area.width-cardWidth-6));
- const activityLeftEdge=Math.max(0,area.x)+6,activityRightEdge=Math.min(innerWidth,area.x+area.width)-6;
- const activityWidth=Math.min(320,activityRightEdge-activityLeftEdge);
- const activityLeft=Math.max(activityLeftEdge,Math.min(center-activityWidth/2,activityRightEdge-activityWidth));
- const question=activity?.question&&activityHeight>=questionCardHeight(activity.question.options.length,activity.question.permissionTarget!==undefined)?activity.question:undefined;
- const feedback=permissionFeedback&&permissionFeedback.cid===activity?.cid&&(!question||question.id===permissionFeedback.id)?permissionFeedback.text:undefined;
- const activeCaption=feedback??(activity?.answering?'正在提交回答…':activity?.opening?'正在開啟對話…':question?.question??(activity?.question?'需要處理':activity?.tool??labels[activity?.status??'']));
- async function selectOption(question:QuestionView,optionId:string){
-  const payload={cid:question.cid,id:question.id,optionId};
-  if(question.permissionTarget===undefined||optionId!=='allow-always')return run('answer-activity',payload).catch(onError);
-  const update=(text:string)=>setPermissionFeedback({cid:question.cid,id:question.id,text});
-  update(permissionSubmitting);
-  try{
-   const result=await run('answer-activity',payload);
-   update(result?.status==='confirmed'?permissionApproved:result?.status==='unknown'?permissionUnknown:
-    !result||result.code==='permission-changed'?permissionChanged:permissionFailed);
-  }catch{update(permissionFailed);}
- }
- const listHeight=Math.min(cards.height*3+16,notices.length*(cards.height+6));
- const panelAvailable=Math.max(0,space[panelSide]);
- const showPanel=data.noticeExpanded&&notices.length>0&&space[desiredSide]>=cards.height;
- const panelHeight=showPanel&&panelSide===desiredSide?listHeight:0;
- const showNoticeArrow=data.noticeExpanded||panelVisible;
- useLayoutEffect(()=>{
-  const node=noticePane.current;
-  if(!node)return;
-  const bounds=node.getBoundingClientRect();
-  const start=bounds.height;
-  if(showPanel&&panelSide!==desiredSide){
-   flipStart.current=!reduced&&panelVisible?bounds.top:undefined;
-   node.style.transform='';
-   setPanelSide(desiredSide);
-   return;
-  }
-  const origin=flipStart.current;
-  flipStart.current=undefined;
-  const offset=origin===undefined?0:origin-bounds.top;
-  const flip=Math.abs(offset)>=1;
-  const startTransform=flip?`translateY(${offset}px)`:getComputedStyle(node).transform;
-  const finish=()=>{
-   node.style.height=panelHeight+'px';
-   node.style.opacity=panelHeight?'1':'0';
-   node.style.transform='';
-   delete node.dataset.transit;
-   setPanelVisible(panelHeight>0);
-   if(panelSide!==desiredSide)setPanelSide(desiredSide);
-  };
-  const moves=flip||startTransform!=='none';
-  if(reduced||!moves&&Math.abs(start-panelHeight)<.5){finish();return;}
-  if(panelHeight>0)setPanelVisible(true);
-  if(moves)node.dataset.transit='';
-  const motion=node.animate({
-   height:[start+'px',panelHeight+'px'],
-   opacity:flip?[1,1]:[start>0?getComputedStyle(node).opacity:'0',panelHeight?'1':'0'],
-   ...(moves?{transform:[startTransform,'translateY(0px)']}:{})
-  },{duration:flip?150:panelHeight>0?190:145,easing:'cubic-bezier(.3,.7,.25,1)',fill:'both'});
-  let frame=0;
-  const sample=()=>{syncNoticeRegions.current();frame=requestAnimationFrame(sample);};
-  if(moves){motion.currentTime=0;sample();}
-  let current=true;
-  void motion.finished.then(()=>{
-   if(current){
-    finish();motion.cancel();cancelAnimationFrame(frame);
-    if(moves)syncNoticeRegions.current();
-   }
-  },()=>{});
-  return ()=>{
-   current=false;
-   cancelAnimationFrame(frame);
-   const height=node.getBoundingClientRect().height,{opacity,transform}=getComputedStyle(node);
-   motion.cancel();
-   node.style.height=height+'px';
-   node.style.opacity=opacity;
-   node.style.transform=transform;
-   delete node.dataset.transit;
-  };
- },[panelHeight,panelSide,desiredSide,reduced,showPanel]);
- return <div className="stage" data-reduced-motion={reduced||undefined} ref={regions} onClickCapture={e=>{
-  if(!data.contextMenu||!(e.target instanceof Element)||e.target.closest('.context-menu'))return;
-  e.preventDefault();e.stopPropagation();run('menu-close').catch(onError);
- }}>{!data.state.settings.mini&&<PetView data={data} dragging={dragging} onError={onError}/>}
- {!data.miniOpen&&(hover||controlsOnly||data.contextMenu||notices.length>0)&&<nav className="toolbar" data-companion={data.companionEnabled||undefined} data-region style={{left:toolbar.x,top:toolbar.y,width:toolbar.width,height:toolbar.height}}>
-  {controlsOnly&&<span className="toolbar-grip" title="拖曳移動" aria-hidden="true" {...toolbarDrag.handlers}>⠿</span>}
-  <button aria-label="新對話" onClick={()=>run('new').catch(onError)}>＋</button>
-  {notices.length>0&&<button aria-label={data.noticeExpanded?(panelsAbove?'收合上方通知':'收合下方通知'):'通知'} aria-expanded={data.noticeExpanded} onClick={()=>run('toggle-notifications').catch(onError)}>
-   {showNoticeArrow?<svg className="notice-chevron" data-side={panelSide} aria-hidden="true" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg>:<>▤<i className="unread-dot"/></>}
-  </button>}
-  {data.companionEnabled&&<button aria-label="開啟 Antigravity" title="開啟 Antigravity" onClick={()=>run('foreground').catch(onError)}>↗</button>}
-  <button aria-label="選單" onClick={()=>run('menu').catch(onError)}>⋯</button>
- </nav>}
- {data.companionEnabled&&data.companionBubble&&!activity&&!showPanel&&!dragging&&<aside className="pet-caption" role="status" data-region
-  style={{left:Math.max(area.x+6,Math.min(center-110,area.x+area.width-226)),bottom:Math.max(0,innerHeight-p.y+5)}}>
-  {data.companionBubble}
- </aside>}
- {activity&&activityHeight>0&&activityWidth>0&&<section className="activity" data-region data-active-count={activity.count}
-  style={{left:activityLeft,top:activityTop,width:activityWidth,height:activityHeight}}>
-  <button type="button" className="activity-open" aria-label={`開啟對話：${activity.title}`} aria-busy={activity.opening}
-   disabled={!!data.openingActivityCid||!!data.openingNoticeId} onClick={()=>run('navigate-activity',{cid:activity.cid}).catch(onError)}>
-   <div><strong title={activity.title}>{activity.title}</strong>{activity.count>1&&<small>{activity.count} 個任務</small>}</div>
-   <span title={activeCaption} role="status">{activeCaption}</span>
-  </button>
-  {question?.permissionTarget&&<code className="activity-permission-command" aria-label="待審查指令">
-   {question.permissionRule&&<><span aria-label="全域永久規則">全域規則 {question.permissionRule}</span>{'\n'}</>}{question.permissionTarget}
-  </code>}
-  {question&&<div className="activity-options" aria-label={question.permissionTarget?'權限快捷選項':'快捷選項'}>{question.options.map(option=>
-   <button key={option.id} type="button" title={option.title??option.text} disabled={activity.answering||activity.opening||feedback===permissionSubmitting}
-    onClick={()=>void selectOption(question,option.id)}>{option.text}</button>
-  )}</div>}
- </section>}
- <section ref={noticePane} data-region data-side={panelSide} className="notice-motion" inert={!panelHeight}
-  style={{left:cardLeft,width:cardWidth,maxHeight:panelAvailable,top:panelsAbove?undefined:noticeTop,bottom:panelsAbove?innerHeight-noticeBottom:undefined}}>
-  <div className="cards expanded" style={{height:Math.min(listHeight,panelAvailable)}}>
-  {notices.slice().reverse().map(n=>{
-   const opening=data.openingNoticeId===n.id;
-   const title=noticeTitle(data.state,n)??'未命名對話';
-   return <article className="card" key={n.id} style={{height:cards.height}}>
-    <button className="dismiss-notice" aria-label="關閉這則通知" onClick={()=>run('dismiss',{id:n.id}).catch(onError)}>×</button>
-    <button className="card-main" aria-label="開啟對話" aria-busy={opening} disabled={!!data.openingNoticeId||!!data.openingActivityCid}
-     onClick={()=>run('navigate',{id:n.id}).catch(onError)}>
-     <strong><i className="unread-dot"/>{title}</strong><span>{opening?'正在開啟對話…':n.caption}</span>
-    </button>
-    <button className="follow" aria-label="跟進" onClick={()=>run('chat',{cid:n.cid}).catch(onError)}>↗</button>
-   </article>;
-  })}
-  </div>
- </section>
- {!data.miniOpen&&data.contextMenu&&<div data-region className="menu context-menu" role="menu"
-   style={{left:Math.max(area.x,0,Math.min(toolbar.x,area.x+area.width-160,innerWidth-160)),top:Math.max(area.y,0,Math.min(noticeTop,area.y+area.height-88,innerHeight-120))}}>
-  <div role="none" style={{display:'flex'}}>
-   <button role="menuitem" onClick={()=>run('settings').catch(onError)}>設定…</button>
-   <button role="menuitem" aria-label="關閉選單" title="關閉選單"
-     style={{width:34,flexShrink:0,textAlign:'center',paddingInline:0}}
-     onClick={()=>run('menu-close').catch(onError)}>×</button>
-  </div>
-  <button role="menuitem" onClick={()=>run('companion-open').catch(onError)}>碎碎念…</button>
-  <button role="menuitem" onClick={()=>run('hide').catch(onError)}>隱藏</button>
- </div>}
- </div>;
 }
-function App(){const [data,setData]=useState<any>(),[error,setError]=useState('');useEffect(()=>{const off=api.on('state',setData),layout=api.on('layout',v=>setData((d:any)=>d?{...d,layout:v}:d));void run('snapshot').then(initial=>setData((current:any)=>current??initial)).catch(()=>setError('無法讀取桌寵狀態'));return()=>{off();layout();};},[]);
- const font=data?.fonts?.font??data?.state.settings.font,fontSize=data?.state.settings.fontSize,version=data?.version;
- useEffect(()=>{if(!version)return;if(!view)document.title='Gemini Pet · '+version;document.documentElement.style.setProperty('--font',font);document.documentElement.style.setProperty('--size',fontSize+'px');},[version,font,fontSize]);
- if(!data)return null;const onError=(e:any)=>setError(e.message??'操作失敗');return <>{view==='mini'?<MiniView data={data}/>:view==='settings'?<SettingsView data={data} onError={onError}/>:view==='companion'?<CompanionView data={data.companion} sendKey={data.state.settings.sendKey}/>:<Overlay data={data} onError={onError}/>} {error&&<div className="error" role="alert" onClick={()=>setError('')}>{error}</div>}</>;}
-document.title=view==='mini'?'Gemini · 迷你聊天':view==='settings'?'Gemini · 設定':view==='companion'?'Gemini · 碎碎念':'Gemini Pet';
+
+interface GlassRect {
+  id:string;
+  x:number;
+  y:number;
+  width:number;
+  height:number;
+  radius:number;
+}
+
+const api=window.pet;
+const params=new URLSearchParams(location.search);
+const view=params.get('view');
+const rawMaterial=params.get('material');
+const material:'dcomp'|'acrylic'|'css'=rawMaterial==='dcomp'||rawMaterial==='acrylic'?rawMaterial:'css';
+document.documentElement.dataset.view=view||'overlay';
+document.documentElement.dataset.material=material;
+
+const DEFAULT_GLASS_TRANSPARENCY=35;
+const DEFAULT_GLASS_PRESET='classic';
+function clampGlassTransparency(value:unknown):number{
+  const n=typeof value==='number'?value:Number(value);
+  return Number.isFinite(n)?Math.max(15,Math.min(100,Math.round(n))):DEFAULT_GLASS_TRANSPARENCY;
+}
+function applyGlassTransparency(value:unknown){
+  const pct=clampGlassTransparency(value);
+  document.documentElement.style.setProperty('--glass-tint',((100-pct)/100).toFixed(3));
+  document.documentElement.dataset.glassTransparency=String(pct);
+}
+function applyGlassPreset(value:unknown){
+  const preset=typeof value==='string'&&value.trim()?value.trim():DEFAULT_GLASS_PRESET;
+  document.documentElement.dataset.glassPreset=preset;
+}
+applyGlassTransparency(DEFAULT_GLASS_TRANSPARENCY);
+applyGlassPreset(DEFAULT_GLASS_PRESET);
+
+const run=(op:string,p?:any)=>api.invoke(op,p);
+const round2=(v:number)=>Math.round(v*100)/100;
+
+const PROXIMITY_ENTER_PX=40;
+const PROXIMITY_LEAVE_PX=56;
+const CONTROLS_COLLAPSE_MS=300;
+
+function distanceToRect(x:number,y:number,r:Rect):number{
+  const dx=Math.max(r.x-x,0,x-(r.x+r.width));
+  const dy=Math.max(r.y-y,0,y-(r.y+r.height));
+  return Math.hypot(dx,dy);
+}
+
+function sameRegions(a:GlassRegion[],b:GlassRegion[]):boolean{
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    const x=a[i],y=b[i];
+    if(x===y)continue;
+    if(x.x!==y.x||x.y!==y.y||x.width!==y.width||x.height!==y.height||x.radius!==y.radius)return false;
+  }
+  return true;
+}
+
+function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    const x=a[i],y=b[i];
+    if(x.id!==y.id||Math.abs(x.x-y.x)>0.05||Math.abs(x.y-y.y)>0.05||
+      Math.abs(x.width-y.width)>0.05||Math.abs(x.height-y.height)>0.05||Math.abs(x.radius-y.radius)>0.05){
+      return false;
+    }
+  }
+  return true;
+}
+
+function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;error:string;clear:()=>void}){
+  const [near,setNear]=useState(false);
+  const [focused,setFocused]=useState(false);
+  const [dragging,setDragging]=useState(false);
+  const [tipKey,setTipKey]=useState('');
+  const [mask,setMask]=useState<{id:string;bounds:Rect|null;rows:Rect[]}>();
+
+  const stageRef=useRef<HTMLDivElement>(null);
+  const leaveTimer=useRef<number|undefined>(undefined);
+  const nearRef=useRef(false);
+  const focusedRef=useRef(false);
+  const wasMiniOpen=useRef(false);
+  const lastRegions=useRef<GlassRegion[]>([]);
+  const lastGlassRects=useRef<GlassRect[]|undefined>(undefined);
+  const lastDragDockKey=useRef<string>('');
+
+  const d=data.layout;
+  const p:Rect=d.pet;
+  const area:Rect=d.area;
+  const {toolbar}=d.placement;
+  const toolbarSide=(d.placement as {toolbarSide?:'above'|'below'}|undefined)?.toolbarSide;
+  const count=data.activeCount??0;
+  const menuOpen=Boolean(data.menuOpen??data.contextMenu);
+  const notificationsOpen=Boolean(data.notificationsOpen??data.noticeExpanded);
+  const compactBar=Boolean(data.state.settings.mini??data.compactBar);
+  const noticeCount=data.state.settings.notifications?(data.noticeCount??data.state.notices.length):0;
+  const reduced=Boolean(data.state.settings.reducedMotion||matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const hasActivity=Boolean(data.activity||(Array.isArray(data.activities)&&data.activities.length>0));
+
+  const rawStatus=data.activity?.status??data.action??'idle';
+  const petStatus:PetDockStatus=rawStatus==='waiting'||rawStatus==='unknown'?'waiting'
+    :rawStatus==='error'?'error'
+    :rawStatus==='working'||rawStatus==='thinking'?'working'
+    :rawStatus==='done'?'done'
+    :'idle';
+  const localVisiblePet=useMemo(()=>!compactBar&&mask&&mask.id===data.character.id&&mask.bounds
+    ?scaleRect(p,mask.bounds):p,[compactBar,mask,data.character.id,p.x,p.y,p.width,p.height]);
+  const visiblePet=(d.placement as {visiblePet?:Rect}|undefined)?.visiblePet??localVisiblePet;
+  const controlsOpen=!data.miniOpen&&(compactBar||near||focused||notificationsOpen||menuOpen);
+  const center=visiblePet.x+visiblePet.width/2;
+  const showBubble=Boolean(data.companionEnabled&&data.companionBubble&&!hasActivity&&!notificationsOpen&&!dragging&&!menuOpen&&!data.miniOpen);
+  const bubbleTop=Math.min(visiblePet.y,toolbar.y);
+  const placeBubbleBelow=bubbleTop-Math.max(area.y,0)<100;
+  const errorBox=overlayRow(area,innerWidth,center,330);
+
+  const cancelCollapse=useCallback(()=>{
+    if(leaveTimer.current!==undefined){
+      clearTimeout(leaveTimer.current);
+      leaveTimer.current=undefined;
+    }
+  },[]);
+
+  const enterNear=useCallback(()=>{
+    cancelCollapse();
+    if(!nearRef.current){
+      nearRef.current=true;
+      setNear(true);
+    }
+  },[cancelCollapse]);
+
+  const scheduleCollapse=useCallback((delay=CONTROLS_COLLAPSE_MS)=>{
+    if(leaveTimer.current!==undefined)return;
+    leaveTimer.current=window.setTimeout(()=>{
+      leaveTimer.current=undefined;
+      if(!focusedRef.current&&nearRef.current){
+        nearRef.current=false;
+        setNear(false);
+      }
+    },delay);
+  },[]);
+
+  const handleProximity=useCallback((inside:boolean)=>{
+    if(inside)enterNear();
+    else scheduleCollapse(CONTROLS_COLLAPSE_MS);
+  },[enterNear,scheduleCollapse]);
+
+  const handleFocusWithin=useCallback((isFocused:boolean)=>{
+    focusedRef.current=isFocused;
+    setFocused(isFocused);
+    if(isFocused)cancelCollapse();
+    else if(!nearRef.current)scheduleCollapse(CONTROLS_COLLAPSE_MS);
+  },[cancelCollapse,scheduleCollapse]);
+
+  const reportGlassRects=useCallback((rects:GlassRect[])=>{
+    if(document.documentElement.dataset.material!=='dcomp')return;
+    if(lastGlassRects.current&&sameGlassRects(lastGlassRects.current,rects))return;
+    lastGlassRects.current=rects;
+    void run('glass-rects',{rects}).catch(()=>{});
+  },[]);
+
+  useEffect(()=>{
+    const offProximity=api.on('proximity',handleProximity);
+    const offDragging=api.on('dragging',setDragging);
+    const offVisibility=api.on('visibility',(vis:boolean)=>{
+      if(!vis)reportGlassRects([]);
+    });
+    return ()=>{
+      offProximity();
+      offDragging();
+      offVisibility();
+      cancelCollapse();
+      reportGlassRects([]);
+    };
+  },[handleProximity,cancelCollapse,reportGlassRects]);
+
+  useLayoutEffect(()=>{
+    if(wasMiniOpen.current&&!data.miniOpen){
+      enterNear();
+      scheduleCollapse(500);
+    }
+    wasMiniOpen.current=Boolean(data.miniOpen);
+  },[data.miniOpen,enterNear,scheduleCollapse]);
+
+  useEffect(()=>{
+    let canceled=false;
+    const character:Character=data.character;
+    async function measure(){
+      const {bounds,rows}=await characterMask(character).catch(err=>{
+        if(!canceled)onError(err);
+        return {bounds:null,rows:[]};
+      });
+      if(canceled)return;
+      await run('character-bounds',{id:character.id,bounds});
+      if(!canceled)setMask({id:character.id,bounds,rows});
+    }
+    void measure().catch(err=>{if(!canceled)onError(err);});
+    return ()=>{canceled=true;};
+  },[data.character.id]);
+
+  const silhouette=useMemo(()=>!compactBar&&mask?.id===data.character.id&&mask
+    ?mask.rows.map(row=>scaleRect(p,row)):[],[mask,compactBar,data.character.id,p.x,p.y,p.width,p.height]);
+
+  const dragDockKey=`${controlsOpen}:${toolbarSide??''}:${noticeCount>0||notificationsOpen}:${compactBar}`;
+
+  const syncGlassRects=useCallback(()=>{
+    if(document.documentElement.dataset.material!=='dcomp')return;
+    const root=stageRef.current;
+    if(!root||data.miniOpen||!data.state.settings.visible){
+      lastDragDockKey.current='';
+      reportGlassRects([]);
+      return;
+    }
+    // During dragging, main.ts translates the underlay atomically via MOVE_PREFIX.
+    // Skip redundant DOM reads & glass-rects IPC unless the dock layout itself flipped/changed.
+    if(dragging&&lastGlassRects.current&&lastGlassRects.current.length>0&&lastDragDockKey.current===dragDockKey){
+      return;
+    }
+    const rects:GlassRect[]=[];
+    for(const node of root.querySelectorAll<HTMLElement>('[data-glass-id]')){
+      const id=node.getAttribute('data-glass-id');
+      if(!id)continue;
+      const raw=node.getBoundingClientRect();
+      if(raw.width<=1||raw.height<=1)continue;
+      let rawLeft=raw.left,rawTop=raw.top,rawRight=raw.right,rawBottom=raw.bottom;
+      if(node.dataset.glassUnscaled==='true'&&node.offsetWidth>0&&node.offsetHeight>0){
+        const cx=raw.left+raw.width/2,cy=raw.top+raw.height/2;
+        rawLeft=cx-node.offsetWidth/2;
+        rawTop=cy-node.offsetHeight/2;
+        rawRight=cx+node.offsetWidth/2;
+        rawBottom=cy+node.offsetHeight/2;
+      }
+      const left=Math.max(0,rawLeft);
+      const top=Math.max(0,rawTop);
+      const right=Math.min(innerWidth,rawRight);
+      const bottom=Math.min(innerHeight,rawBottom);
+      const width=right-left;
+      const height=bottom-top;
+      if(width<=1||height<=1)continue;
+      const rawRadius=Number(node.getAttribute('data-glass-radius')||'20')||20;
+      const radius=round2(Math.max(0,Math.min(rawRadius,width/2,height/2)));
+      rects.push({id,x:round2(left),y:round2(top),width:round2(width),height:round2(height),radius});
+    }
+    lastDragDockKey.current=dragDockKey;
+    reportGlassRects(rects);
+  },[data.miniOpen,data.state.settings.visible,dragging,dragDockKey,reportGlassRects]);
+
+  const syncRegions=useCallback(()=>{
+    const root=stageRef.current;
+    if(!root)return;
+    const rects:GlassRegion[]=[...silhouette];
+    for(const node of root.querySelectorAll('[data-region]')){
+      const raw=node.getBoundingClientRect();
+      if(raw.width<=0||raw.height<=0)continue;
+      const pad=Number(node.getAttribute('data-region-pad')||'0')||0;
+      const x=Math.max(0,Math.floor(raw.x-pad));
+      const y=Math.max(0,Math.floor(raw.y-pad));
+      const right=Math.min(innerWidth,Math.ceil(raw.x+raw.width+pad));
+      const bottom=Math.min(innerHeight,Math.ceil(raw.y+raw.height+pad));
+      const width=right-x;
+      const height=bottom-y;
+      if(width<=0||height<=0)continue;
+      const attrRadius=Number(node.getAttribute('data-region-radius')||'');
+      const radius=Number.isFinite(attrRadius)&&attrRadius>0
+        ?attrRadius
+        :node.classList.contains('pet-rest-pill')?6:20;
+      rects.push({x,y,width,height,radius});
+    }
+    if(!sameRegions(lastRegions.current,rects)){
+      lastRegions.current=rects;
+      run('regions',rects).catch(e=>{
+        lastRegions.current=[];
+        onError(e);
+      });
+    }
+    syncGlassRects();
+  },[silhouette,onError,syncGlassRects]);
+
+  useLayoutEffect(()=>{
+    syncRegions();
+    const root=stageRef.current;
+    if(!root)return;
+    const observer=new ResizeObserver(syncRegions);
+    for(const node of root.querySelectorAll('[data-region],[data-glass-id]'))observer.observe(node);
+    window.addEventListener('resize',syncRegions);
+    const frame=requestAnimationFrame(syncRegions);
+    return ()=>{
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize',syncRegions);
+      observer.disconnect();
+    };
+  },[syncRegions,controlsOpen,compactBar,dragging,data.miniOpen,noticeCount,notificationsOpen,tipKey,
+    toolbar.x,toolbar.y,toolbar.width,toolbar.height,toolbarSide,
+    p.x,p.y,p.width,p.height,visiblePet.x,visiblePet.y,visiblePet.width,visiblePet.height,
+    showBubble,data.companionBubble,placeBubbleBelow,bubbleTop,error]);
+
+  useEffect(()=>{
+    if(!data.state.settings.idleActions||data.state.settings.reducedMotion)return;
+    const timer=setInterval(()=>{
+      if(document.hidden||count||!data.state.settings.visible)return;
+      const ids=['wave','stretch','look'].filter(id=>data.character.actions[id]);
+      if(ids.length)run('action',{id:ids[Math.floor(Math.random()*ids.length)]}).catch(()=>{});
+    },Math.max(15,data.state.settings.idleFrequency??45)*1000);
+    return ()=>clearInterval(timer);
+  },[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible,data.character.actions]);
+
+  useEffect(()=>{
+    if(dragging)cancelCollapse();
+  },[dragging,cancelCollapse]);
+
+  // 40px enter / 56px leave hysteresis around the visible character & Star-Orbit Dock anchor.
+  const handleStagePointerMove=(e:React.PointerEvent<HTMLDivElement>)=>{
+    if(compactBar||data.miniOpen||dragging)return;
+    const distPet=distanceToRect(e.clientX,e.clientY,visiblePet);
+    const distBar=distanceToRect(e.clientX,e.clientY,toolbar);
+    const dockNode=stageRef.current?.querySelector<HTMLElement>('.star-orbit-bar');
+    const distDock=dockNode?distanceToRect(e.clientX,e.clientY,dockNode.getBoundingClientRect()):Infinity;
+    const dist=Math.min(distPet,distBar,distDock);
+    if(!nearRef.current){
+      if(dist<=PROXIMITY_ENTER_PX)enterNear();
+    }else if(dist<=PROXIMITY_LEAVE_PX){
+      cancelCollapse();
+    }else{
+      scheduleCollapse(CONTROLS_COLLAPSE_MS);
+    }
+  };
+
+  return <div
+    className="stage"
+    data-reduced-motion={reduced||undefined}
+    ref={stageRef}
+    onPointerMove={handleStagePointerMove}
+    onPointerLeave={()=>{if(!dragging)scheduleCollapse(CONTROLS_COLLAPSE_MS);}}
+    onTransitionEnd={syncRegions}
+    onClickCapture={e=>{
+      if(!menuOpen||e.button===2)return;
+      e.preventDefault();
+      e.stopPropagation();
+      run('menu-close').catch(onError);
+    }}>
+    {!compactBar&&<PetView data={data} dragging={dragging} onError={onError}/>}
+    {!data.miniOpen&&<PetArcControls
+      open={controlsOpen}
+      compactBar={compactBar}
+      miniOpen={Boolean(data.miniOpen)}
+      menuOpen={menuOpen}
+      notificationsOpen={notificationsOpen}
+      noticeCount={noticeCount}
+      toolbar={toolbar}
+      pet={p}
+      silhouette={visiblePet}
+      toolbarSide={toolbarSide}
+      status={petStatus}
+      onError={onError}
+      onFocusWithinChange={handleFocusWithin}
+      onHoverChange={handleProximity}
+      onTipChange={setTipKey}/>}
+    {showBubble&&<aside
+      className="pet-caption codex-glass glass"
+      role="status"
+      data-region
+      data-region-pad="6"
+      data-region-radius="18"
+      data-glass-id="pet-caption"
+      data-glass-radius="18"
+      style={{
+        ...overlayRow(area,innerWidth,center,220),
+        ...(placeBubbleBelow?{top:toolbar.y+46}:{bottom:innerHeight-bubbleTop+5}),
+      }}>
+      {data.companionBubble}
+    </aside>}
+    {error&&<div
+      data-region
+      data-region-pad="4"
+      data-region-radius="16"
+      data-glass-id="overlay-error"
+      data-glass-radius="16"
+      className="error codex-glass glass"
+      role="alert"
+      style={{...errorBox,top:Math.max(0,Math.min(toolbar.y+46,area.y+area.height-84,innerHeight-84))}}>
+      {error}
+      <button type="button" aria-label="關閉提示" onClick={clear}><Icon name="close"/></button>
+    </div>}
+  </div>;
+}
+
+function App(){
+  const [data,setData]=useState<any>();
+  const [error,setError]=useState('');
+
+  useEffect(()=>{
+    const off=api.on('state',setData);
+    const layout=api.on('layout',v=>setData((d:any)=>d?{...d,layout:v}:d));
+    void run('snapshot').then(initial=>setData((current:any)=>current??initial)).catch(()=>setError('無法讀取桌寵狀態'));
+    return ()=>{off();layout();};
+  },[]);
+
+  const font=data?.fonts?.font??data?.state?.settings?.font;
+  const fontSize=data?.state?.settings?.fontSize;
+  const loaded=data!==undefined;
+  const glassTransparency=data?.glassTransparency;
+  const glassPreset=data?.glassPreset;
+
+  useLayoutEffect(()=>{
+    if(!loaded)return;
+    applyGlassTransparency(glassTransparency??DEFAULT_GLASS_TRANSPARENCY);
+    applyGlassPreset(glassPreset??DEFAULT_GLASS_PRESET);
+  },[loaded,glassTransparency,glassPreset]);
+
+  useLayoutEffect(()=>{
+    if(!loaded)return;
+    if(font)document.documentElement.style.setProperty('--font',font);
+    if(fontSize)document.documentElement.style.setProperty('--size',fontSize+'px');
+  },[loaded,font,fontSize]);
+
+  if(!data)return null;
+  const onError=(e:any)=>setError(e?.message??'操作失敗');
+  const clear=()=>setError('');
+
+  return <>
+    {view==='card'
+      ?<CardView data={data} onError={onError} error={error} clear={clear}/>
+      :view==='mini'
+      ?<MiniView data={data}/>
+      :view==='settings'
+      ?<SettingsView data={data} onError={onError}/>
+      :view==='companion'
+      ?<CompanionView data={data.companion} sendKey={data.state.settings.sendKey} avatarDataUri={data.avatarDataUri}/>
+      :<Overlay data={data} onError={onError} error={error} clear={clear}/>}
+    {view&&view!=='overlay'&&view!=='card'&&error&&<div className="error" role="alert" onClick={clear}>{error}</div>}
+  </>;
+}
+
+document.title=view==='card'?'Gemini 桌寵 · 浮動卡片'
+  :view==='mini'?'Gemini 桌寵 · 快速聊天'
+  :view==='settings'?'Gemini 桌寵 · 設定'
+  :view==='companion'?'Gemini 桌寵 · 碎碎念'
+  :'Gemini 桌寵';
+
 createRoot(document.getElementById('app')!).render(<App/>);

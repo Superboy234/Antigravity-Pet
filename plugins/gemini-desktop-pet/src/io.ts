@@ -4,6 +4,22 @@ export const DATA=process.env.GEMINI_PET_DATA||path.join(os.homedir(),'.gemini/a
 export function read<T>(file:string,fallback:T):T{try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}catch{return fallback;}}
 export function atomic(file:string,value:unknown){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.'+randomUUID()+'.tmp';fs.writeFileSync(tmp,JSON.stringify(value,null,2),'utf8');fs.renameSync(tmp,file);}
 export function emit(value:object){atomic(path.join(DATA,'inbox',randomUUID()+'.json'),value);}
+export function inboxBatch(dir:string) {
+ let entries:string[];
+ try {entries=fs.readdirSync(dir);}
+ catch(error) {
+  if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error;
+  fs.mkdirSync(dir,{recursive:true});
+  return {names:[],more:false};
+ }
+ const names:string[]=[];
+ for(const name of entries) {
+  if(!name.endsWith('.json'))continue;
+  if(names.length===200)return {names,more:true};
+  names.push(name);
+ }
+ return {names,more:false};
+}
 export function diagnostic(kind:string,source:string,code:string){if(![kind,source,code].every(v=>/^[a-z0-9_.-]{1,100}$/.test(v)))return;const dir=path.join(DATA,'diagnostics');fs.mkdirSync(dir,{recursive:true});const day=new Date().toISOString().slice(0,10);fs.appendFileSync(path.join(dir,day+'.jsonl'),JSON.stringify({at:Date.now(),kind,source,code})+'\n');pruneDiagnostics();}
 
 export function pruneDiagnostics(){const dir=path.join(DATA,'diagnostics');if(!fs.existsSync(dir))return;for(const name of fs.readdirSync(dir))if(/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)&&Date.now()-Date.parse(name.slice(0,10))>7*86400000)try{fs.unlinkSync(path.join(dir,name));}catch{}}

@@ -1,0 +1,1136 @@
+/* ==========================================================================
+   Main Transparent Stage (Pet Canvas + Caption + 1:1 Codex Integrated Pill)
+   ========================================================================== */
+
+.stage {
+  height: 100vh;
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+}
+
+.pet {
+  position: absolute;
+  touch-action: none;
+  user-select: none;
+}
+
+.pet-caption {
+  position: absolute;
+  pointer-events: none;
+  padding: 9px 14px;
+  border-radius: 18px;
+  font-size: clamp(12.5px, calc(var(--size) - 0.5px), 15px);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.stage :where(.toolbar, .card, .activity, .context-menu, .error) button {
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stage button:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ==========================================================================
+   Minimal Concentric Single-Pill Dock (極簡同心圓統一單藥丸工具列)
+   - Rest: 28×5px subtle frosted Home-Indicator bar (zero red/orange dots)
+   - Expanded: 40px unified pill (r=20px, 1px border + 3px pad = 4px inset, inner 38×32px r=16px)
+   ========================================================================== */
+
+.pet-arc-controls,
+.star-orbit-bar {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  z-index: 4;
+  pointer-events: none;
+}
+
+/* Resting state: ultra-minimal 28×5px frosted micro-indicator bar */
+.star-rest-gem {
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 5px;
+  min-width: 28px;
+  min-height: 5px;
+  padding: 0;
+  border-radius: 999px;
+  background: light-dark(rgba(15, 23, 42, 0.22), rgba(255, 255, 255, 0.30));
+  border: 0.5px solid light-dark(rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.14));
+  box-shadow: 0 2px 8px light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.26));
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity 160ms ease,
+    transform 180ms var(--ease-out),
+    background-color 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.star-orbit-bar[data-flipped="true"] .star-rest-gem {
+  top: auto;
+  bottom: 3px;
+}
+
+.star-rest-gem[data-has-notice="true"] {
+  background: light-dark(rgba(109, 124, 255, 0.55), rgba(167, 155, 255, 0.65));
+  box-shadow: 0 0 10px rgba(139, 128, 255, 0.36);
+  opacity: 0.9;
+}
+
+.star-rest-gem:hover {
+  opacity: 1;
+  background: light-dark(rgba(15, 23, 42, 0.34), rgba(255, 255, 255, 0.48));
+}
+
+.pet-arc-controls[data-open="true"] .star-rest-gem {
+  opacity: 0;
+  transform: translateX(-50%) scaleX(0.6);
+  pointer-events: none;
+}
+
+/* Expanded Minimal Concentric Single-Pill Dock */
+.star-orbit-dock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  pointer-events: none;
+  transform-origin: center center;
+  transition:
+    opacity 150ms ease,
+    transform 190ms var(--ease-out);
+}
+
+.star-orbit-dock[data-open="false"] {
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+}
+
+.star-orbit-dock[data-open="true"] {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Unified Single Pill: 40px outer height, r=20px, 1px border + 3px pad = exact 4px concentric inset */
+.star-unified-pill,
+.star-main-capsule {
+  height: 40px;
+  min-height: 40px;
+  padding: 3px;
+  border-radius: 20px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+  background: var(--glass-fill);
+  color: var(--codex-text);
+  pointer-events: auto;
+}
+
+:root[data-material="css"] .star-unified-pill,
+:root[data-material="css"] .star-main-capsule {
+  background: light-dark(rgba(247, 249, 255, 0.94), rgba(27, 30, 43, 0.94));
+  box-shadow: 0 6px 20px light-dark(rgba(15, 23, 42, 0.12), rgba(0, 0, 0, 0.36));
+}
+
+/* Whisper-thin 1×14px soft divider between concentric pill buttons */
+.dock-sep {
+  width: 1px;
+  height: 14px;
+  flex: none;
+  background: light-dark(rgba(15, 23, 42, 0.08), rgba(255, 255, 255, 0.09));
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.star-unified-pill button:enabled:is(:hover, :focus-visible, [aria-expanded="true"]) + .dock-sep,
+.star-unified-pill .dock-sep:has(+ button:enabled:is(:hover, :focus-visible, [aria-expanded="true"])) {
+  opacity: 0;
+}
+
+/* Concentric Capsule Action Buttons (38×32px, r=16px = 20px outer - 4px inset) */
+.star-dock-btn,
+.star-chat-btn,
+.star-orb-btn {
+  position: relative;
+  width: 38px;
+  height: 32px;
+  min-width: 38px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--codex-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    transform 120ms ease,
+    background-color 140ms ease,
+    box-shadow 140ms ease,
+    color 120ms ease;
+}
+
+.star-foreground-btn {
+  width: 34px;
+  min-width: 34px;
+}
+
+:is(.star-dock-btn, .star-chat-btn, .star-orb-btn):hover:enabled,
+:is(.star-dock-btn, .star-chat-btn, .star-orb-btn):focus-visible {
+  background: var(--lens-bg);
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+  outline: none;
+}
+
+:is(.star-dock-btn, .star-chat-btn, .star-orb-btn):active:enabled {
+  background: var(--lens-bg-active);
+  box-shadow: var(--lens-shadow-sm);
+  transform: scale(0.96);
+}
+
+.star-orb-btn[aria-expanded="true"] {
+  color: var(--codex-text-strong);
+  background: var(--lens-bg);
+  box-shadow: var(--lens-shadow-sm);
+}
+
+.star-orbit-dock[data-open="false"] :is(.star-unified-pill, .star-main-capsule, .star-dock-btn, .star-chat-btn, .star-orb-btn) {
+  pointer-events: none;
+}
+
+/* Disable ::after pseudo-tooltip inside win overlay (Win32 SetWindowRgn clips ::after);
+   use real DOM .star-glass-tip registered in [data-region] instead. */
+.star-orbit-bar [data-tip]::after {
+  display: none;
+}
+
+@keyframes star-tip-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.star-glass-tip {
+  position: absolute;
+  top: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 3px 9px;
+  border-radius: 10px;
+  font: 500 11px/1.3 var(--font);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 40;
+  text-shadow: none;
+  color: light-dark(#1a1c1f, #eef0f8);
+  background: light-dark(rgba(247, 249, 255, 0.94), rgba(27, 30, 43, 0.92));
+  border: 1px solid light-dark(rgba(15, 23, 42, 0.10), rgba(255, 255, 255, 0.14));
+  box-shadow:
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.70), rgba(255, 255, 255, 0.10)),
+    0 4px 12px light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.30));
+  animation: star-tip-in 120ms ease both;
+}
+
+.star-glass-tip[data-pos="above"] {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+/* Bell + 12px refined starlight gradient unread badge */
+.pill-bell-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.notice-badge,
+.notice-count {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--notice-badge-fill);
+  color: #ffffff;
+  font: 600 8.5px/1 var(--font);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  text-shadow: none;
+  pointer-events: none;
+  box-shadow: 0 0 0 1.5px light-dark(rgba(255, 255, 255, 0.85), rgba(24, 24, 24, 0.85));
+}
+
+.toolbar-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 32px;
+  border-radius: 16px;
+  flex: none;
+  color: var(--codex-text-tertiary);
+  cursor: grab;
+  touch-action: none;
+}
+
+.toolbar-grip:hover {
+  color: var(--codex-text);
+}
+
+.toolbar-grip:active {
+  cursor: grabbing;
+}
+
+.notice-chevron {
+  transition: transform 140ms var(--ease-out);
+}
+
+.notice-chevron[data-side="above"] {
+  transform: rotate(180deg);
+}
+
+/* ==========================================================================
+   Standalone Transparent Card Window (?view=card)
+   100% transparent root under dcomp/css — zero square outer wrapper!
+   ========================================================================== */
+
+.card-window-root {
+  position: relative;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  overflow: visible;
+  user-select: none;
+}
+
+/* Legacy Acrylic fallback for cardWin (only applies when ?material=acrylic) */
+:root[data-material="acrylic"][data-view="card"] .card-window-root {
+  padding: 0;
+  align-items: stretch;
+  gap: 0;
+  overflow: hidden;
+}
+
+:root[data-material="acrylic"][data-view="card"] .card-window-root:not([data-mode="empty"]):not(:empty) {
+  width: 100%;
+  min-height: 100vh;
+  border-radius: var(--win-radius, 8px);
+  color: var(--ink);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-flat);
+  text-shadow: var(--text-shadow);
+}
+
+:root[data-material="acrylic"][data-view="card"] .card-window-root :is(.activity-card, .notice-row.card, .context-menu) {
+  width: 100%;
+  max-width: none;
+  border-radius: var(--win-radius, 8px);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+:root[data-material="acrylic"][data-view="card"] .activity-stack {
+  width: 100%;
+  padding-bottom: 0;
+}
+
+:root[data-material="acrylic"][data-view="card"] .activity-stack-stage {
+  width: 100%;
+}
+
+:root[data-material="acrylic"][data-view="card"] .activity-stack-back {
+  display: none;
+}
+
+/* Shared Status Icon & Compact 2-Line Typography (13px / 16px) */
+.card-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0;
+}
+
+.card-copy strong,
+.card-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-copy strong {
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--codex-text-strong);
+}
+
+.card-copy span {
+  color: var(--codex-text-secondary);
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 400;
+}
+
+.status-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+
+.status-icon[data-status="done"] {
+  color: var(--success);
+}
+
+.status-icon[data-status="waiting"],
+.status-icon[data-status="unknown"] {
+  color: var(--warning);
+}
+
+.status-icon[data-status="error"] {
+  color: var(--danger);
+}
+
+/* ==========================================================================
+   1:1 Codex Activity Card (330×56px · r=32px · 3-Layer Stack)
+   ========================================================================== */
+
+.activity-stack {
+  position: relative;
+  width: 330px;
+  max-width: 100%;
+  flex: none;
+}
+
+.activity-stack[data-stack-depth="2"] {
+  padding-bottom: 8px;
+}
+
+.activity-stack[data-stack-depth="3"] {
+  padding-bottom: 16px;
+}
+
+.activity-stack-stage {
+  position: relative;
+  width: 330px;
+  max-width: 100%;
+}
+
+/* Back stack cards: Layer 1 (y:+8px scale:0.94), Layer 2 (y:+16px scale:0.86) */
+.activity-stack-back {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 56px;
+  border-radius: 32px;
+  pointer-events: none;
+  transform-origin: center bottom;
+  box-shadow:
+    inset 0 -1px 2px var(--specular-bottom),
+    0 4px 14px var(--drop-shadow);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, transparent 56%, rgba(0, 0, 0, 0.55) 78%, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, transparent 56%, rgba(0, 0, 0, 0.55) 78%, #000 100%);
+  transition: transform 220ms var(--ease-out), opacity 180ms ease;
+}
+
+:root[data-material="dcomp"] .activity-stack-back {
+  box-shadow: 0 4px 16px var(--drop-shadow);
+}
+
+.activity-stack-back-1 {
+  z-index: 2;
+  transform: translateY(8px) scale(0.94);
+  opacity: 0.88;
+}
+
+.activity-stack-back-2 {
+  z-index: 1;
+  transform: translateY(16px) scale(0.86);
+  opacity: 0.72;
+}
+
+.activity-card {
+  position: relative;
+  z-index: 3;
+  width: 330px;
+  max-width: 100%;
+  min-height: 56px;
+  border-radius: 32px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: visible;
+  touch-action: pan-y;
+  will-change: transform;
+  transition:
+    transform 220ms var(--ease-out),
+    opacity 180ms ease;
+}
+
+.activity-card[data-swiping="true"] {
+  transition: none;
+}
+
+.activity-card[data-dismissing="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.activity-row-body {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.activity-card .activity-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  border-radius: 16px;
+}
+
+.activity-card .activity-open:hover:enabled,
+.activity-card .activity-open:active:enabled {
+  background: transparent;
+}
+
+/* Restrained cool starlight shimmer when active/loading */
+@keyframes liquid-shimmer {
+  0% { background-position: 160% 0; }
+  45%, 100% { background-position: -80% 0; }
+}
+
+.activity-card[data-loading="true"] .card-copy :is(strong, span),
+.activity-card .card-copy[data-loading="true"] :is(strong, span) {
+  background-image: linear-gradient(
+    100deg,
+    currentColor 30%,
+    var(--shimmer-glint) 50%,
+    currentColor 70%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+  animation: liquid-shimmer 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Hover-reveal Right Action Cluster (32×32px Codex Circles) + Text Fade Mask */
+.activity-actions {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 150ms ease;
+}
+
+.activity-card:is(:hover, :focus-within) .activity-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.activity-card:is(:hover, :focus-within):has(.activity-actions) .card-copy {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 82px), transparent calc(100% - 6px));
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 82px), transparent calc(100% - 6px));
+}
+
+.activity-actions button {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: light-dark(rgba(235, 238, 246, 0.86), rgba(42, 46, 62, 0.84));
+  color: light-dark(#52525b, #d8dceb);
+  box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0.10)), 0 1px 4px rgba(0, 0, 0, 0.16);
+  transition:
+    transform 160ms var(--lens-spring),
+    background 140ms ease,
+    box-shadow 150ms ease,
+    color 120ms ease;
+}
+
+.activity-actions button:hover:enabled,
+.activity-actions button:focus-visible {
+  background: var(--lens-bg), light-dark(rgba(247, 249, 255, 0.78), rgba(54, 59, 78, 0.86));
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+  transform: scale(1.05);
+  outline: none;
+}
+
+.activity-actions button:active:enabled {
+  background: var(--lens-bg-active), light-dark(rgba(238, 242, 252, 0.84), rgba(64, 70, 92, 0.90));
+  transform: scale(0.95);
+}
+
+/* Top-left Hover Dismiss Circle Button (20×20px · Codex -top-1 left-0) */
+.activity-dismiss-float {
+  position: absolute;
+  top: -4px;
+  left: 0;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  padding: 0;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 6;
+  opacity: 0;
+  transform: scale(0.86);
+  pointer-events: none;
+  color: light-dark(#5d5d5d, #cfcfcf);
+  background: light-dark(rgba(244, 244, 245, 0.95), rgba(40, 40, 40, 0.95));
+  border: 1px solid var(--glass-border);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  transition:
+    opacity 140ms ease,
+    transform 150ms var(--ease-out),
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.activity-card:is(:hover, :focus-within) .activity-dismiss-float {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.activity-dismiss-float:hover:enabled {
+  background: light-dark(#d92d4a, #ef4444);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+/* Inline 1-Row Follow-Up Reply Composer inside Activity Card */
+.activity-inline-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--codex-border);
+}
+
+.activity-reply-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 28px;
+  max-height: 84px;
+  padding: 5px 10px;
+  border-radius: 14px;
+  border: 1px solid var(--codex-border);
+  background: var(--card-sub);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+  resize: none;
+  outline: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.activity-reply-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--card-sub-hover);
+}
+
+.activity-inline-reply button {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  flex: none;
+  padding: 0;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.activity-inline-reply button[type="submit"],
+.activity-inline-reply .primary {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border: 0;
+}
+
+.activity-reply-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  padding: 0 4px;
+}
+
+/* ==========================================================================
+   Permission Card (Recessed Command Well + Semantic Pill Trio)
+   ========================================================================== */
+
+.permission-card {
+  gap: 10px;
+}
+
+.permission-cmd-wrap {
+  position: relative;
+  border-radius: 14px;
+  background: var(--card-sub);
+  border: 1px solid var(--codex-border);
+  overflow: hidden;
+}
+
+.permission-cmd-wrap .activity-permission-command,
+.permission-cmd-wrap code {
+  display: block;
+  min-height: 36px;
+  max-height: 112px;
+  margin: 0;
+  padding: 8px 36px 8px 12px;
+  font: 400 12px/1.45 var(--font-mono);
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  user-select: text;
+}
+
+.activity-permission-command span {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.cmd-copy-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  background: var(--card-sub-hover);
+  border: 1px solid var(--codex-border);
+}
+
+.cmd-copy-btn:hover:enabled {
+  background: var(--hover);
+  color: var(--ink-strong);
+}
+
+.cmd-copy-btn[data-copied="true"] {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 38%, transparent);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+
+/* Semantic Pill Trio (32px height, 9999px radius) */
+.activity-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+}
+
+.activity-options button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--card-sub);
+  border: 1px solid var(--codex-border);
+  color: var(--ink);
+}
+
+.activity-options button.perm-btn-allow {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border-color: transparent;
+  font-weight: 600;
+  text-shadow: none;
+}
+
+.activity-options button.perm-btn-allow:hover:enabled {
+  filter: brightness(1.06);
+}
+
+.activity-options button.perm-btn-always {
+  background: var(--card-sub-hover);
+  color: var(--ink-strong);
+  border: 1px solid var(--codex-border-strong);
+}
+
+.activity-options button.perm-btn-always:hover:enabled {
+  background: var(--hover);
+}
+
+.activity-options button.perm-btn-deny {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
+.activity-options button.perm-btn-deny:hover:enabled {
+  background: var(--danger-hover);
+}
+
+/* ==========================================================================
+   Expanded Independent Floating 18px Cards (8px Transparent Gap, Zero Seam)
+   ========================================================================== */
+
+.notice-sheet {
+  width: 330px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.notice-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+.notice-sheet-badge,
+.notice-clear-all,
+.notice-collapse-btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--codex-text);
+}
+
+.notice-sheet-badge {
+  color: var(--codex-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notice-clear-all:hover:enabled {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.notice-collapse-btn:hover:enabled {
+  color: var(--codex-text-strong);
+}
+
+.notice-sheet-list,
+.activity-expanded-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 306px;
+  margin: -4px -8px -10px;
+  padding: 4px 8px 10px;
+  overflow-y: auto;
+  overflow-x: visible;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scrollbar-width: none;
+  background: transparent;
+}
+
+.notice-sheet-list::-webkit-scrollbar,
+.activity-expanded-list::-webkit-scrollbar {
+  display: none;
+}
+
+/* Each expanded card is an independent 18px rounded glass card */
+.notice-row.card,
+.activity-expanded-card {
+  position: relative;
+  width: 100%;
+  min-height: 56px;
+  border-radius: 18px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  touch-action: pan-y;
+  will-change: transform;
+  transition:
+    transform 200ms var(--ease-out),
+    opacity 180ms ease;
+}
+
+.activity-expanded-card {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.notice-row.card[data-swiping="true"],
+.activity-expanded-card[data-swiping="true"] {
+  transition: none;
+}
+
+.notice-row.card[data-dismissing="true"],
+.activity-expanded-card[data-dismissing="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.notice-row-main.card-main,
+.notice-row .card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  border-radius: 12px;
+}
+
+.notice-row .card-main:hover:enabled,
+.notice-row .card-main:active:enabled {
+  background: transparent;
+}
+
+.notice-row-actions {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 140ms ease;
+}
+
+.notice-row.card:is(:hover, :focus-within) .notice-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.notice-row.card:is(:hover, :focus-within) .card-copy {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 76px), transparent calc(100% - 6px));
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 76px), transparent calc(100% - 6px));
+}
+
+.notice-row .follow,
+.notice-row .dismiss-notice {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 0;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: light-dark(rgba(235, 238, 246, 0.86), rgba(42, 46, 62, 0.84));
+  color: light-dark(#52525b, #d8dceb);
+  box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0.10)), 0 1px 3px rgba(0, 0, 0, 0.14);
+  transition:
+    transform 160ms var(--lens-spring),
+    background 140ms ease,
+    box-shadow 150ms ease,
+    color 120ms ease;
+}
+
+.notice-row .follow:hover:enabled,
+.notice-row .follow:focus-visible {
+  background: var(--lens-bg), light-dark(rgba(247, 249, 255, 0.78), rgba(54, 59, 78, 0.86));
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+  transform: scale(1.05);
+  outline: none;
+}
+
+.notice-row .follow:active:enabled {
+  transform: scale(0.95);
+}
+
+.notice-row .dismiss-notice:hover:enabled {
+  background: light-dark(#d92d4a, #ef4444);
+  color: #ffffff;
+  transform: scale(1.06);
+}
+
+.notice-row .dismiss-notice:active:enabled {
+  transform: scale(0.95);
+}
+
+/* ==========================================================================
+   1:1 Codex Minimal Rounded Context Menu (min-w 184px · r=16px · p=4px · 30px row)
+   ========================================================================== */
+
+.context-menu {
+  width: 188px;
+  min-width: 184px;
+  border-radius: 16px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  border-width: 1px;
+  border-color: var(--menu-border);
+}
+
+:root[data-material="css"] .context-menu {
+  background: var(--codex-surface-elevated);
+}
+
+.context-menu .menu-item,
+.context-menu button[role="menuitem"] {
+  position: relative;
+  width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 11px;
+  border: 0;
+  background: transparent;
+  color: var(--codex-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+  transition:
+    transform 120ms ease,
+    background-color 130ms ease,
+    box-shadow 130ms ease,
+    color 110ms ease;
+}
+
+.context-menu .menu-item:is(:hover, :focus-visible, [data-highlighted]),
+.context-menu button[role="menuitem"]:is(:hover, :focus-visible, [data-highlighted]) {
+  background: var(--lens-bg);
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+  outline: none;
+}
+
+.context-menu .menu-item:active:enabled,
+.context-menu button[role="menuitem"]:active:enabled {
+  background: var(--lens-bg-active);
+  box-shadow: var(--lens-shadow-sm);
+  transform: scale(0.98);
+}
+
+.context-menu .menu-sep,
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  border: 0;
+  background: var(--codex-border-subtle);
+}
+
+/* Reduced motion shimmer safeguard */
+@media (prefers-reduced-motion: reduce) {
+  .activity-card[data-loading="true"] .card-copy :is(strong, span),
+  .activity-card .card-copy[data-loading="true"] :is(strong, span) {
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+}
+
+[data-reduced-motion] .activity-card[data-loading="true"] .card-copy :is(strong, span),
+[data-reduced-motion] .activity-card .card-copy[data-loading="true"] :is(strong, span) {
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
+  animation: none;
+}

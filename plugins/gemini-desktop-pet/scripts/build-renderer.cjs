@@ -4,7 +4,8 @@ const path = require('node:path');
 const {buildSync} = require('esbuild');
 
 const project = path.resolve(__dirname, '..');
-const options = {absWorkingDir:project, bundle:true, platform:'browser', metafile:true, logOverride:{
+const options = {absWorkingDir:project, bundle:true, platform:'browser', metafile:true,
+  define:{'process.env.NODE_ENV':'"production"'}, logOverride:{
   'unsupported-dynamic-import':'error', 'unsupported-require-call':'error', 'indirect-require':'error',
 }};
 const contract = [
@@ -26,8 +27,10 @@ assert.deepEqual(Object.keys(viewInputs).filter(file=>!viewFiles.has(file) &&
   'Companion UI may use presentation, the contract and React UI dependencies');
 
 const renderer = buildSync({
-  ...options, entryPoints: ['src/renderer.tsx'], outfile: 'dist/renderer.js', write: false,
+  ...options, entryPoints: ['src/renderer.tsx'], outfile: 'dist/renderer.js', write: false, minify:true,
 });
+assert.ok(!Object.keys(renderer.metafile.inputs).some(file=>file.endsWith('.development.js')),
+  'Renderer must not ship development dependencies');
 assert.deepEqual(Object.keys(renderer.metafile.inputs)
   .filter(file => (/^src\/companion\//.test(file) && file !== 'src/companion/presentation.ts') ||
     (/^pet\/bridge-sdk\//.test(file) && !contract.includes(file))), [],

@@ -1,8 +1,13 @@
-import React,{useEffect,useRef,useState} from 'react';
-import {Character} from './core';import {framePlacement,type Rect} from './geometry';import {atlasImages,frameSource,referencedFrames,animationFrameTiming,AnimationClock} from './character-render';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {Character} from './core';
+import {framePlacement,type Rect} from './geometry';
+import {atlasImages,frameSource,referencedFrames,animationFrameTiming,AnimationClock} from './character-render';
 import {PetClicks,type PetClick} from './pet-click';
+import {Icon} from './icons';
+
 const api=()=>window.pet;
 let imageCache:{id:string;images:Promise<HTMLImageElement[]>}|undefined;
+
 function loadCharacterImages(c:Character):Promise<HTMLImageElement[]>{
  if(imageCache?.id===c.id)return imageCache.images;
  const images=Promise.all(atlasImages(c).map((_,i)=>new Promise<HTMLImageElement>((resolve,reject)=>{
@@ -14,6 +19,7 @@ function loadCharacterImages(c:Character):Promise<HTMLImageElement[]>{
  void images.catch(()=>{if(imageCache===entry)imageCache=undefined;});
  return images;
 }
+
 export async function characterMask(c:Character){
  const images=await loadCharacterImages(c),g=40,canvas=document.createElement('canvas');canvas.width=g;canvas.height=g;const ctx=canvas.getContext('2d',{willReadFrequently:true})!,union=new Uint8Array(g*g);
  let left=g,top=g,right=0,bottom=0;
@@ -34,11 +40,13 @@ export async function characterMask(c:Character){
  const rows:Rect[]=[];for(let y=0;y<g;y++){let start=-1;for(let x=0;x<=g;x++){if(x<g&&padded[y*g+x]&&start<0)start=x;if(start>=0&&(x===g||!padded[y*g+x])){rows.push({x:start/g,y:y/g,width:(x-start)/g,height:1/g});start=-1;}}}
  return {bounds,rows};
 }
+
 interface DragClicks {
  start:()=>number;
  cancel:(press:number)=>void;
  click:(press:number,click:PetClick)=>void;
 }
+
 export function usePetDrag<T extends HTMLElement>(enabled:boolean,onError:(e:any)=>void,clicks?:DragClicks){
  const capture=useRef<{element:T;id:number;press?:number}|undefined>(undefined);
  function release(){
@@ -91,7 +99,16 @@ export function usePetDrag<T extends HTMLElement>(enabled:boolean,onError:(e:any
   onMouseDown:(e:React.MouseEvent<T>)=>{if(e.button===2)void stop()?.catch(onError);},
  }};
 }
-export interface PetViewProps {data:any;dragging?:boolean;onError:(e:any)=>void;preview?:boolean;actionOverride?:string;actionEpoch?:number;}
+
+export interface PetViewProps {
+ data:any;
+ dragging?:boolean;
+ onError:(e:any)=>void;
+ preview?:boolean;
+ actionOverride?:string;
+ actionEpoch?:number;
+}
+
 const squishDuration=260;
 function squishScale(elapsed:number){
  if(elapsed<110){
@@ -101,29 +118,32 @@ function squishScale(elapsed:number){
  const rebound=(1-(elapsed-110)/(squishDuration-110))**2;
  return {x:1-.015*rebound,y:1+.035*rebound};
 }
+
 export function PetView({data,dragging=false,onError,preview=false,actionOverride,actionEpoch=0}:PetViewProps){
  const ref=useRef<HTMLCanvasElement>(null),latest=useRef({data,dragging,actionOverride,actionEpoch}),wakeRef=useRef<()=>void>(()=>{});latest.current={data,dragging,actionOverride,actionEpoch};
  const [clicks]=useState(()=>new PetClicks());
  const squishStarted=useRef<number|undefined>(undefined);
  const [particles,setParticles]=useState<{press:number;point:PetClick['point']}|undefined>();
  const settings=data.state.settings;
- const feedbackVisible=!preview&&!dragging&&!data.miniOpen&&!data.contextMenu&&settings.visible&&!settings.reducedMotion;
+ const menuOpen=Boolean(data.menuOpen??data.contextMenu);
+ const feedbackVisible=!preview&&!dragging&&!data.miniOpen&&!menuOpen&&settings.visible&&!settings.reducedMotion;
  const foreground=()=>void api().invoke('foreground').catch(onError);
  const drag=usePetDrag<HTMLCanvasElement>(!preview&&!data.miniOpen,onError,{
   start:()=>clicks.begin(),
   cancel:press=>clicks.reject(press),
   click:(press,click)=>{
    const {data:current,dragging:moving}=latest.current;
+   const currentMenuOpen=Boolean(current.menuOpen??current.contextMenu);
    if(current.companionEnabled){
     if(!clicks.accept(press,click,()=>void api().invoke('companion-touch',click.point).catch(onError),foreground))return;
    }else foreground();
    const s=current.state.settings;
-   if(moving||current.miniOpen||current.contextMenu||!s.visible||s.reducedMotion||document.hidden||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+   if(moving||current.miniOpen||currentMenuOpen||!s.visible||s.reducedMotion||document.hidden||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
    if(s.clickSquish){squishStarted.current=performance.now();wakeRef.current();}
    if(s.clickParticles)setParticles({press,point:click.point});
   },
  });
- useEffect(()=>()=>clicks.cancel(),[clicks,preview,data.companionEnabled,data.miniOpen,data.contextMenu,data.state.settings.visible]);
+ useEffect(()=>()=>clicks.cancel(),[clicks,preview,data.companionEnabled,data.miniOpen,menuOpen,data.state.settings.visible]);
  useEffect(()=>{
   if(!feedbackVisible||!settings.clickParticles)setParticles(undefined);
   if((!feedbackVisible||!settings.clickSquish)&&squishStarted.current!==undefined){squishStarted.current=undefined;wakeRef.current();}
@@ -182,18 +202,243 @@ export function PetView({data,dragging=false,onError,preview=false,actionOverrid
  {...drag.handlers}
  onPointerDown={e=>{
   if(preview||e.button!==0||data.miniOpen)return;
-  if(data.contextMenu){
+  if(menuOpen){
    e.preventDefault();
    api().invoke('menu-close').catch(onError);
    return;
   }
   drag.handlers.onPointerDown(e);
  }}
- onContextMenu={async e=>{if(preview)return;e.preventDefault();clicks.cancel();try{await drag.stop();await api().invoke('menu');}catch(error){onError(error);}}}
- onWheel={e=>{if(!preview)api().invoke('configure',{size:settings.size+(e.deltaY<0?10:-10)}).catch(onError);}}/>
+ onContextMenu={async e=>{if(preview)return;e.preventDefault();e.stopPropagation();clicks.cancel();try{await drag.stop();await api().invoke('menu');}catch(error){onError(error);}}}
+ onWheel={e=>{
+  if(preview||!e.ctrlKey||!e.deltaY||dragging||menuOpen)return;
+  const size=Math.max(100,Math.min(300,settings.size+(e.deltaY<0?10:-10)));
+  if(size!==settings.size)api().invoke('configure',{size}).catch(onError);
+ }}/>
  {feedbackVisible&&settings.clickParticles&&particles&&<span key={particles.press} className="pet-click-particles" aria-hidden="true"
   style={{left:data.layout.pet.x+particles.point.x*settings.size,top:data.layout.pet.y+particles.point.y*settings.size}}
   onAnimationEnd={e=>{if(e.target===e.currentTarget)setParticles(current=>current?.press===particles.press?undefined:current);}}>
   <i/><i/><i/><i/><i/><i/>
  </span>}</>;
+}
+
+export type PetDockStatus='idle'|'working'|'waiting'|'error'|'done';
+
+export interface PetArcControlsProps {
+ open:boolean;
+ compactBar:boolean;
+ miniOpen:boolean;
+ menuOpen:boolean;
+ notificationsOpen:boolean;
+ noticeCount:number;
+ toolbar:Rect;
+ pet:Rect;
+ silhouette?:Rect|null;
+ toolbarSide?:'above'|'below';
+ status?:PetDockStatus;
+ onError:(e:any)=>void;
+ onFocusWithinChange:(focused:boolean)=>void;
+ onHoverChange?:(inside:boolean)=>void;
+ onTipChange?:(tipKey:string)=>void;
+}
+
+const DOCK_HEIGHT=40;
+const DOCK_RADIUS=20;
+const DOCK_BELOW_GAP=6;
+const DOCK_ABOVE_GAP=7;
+
+export function PetArcControls({
+ open,compactBar,miniOpen,menuOpen,notificationsOpen,noticeCount,toolbar,pet,silhouette,toolbarSide,onError,onFocusWithinChange,onHoverChange,onTipChange,
+}:PetArcControlsProps){
+ const navRef=useRef<HTMLElement>(null);
+ const [activeTip,setActiveTip]=useState<{key:string;label:string;left:number;pos:'above'|'below'}|null>(null);
+ const toolbarDrag=usePetDrag<HTMLSpanElement>(compactBar&&!miniOpen&&!menuOpen,onError);
+ const visualPet=silhouette??pet;
+ const flipped=!compactBar&&(toolbarSide?toolbarSide==='above':toolbar.y+toolbar.height/2<visualPet.y+visualPet.height/2);
+ const expanded=open||compactBar;
+ const showNoticeBtn=noticeCount>0||notificationsOpen;
+ const dockWidth=86+(showNoticeBtn?40:0)+(compactBar?62:0);
+ const rawCenterX=Math.round(compactBar?toolbar.x+toolbar.width/2:visualPet.x+visualPet.width/2);
+ const halfW=Math.ceil(dockWidth/2);
+ const maxCenter=Math.max(halfW+4,Math.floor(innerWidth-halfW-4));
+ const centerX=Math.max(halfW+4,Math.min(maxCenter,rawCenterX));
+ const top=compactBar
+  ?Math.max(4,Math.min(Math.round(toolbar.y),Math.max(4,innerHeight-DOCK_HEIGHT-4)))
+  :flipped
+   ?Math.max(4,Math.round(visualPet.y-DOCK_HEIGHT-DOCK_ABOVE_GAP))
+   :Math.min(Math.round(visualPet.y+visualPet.height+DOCK_BELOW_GAP),Math.max(4,innerHeight-DOCK_HEIGHT-4));
+ const tipPos:'above'|'below'=flipped||top+DOCK_HEIGHT+36>innerHeight?'above':'below';
+ const invoke=(op:string,payload?:unknown)=>api().invoke(op,payload).catch(onError);
+
+ const showTip=(key:string,label:string,target:HTMLElement)=>{
+  if(menuOpen||miniOpen)return;
+  const nav=navRef.current;
+  if(!nav)return;
+  let cx=target.offsetWidth/2;
+  let cur:HTMLElement|null=target;
+  while(cur&&cur!==nav){
+   cx+=cur.offsetLeft;
+   cur=cur.offsetParent as HTMLElement|null;
+  }
+  const left=cur===nav
+   ?Math.round(cx)
+   :Math.round(target.getBoundingClientRect().left+target.getBoundingClientRect().width/2-nav.getBoundingClientRect().left);
+  setActiveTip(prev=>prev&&prev.key===key&&prev.label===label&&prev.left===left&&prev.pos===tipPos
+   ?prev:{key,label,left,pos:tipPos});
+ };
+ const hideTip=(key?:string)=>{
+  setActiveTip(prev=>!prev||(key&&prev.key!==key)?prev:null);
+ };
+
+ useEffect(()=>{
+  if(menuOpen||miniOpen||!expanded){
+   setActiveTip(null);
+  }
+ },[menuOpen,miniOpen,expanded]);
+
+ useLayoutEffect(()=>{
+  onTipChange?.(activeTip?`${activeTip.key}:${activeTip.left}:${activeTip.pos}:${activeTip.label}`:'');
+ },[activeTip,onTipChange]);
+
+ const openContextMenu=async(e:React.MouseEvent)=>{
+  e.preventDefault();
+  e.stopPropagation();
+  setActiveTip(null);
+  try{
+   await toolbarDrag.stop();
+   await api().invoke('menu');
+  }catch(error){
+   onError(error);
+  }
+ };
+
+ const noticeTipLabel=notificationsOpen?'收合通知':'通知';
+
+ return <nav
+  ref={navRef}
+  className="pet-arc-controls star-orbit-bar"
+  aria-label="桌寵工具列"
+  data-open={expanded?'true':'false'}
+  data-compact={compactBar?'true':undefined}
+  data-flipped={flipped?'true':undefined}
+  data-has-notice={showNoticeBtn?'true':undefined}
+  data-notices-open={notificationsOpen?'true':undefined}
+  style={{left:centerX,top,transform:'translateX(-50%)'}}
+  onPointerEnter={()=>onHoverChange?.(true)}
+  onPointerLeave={()=>{hideTip();onHoverChange?.(false);}}
+  onFocusCapture={()=>onFocusWithinChange(true)}
+  onBlurCapture={e=>{
+   if(!e.currentTarget.contains(e.relatedTarget as Node|null)){hideTip();onFocusWithinChange(false);}
+  }}
+  onContextMenu={openContextMenu}>
+  {!compactBar&&<button
+   type="button"
+   className="star-rest-gem pet-rest-pill"
+   tabIndex={expanded?-1:0}
+   aria-label="展開桌寵工具列"
+   data-has-notice={noticeCount>0?'true':undefined}
+   data-region={!expanded?'':undefined}
+   data-region-pad={!expanded?'10':undefined}
+   data-region-radius={!expanded?'6':undefined}
+   onPointerEnter={()=>onHoverChange?.(true)}
+   onClick={()=>onHoverChange?.(true)}
+   onContextMenu={openContextMenu}/>}
+
+  <div className="star-orbit-dock" data-open={expanded?'true':'false'}>
+   <div
+    className="star-unified-pill star-main-capsule codex-glass"
+    data-open={expanded?'true':'false'}
+    data-compact={compactBar?'true':undefined}
+    data-region={expanded?'':undefined}
+    data-region-pad={expanded?'6':undefined}
+    data-region-radius={expanded?String(DOCK_RADIUS):undefined}
+    data-glass-id={expanded?'star-dock-main':undefined}
+    data-glass-radius={expanded?String(DOCK_RADIUS):undefined}
+    data-glass-unscaled={expanded?'true':undefined}>
+    {compactBar&&<>
+     <span
+      className="toolbar-grip"
+      aria-hidden="true"
+      onPointerEnter={e=>showTip('grip','拖曳移動',e.currentTarget)}
+      onPointerLeave={()=>hideTip('grip')}
+      {...toolbarDrag.handlers}>
+      <Icon name="grip" size={14}/>
+     </span>
+     <span className="dock-sep" aria-hidden="true"/>
+    </>}
+    <button
+     type="button"
+     className="star-dock-btn star-chat-btn"
+     tabIndex={expanded?0:-1}
+     aria-label="快速聊天"
+     onPointerEnter={e=>showTip('chat','快速聊天',e.currentTarget)}
+     onPointerLeave={()=>hideTip('chat')}
+     onFocus={e=>showTip('chat','快速聊天',e.currentTarget)}
+     onBlur={()=>hideTip('chat')}
+     onClick={()=>void invoke('chat')}>
+     <Icon name="starChat" size={18} strokeWidth={1.75}/>
+    </button>
+    <span className="dock-sep" aria-hidden="true"/>
+    <button
+     type="button"
+     className="star-dock-btn star-orb-btn"
+     tabIndex={expanded?0:-1}
+     aria-label="碎碎念"
+     onPointerEnter={e=>showTip('companion','碎碎念',e.currentTarget)}
+     onPointerLeave={()=>hideTip('companion')}
+     onFocus={e=>showTip('companion','碎碎念',e.currentTarget)}
+     onBlur={()=>hideTip('companion')}
+     onClick={()=>void invoke('companion-open')}>
+     <Icon name="murmur" size={18} strokeWidth={1.75}/>
+    </button>
+    {showNoticeBtn&&<>
+     <span className="dock-sep" aria-hidden="true"/>
+     <button
+      type="button"
+      className="star-dock-btn star-orb-btn notice-toggle"
+      tabIndex={expanded?0:-1}
+      aria-label={notificationsOpen?'收合通知':'通知'}
+      aria-expanded={notificationsOpen}
+      onPointerEnter={e=>showTip('notice',noticeTipLabel,e.currentTarget)}
+      onPointerLeave={()=>hideTip('notice')}
+      onFocus={e=>showTip('notice',noticeTipLabel,e.currentTarget)}
+      onBlur={()=>hideTip('notice')}
+      onClick={()=>void invoke('toggle-notifications')}>
+      {notificationsOpen
+       ?<Icon name="down" size={17} strokeWidth={1.75} className="notice-chevron" data-side={flipped?'below':'above'}/>
+       :<span className="pill-bell-wrap" data-has-badge={noticeCount>0?'true':undefined}>
+        <Icon name="bell" size={17} strokeWidth={1.75}/>
+        {noticeCount>0&&<span className="notice-badge notice-count">{noticeCount>99?'99+':noticeCount}</span>}
+       </span>}
+     </button>
+    </>}
+    {compactBar&&<>
+     <span className="dock-sep" aria-hidden="true"/>
+     <button
+      type="button"
+      className="star-dock-btn star-foreground-btn"
+      tabIndex={expanded?0:-1}
+      aria-label="開啟 Antigravity"
+      onPointerEnter={e=>showTip('foreground','開啟 Antigravity',e.currentTarget)}
+      onPointerLeave={()=>hideTip('foreground')}
+      onFocus={e=>showTip('foreground','開啟 Antigravity',e.currentTarget)}
+      onBlur={()=>hideTip('foreground')}
+      onClick={()=>void invoke('foreground')}>
+      <Icon name="arrow" size={17} strokeWidth={1.75}/>
+     </button>
+    </>}
+   </div>
+  </div>
+
+  {activeTip&&expanded&&!menuOpen&&!miniOpen&&<span
+   className="star-glass-tip"
+   role="tooltip"
+   data-pos={activeTip.pos}
+   data-region=""
+   data-region-pad="6"
+   data-region-radius="12"
+   style={{left:activeTip.left}}>
+   {activeTip.label}
+  </span>}
+ </nav>;
 }

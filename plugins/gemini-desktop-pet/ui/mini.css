@@ -1,0 +1,378 @@
+/* ==========================================================================
+   1:1 Codex Quick-Chat Capsule (?view=mini · 330×40px · r=20px)
+   ========================================================================== */
+
+.mini-shell,
+.mini-input {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  height: 100vh;
+  padding: 10px 12px 12px;
+  border-radius: 20px;
+  font-size: clamp(13px, var(--size), 15px);
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  transition: border-radius 160ms var(--ease-out);
+}
+
+.mini-shell.compact,
+.mini-input.compact {
+  min-height: 40px;
+  padding: 3px 4px 3px 12px;
+  border-radius: 20px;
+  gap: 0;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* Under DirectComposition (?material=dcomp), preserve full 20px capsule corners */
+:root[data-material="dcomp"][data-view="mini"] :is(.mini-shell, .mini-input, .mini-shell.compact, .mini-input.compact) {
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  min-height: 40px;
+  border-radius: 20px;
+}
+
+/* Native Windows 11 DWM Acrylic fallback only: align outer shell to hardware 8px roundedCorners */
+:root[data-material="acrylic"][data-view="mini"] :is(.mini-shell, .mini-input, .mini-shell.compact, .mini-input.compact) {
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  min-height: 100vh;
+  border-radius: var(--win-radius, 8px);
+}
+
+.mini-input header,
+.candidate-heading,
+.mini-composer,
+.candidate-search,
+.mini-input button:is(.context-chip, .inline-context-item, .menu-item) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-input header,
+.candidate-heading {
+  justify-content: space-between;
+  padding-inline: 4px 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--codex-text-strong);
+}
+
+.mini-input header span,
+.candidate-heading span,
+.context-chip span,
+.inline-context-item span:nth-child(2) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mini-input .icon {
+  flex-shrink: 0;
+}
+
+/* Concentric Circular Capsule Controls (32×32px, r=16px = 20px outer - 4px inset) */
+.mini-input :is(.mini-close, .mini-clear-draft, .round, .mini-composer .primary, .candidate-heading button) {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  border: 0;
+  padding: 0;
+  background: var(--codex-ghost-hover);
+  color: var(--codex-text);
+  transition:
+    transform 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease,
+    filter 120ms ease;
+}
+
+.mini-input :is(.mini-close, .mini-clear-draft, .candidate-heading button) {
+  background: transparent;
+  color: var(--codex-text-secondary);
+}
+
+.mini-input button:is(.mini-close, .round, .candidate-heading button):hover:enabled,
+.mini-input button:is(.mini-close, .round, .candidate-heading button):focus-visible {
+  background: var(--lens-bg);
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+}
+
+.mini-input button.mini-clear-draft:hover:enabled {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.mini-input button:is(.mini-close, .mini-clear-draft, .round, .candidate-heading button):active:enabled {
+  background: var(--lens-bg-active);
+  transform: scale(0.96);
+}
+
+/* Composer Row */
+.mini-input .mini-composer {
+  order: 3;
+  flex-shrink: 0;
+  margin-top: auto;
+  gap: 6px;
+}
+
+.mini-input.compact .mini-composer {
+  margin-top: 0;
+  align-items: flex-end;
+}
+
+.mini-input:not(.compact) .mini-composer {
+  padding: 5px 6px 5px 10px;
+  border-radius: 18px;
+  border: 1px solid var(--codex-border);
+  background: var(--card-sub);
+}
+
+.mini-input .mini-composer .primary {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border: 0;
+  box-shadow: 0 2px 8px rgba(118, 108, 255, 0.34);
+}
+
+.mini-input .mini-composer .primary:hover:enabled {
+  filter: brightness(1.09);
+}
+
+.mini-input .mini-composer .primary:active:enabled {
+  filter: brightness(0.95);
+}
+
+.mini-input .mini-composer .primary:disabled {
+  background: var(--wash);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 0.65;
+}
+
+.mini-input .mini-composer textarea {
+  flex: 1;
+  resize: none;
+  min-width: 0;
+  min-height: 28px;
+  height: 28px;
+  padding: 3px 2px;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  color: var(--codex-text);
+  line-height: 22px;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+.mini-input.compact textarea {
+  white-space: pre-wrap;
+  margin-block: 2px;
+}
+
+.mini-input :is(textarea, input)::placeholder {
+  color: var(--codex-text-secondary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mini-input.compact textarea[data-fade-below="true"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+}
+
+.mini-input.compact:focus-within,
+.mini-input:not(.compact) .mini-composer:focus-within,
+.candidate-search:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--glass-border));
+}
+
+:root[data-material="dcomp"] .mini-input.compact:focus-within {
+  border-color: light-dark(rgba(109, 124, 255, 0.34), rgba(255, 255, 255, 0.24));
+}
+
+/* In-flight soft notice banner */
+.mini-inflight-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--codex-text-strong);
+}
+
+/* Context Chips & Inline Mentions */
+.context-chips,
+.inline-context,
+.receipt-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.context-chips,
+.inline-context {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.inline-context {
+  max-width: 42%;
+  align-self: flex-end;
+  scrollbar-width: none;
+}
+
+.mini-input :is(.context-chip, .inline-context-item, .receipt-actions button) {
+  flex: none;
+  padding: 4px 9px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  max-width: 100%;
+  background: var(--card-sub);
+  border: 1px solid var(--codex-border);
+}
+
+.mini-input .inline-context-item {
+  color: var(--accent);
+  font-weight: 600;
+  gap: 3px;
+  padding-inline: 7px;
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.mini-input button:is(.context-chip, .inline-context-item, .receipt-actions button):hover:enabled {
+  background: var(--hover);
+}
+
+.mini-input button:focus-visible {
+  outline-offset: -2px;
+}
+
+.mini-input .send-status {
+  padding-inline: 4px;
+  font-size: 12px;
+  color: var(--codex-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.mini-input.compact .send-status {
+  display: none;
+}
+
+.receipt-actions {
+  flex-wrap: wrap;
+}
+
+/* Expanded @ / + Candidate Menu & Prompt Fields */
+.mini-candidates {
+  flex: 1 1 auto;
+  overflow: auto;
+  min-height: 72px;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mini-candidates .menu-item {
+  width: 100%;
+  text-align: left;
+  border-radius: 12px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 0;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+
+.mini-candidates .menu-item b,
+.mini-candidates .menu-item .icon {
+  width: 18px;
+  text-align: center;
+  color: var(--accent);
+}
+
+.mini-candidates .menu-item:hover,
+.mini-candidates .menu-item.selected {
+  background: var(--lens-bg);
+  box-shadow: var(--lens-shadow-sm);
+  color: var(--codex-text-strong);
+}
+
+.candidate-search,
+.prompt-fields textarea {
+  border: 1px solid var(--codex-border);
+  background: var(--card-sub);
+  border-radius: 12px;
+  padding: 7px 10px;
+  margin-block: 4px;
+  color: var(--ink);
+}
+
+.candidate-search input.candidate-query {
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  outline: 0;
+  border: 0;
+}
+
+.candidate-hint,
+.prompt-fields small {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.candidate-hint {
+  text-align: center;
+  padding: 10px;
+}
+
+.prompt-fields,
+.prompt-fields label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.prompt-fields {
+  padding: 2px;
+  font-size: 13px;
+}
+
+.prompt-fields textarea {
+  resize: vertical;
+  min-width: 0;
+}
+
+.prompt-fields .primary {
+  justify-self: end;
+  border-radius: 9999px;
+  padding: 6px 14px;
+}

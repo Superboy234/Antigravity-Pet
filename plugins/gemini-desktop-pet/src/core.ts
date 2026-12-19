@@ -191,21 +191,36 @@ export function pruneConversations(s:PetState,now=Date.now()){
 }
 const rank:Record<Activity,number>={waiting:0,error:1,working:2,thinking:2,unknown:3,done:4,idle:5};
 export function activities(s:PetState):Conversation[]{return Object.values(s.conversations).filter(c=>!s.settings.excluded.includes(c.cid)).sort((a,b)=>rank[a.state]-rank[b.state]||b.at-a.at);}
-export function preferred(s:PetState):Conversation|undefined{const all=activities(s),urgent=all.find(c=>['waiting','error'].includes(c.state)&&(c.attentionAt??c.at)>(c.handledAt??0));if(urgent)return urgent;return all.find(c=>c.cid===s.trackedCid&&['working','thinking','unknown'].includes(c.state))??all.find(c=>['working','thinking','unknown'].includes(c.state))??all[0];}
+export function preferred(s:PetState,all=activities(s)):Conversation|undefined{
+ const urgent=all.find(c=>['waiting','error'].includes(c.state)&&(c.attentionAt??c.at)>(c.handledAt??0));
+ if(urgent)return urgent;
+ return all.find(c=>c.cid===s.trackedCid&&['working','thinking','unknown'].includes(c.state))??
+  all.find(c=>['working','thinking','unknown'].includes(c.state))??all[0];
+}
+// Keep this projection local to a synchronous update. Conversation objects are mutable.
+export function activitySummary(s:PetState){
+ const all=activities(s);
+ const active=all.filter(row=>['thinking','working','waiting','unknown'].includes(row.state));
+ // Unknown activities have a card but do not prevent the pet's idle actions.
+ const activeCount=active.reduce((count,row)=>row.state==='unknown'?count:count+1,0);
+ const needsAttention=all.some(row=>row.state==='waiting'||row.state==='error');
+ return {primary:preferred(s,all),active,activeCount,needsAttention};
+}
 export interface ActionSpec {frames:number[];fps:number;loop:boolean;blinkFrame?:number;durationMs?:number;frameDurationsMs?:number[];motion?:'breathe'|'think'|'work'|'wait'|'done'|'error'|'drag'|'wave'|'celebrate'|'stretch'|'look';}
 import {validHitRegions,type HitRegion} from './companion/presentation';
 export interface Character { hitRegions?:HitRegion[]; apiVersion:1|2; id:string;name:string;image:string;atlases?:Array<{image:string;width:number;height:number}>;frameSources?:Array<{atlas:number;rect:[number,number,number,number]}>;columns:number;rows:number;cellWidth:number;cellHeight:number;rects?:[number,number,number,number][];anchor:[number,number];hitbox:[number,number,number,number];actions:Record<string,ActionSpec>;fallback:string; }
 export function validateCharacter(c:Character):void {
   if(c.hitRegions!==undefined&&!validHitRegions(c.hitRegions))throw Error('角色互動區域不合法');
   if(!Array.isArray(c.anchor)||c.anchor.length!==2||c.anchor.some(x=>!Number.isFinite(x)||x<0||x>1))throw Error('角色錨點不合法');
-  if(![1,2].includes(c.apiVersion)||!/^[a-z0-9-]+$/.test(c.id)||!/^assets\/[a-zA-Z0-9_./-]+\.(png|webp)$/.test(c.image)||c.image.includes('..'))throw Error('角色格式或資產路徑不合法');
-  if(!Number.isInteger(c.columns)||!Number.isInteger(c.rows)||c.columns<1||c.rows<1||c.columns*c.rows>1024||c.cellWidth<1||c.cellHeight<1)throw Error('角色圖集尺寸不合法');
-  if(!c.actions?.[c.fallback]||!Array.isArray(c.hitbox)||c.hitbox.length!==4||c.hitbox.some(x=>!Number.isFinite(x)||x<0||x>1))throw Error('缺少角色回退或命中區域');
+  if(![1,2].includes(c.apiVersion)||typeof c.id!=='string'||!/^[a-z0-9-]+$/.test(c.id)||typeof c.name!=='string'||!/^assets\/[a-zA-Z0-9_./-]+\.(png|webp)$/.test(c.image)||c.image.includes('..'))throw Error('角色格式或資產路徑不合法');
+  if(!Number.isInteger(c.columns)||!Number.isInteger(c.rows)||c.columns<1||c.rows<1||c.columns*c.rows>1024||
+     ![c.cellWidth,c.cellHeight].every(n=>Number.isFinite(n)&&n>=1))throw Error('角色圖集尺寸不合法');
+  if(!c.actions||!Object.hasOwn(c.actions,c.fallback)||!Array.isArray(c.hitbox)||c.hitbox.length!==4||c.hitbox.some(x=>!Number.isFinite(x)||x<0||x>1))throw Error('缺少角色回退或命中區域');
   if(c.columns*c.cellWidth>8192||c.rows*c.cellHeight>8192)throw Error('圖集像素尺寸過大');
   if(c.rects&&(c.rects.length!==c.columns*c.rows||c.rects.some(r=>r.length!==4||r.some(x=>!Number.isFinite(x))||r[0]<0||r[1]<0||r[2]<=0||r[3]<=0||r[0]+r[2]>c.columns*c.cellWidth+1||r[1]+r[3]>c.rows*c.cellHeight+1)))throw Error('角色影格裁切不合法');
   if(c.apiVersion===2){if(!Array.isArray(c.atlases)||!c.atlases.length||c.atlases.length>16||!Array.isArray(c.frameSources)||!c.frameSources.length||c.frameSources.length>1024)throw Error('多圖集角色資料不合法');for(const a of c.atlases)if(!/^assets\/[a-zA-Z0-9_./-]+\.(png|webp)$/.test(a.image)||a.image.includes('..')||![a.width,a.height].every(n=>Number.isInteger(n)&&n>0&&n<=8192))throw Error('多圖集資產不合法');for(const f of c.frameSources){const a=c.atlases[f.atlas];if(!Number.isInteger(f.atlas)||!a||!Array.isArray(f.rect)||f.rect.length!==4||f.rect.some(n=>!Number.isFinite(n))||f.rect[0]<0||f.rect[1]<0||f.rect[2]<=0||f.rect[3]<=0||f.rect[0]+f.rect[2]>a.width||f.rect[1]+f.rect[3]>a.height)throw Error('多圖集影格超出範圍');}}
   const count=c.apiVersion===2?c.frameSources!.length:c.columns*c.rows;
-  for(const [id,a] of Object.entries(c.actions)){if(!/^[a-z][a-z0-9-]{0,40}$/.test(id)||!Array.isArray(a.frames)||!a.frames.length||a.frames.some(n=>!Number.isInteger(n)||n<0||n>=count)||a.fps<1||a.fps>30||typeof a.loop!=='boolean')throw Error('角色動作不合法');if(a.blinkFrame!==undefined&&(!Number.isInteger(a.blinkFrame)||a.blinkFrame<0||a.blinkFrame>=count))throw Error('眨眼影格不合法');if(a.frameDurationsMs!==undefined&&(!Array.isArray(a.frameDurationsMs)||a.frameDurationsMs.length!==a.frames.length||a.frameDurationsMs.some(n=>!Number.isFinite(n)||n<16||n>10000)||a.frameDurationsMs.reduce((sum,n)=>sum+n,0)>60000))throw Error('逐格時間不合法');if(a.durationMs!==undefined&&(!Number.isFinite(a.durationMs)||a.durationMs<100||a.durationMs>10000))throw Error('動作時長不合法');}
+  for(const [id,a] of Object.entries(c.actions)){if(!/^[a-z][a-z0-9-]{0,40}$/.test(id)||!Array.isArray(a.frames)||!a.frames.length||a.frames.some(n=>!Number.isInteger(n)||n<0||n>=count)||!Number.isFinite(a.fps)||a.fps<1||a.fps>30||typeof a.loop!=='boolean')throw Error('角色動作不合法');if(a.blinkFrame!==undefined&&(!Number.isInteger(a.blinkFrame)||a.blinkFrame<0||a.blinkFrame>=count))throw Error('眨眼影格不合法');if(a.frameDurationsMs!==undefined&&(!Array.isArray(a.frameDurationsMs)||a.frameDurationsMs.length!==a.frames.length||a.frameDurationsMs.some(n=>!Number.isFinite(n)||n<16||n>10000)||a.frameDurationsMs.reduce((sum,n)=>sum+n,0)>60000))throw Error('逐格時間不合法');if(a.durationMs!==undefined&&(!Number.isFinite(a.durationMs)||a.durationMs<100||a.durationMs>10000))throw Error('動作時長不合法');}
 }
 export class ActionScheduler {
   activity:Activity='idle';current?:{id:string;until:number;instance:number};private sequence=0;private speed=1;

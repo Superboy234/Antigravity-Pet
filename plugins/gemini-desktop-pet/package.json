@@ -1,6 +1,6 @@
 {
   "name": "gemini-desktop-pet",
-  "version": "0.3.24",
+  "version": "0.3.25",
   "private": true,
   "description": "Versioned Antigravity desktop companion",
   "main": "dist/main.js",

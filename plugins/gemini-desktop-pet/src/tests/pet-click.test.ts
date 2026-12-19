@@ -11,7 +11,7 @@ test('a single touch settles once and a nearby double click opens Antigravity wi
   }, () => actions.push('touch'), () => actions.push('open'));
 
   release(gestures.begin(), 0);
-  context.mock.timers.tick(499);
+  context.mock.timers.tick(259);
   assert.deepEqual(actions, []);
   context.mock.timers.tick(1);
   assert.deepEqual(actions, ['touch']);
@@ -19,13 +19,20 @@ test('a single touch settles once and a nearby double click opens Antigravity wi
   release(gestures.begin(), 1000);
   context.mock.timers.tick(200);
   release(gestures.begin(), 1200, 12);
-  context.mock.timers.tick(500);
+  context.mock.timers.tick(260);
   assert.deepEqual(actions, ['touch', 'open']);
 
   release(gestures.begin(), 2000);
   release(gestures.begin(), 2150, 22);
-  context.mock.timers.tick(500);
+  context.mock.timers.tick(260);
   assert.deepEqual(actions, ['touch', 'open', 'touch', 'touch']);
+
+  // Clicks spaced beyond 260ms settle independently as two touches.
+  release(gestures.begin(), 3000);
+  context.mock.timers.tick(260);
+  release(gestures.begin(), 3300, 10);
+  context.mock.timers.tick(260);
+  assert.deepEqual(actions, ['touch', 'open', 'touch', 'touch', 'touch', 'touch']);
 });
 
 test('drag or capture cancellation clears a pending touch and rejects stale releases', context => {
@@ -38,18 +45,18 @@ test('drag or capture cancellation clears a pending touch and rejects stale rele
 
   release(gestures.begin(), 0);
   const drag = gestures.begin();
-  context.mock.timers.tick(750);
+  context.mock.timers.tick(400);
   gestures.reject(drag);
   release(drag, 300);
-  context.mock.timers.tick(500);
+  context.mock.timers.tick(260);
   assert.equal(actions, 0);
 
   const first = gestures.begin();
   const second = gestures.begin();
   release(first, 1000);
-  context.mock.timers.tick(750);
+  context.mock.timers.tick(400);
   release(second, 1200);
-  context.mock.timers.tick(500);
+  context.mock.timers.tick(260);
   assert.equal(actions, 1);
 });
 
@@ -69,7 +76,7 @@ for (const middle of ['click', 'drag']) {
     if (middle === 'click') release(second, 100);
     else gestures.reject(second);
     assert.equal(release(third, 200), true);
-    context.mock.timers.tick(500);
+    context.mock.timers.tick(260);
     assert.deepEqual(actions, middle === 'click' ? ['open', 'touch'] : ['touch']);
   });
 }

@@ -1,11 +1,27 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {CompanionView as Snapshot, CompanionSettings} from './companion/core';
 import {companionCan} from '../pet/bridge-sdk/companion-contract';
 
 const invoke = (operation: string, value?: unknown) => window.pet.invoke('companion-' + operation, value);
 const time = (value: number) => [Math.floor(value / 60), value % 60].map(n => String(n).padStart(2, '0')).join(':');
 const minutes = (value: string) => { const [h, m] = value.split(':').map(Number); return h * 60 + m; };
-type Run = (operation: string, value?: unknown) => Promise<void>;
+type Run = (operation: string, value?: unknown) => Promise<boolean>;
+
+const glyphPaths = {
+  chat: 'M20.5 11.5c0 4.6-4 8-8.6 8a10 10 0 0 1-4-.8L3 20l1.4-4.6A7 7 0 0 1 3 11.5c0-4.5 4-8 9-8s8.5 3.5 8.5 8ZM8 10h8m-8 4h5',
+  sliders: 'M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Zm7 10a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z',
+  spark: 'M10 3Q10 12 2 13q8 0 8 9 1-9 9-9-8-1-9-10ZM19 2v6m-3-3h6',
+  send: 'M12 20V4M5 11l7-7 7 7',
+  sync: 'M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5',
+  check: 'm5 12 4.5 4.5L19 7',
+} as const;
+
+function CompanionGlyph({name, size = 15}: {name: keyof typeof glyphPaths; size?: number}) {
+  return <svg className="icon" aria-hidden="true" width={size} height={size} viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75">
+    <path d={glyphPaths[name]}/>
+  </svg>;
+}
 
 const personaWorkspaceText: Record<string, string> = {
   'companion-persona-scope-mismatch': '碎碎念專案的工作區與角色規則的綁定不符。',
@@ -45,44 +61,89 @@ function Composer({data, run, sendKey}: {data: Snapshot; run: Run; sendKey: 'ent
     await run('send', {id, text: draft});
     setSending(false);
   };
-  return <form className="companion-composer" onSubmit={event => {event.preventDefault(); void send();}}>
-    <label htmlFor="companion-message">訊息</label>
-    <textarea id="companion-message" value={draft} maxLength={4000} rows={3}
+  return <form className="companion-composer glass" onSubmit={event => {event.preventDefault(); void send();}}>
+    <textarea id="companion-message" value={draft} maxLength={4000} rows={2} aria-label="訊息"
+      placeholder={enabled?'想聊點什麼？':'可以先寫下草稿…'}
       onCompositionStart={() => {composing.current = true;}}
       onCompositionEnd={() => {composing.current = false;}}
       onChange={event => {setDraft(event.target.value); void run('draft', {id, text: event.target.value});}}
       onKeyDown={event => {
-        if (event.key !== 'Enter' || event.shiftKey || composing.current || event.nativeEvent.isComposing ||
-            sendKey === 'ctrl-enter' && !event.ctrlKey) return;
+        if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.altKey || event.keyCode===229 ||
+            composing.current || event.nativeEvent.isComposing || event.ctrlKey !== (sendKey === 'ctrl-enter')) return;
         event.preventDefault();
-        void send();
+        if (!event.repeat) void send();
       }}/>
-    <button type="submit" className="companion-primary" disabled={!enabled || !draft.trim() || sending}>傳送</button>
+    <small>{sendKey==='enter'?'Enter':'Ctrl + Enter'} 傳送 · Shift + Enter 換行</small>
+    <button type="submit" className="companion-primary" disabled={!enabled || !draft.trim() || sending}>{sending?'傳送中…':'傳送'}</button>
   </form>;
 }
 
 function Preferences({data, run, native}: {data: Snapshot; run: Run; native: boolean}) {
   const {settings} = data;
   const [instructions, setInstructions] = useState(settings.instructions);
-  const [writing, setWriting] = useState(false);
+  const lastSaved = useRef(settings.instructions);
+  const [syncingPersona, setSyncingPersona] = useState(false);
+  const [personaFeedback, setPersonaFeedback] = useState('');
+  useEffect(() => {
+    if (settings.instructions !== lastSaved.current) {
+      setInstructions(current => current === lastSaved.current ? settings.instructions : current);
+      lastSaved.current = settings.instructions;
+    }
+  }, [settings.instructions]);
   const set = (change: Partial<CompanionSettings>) => void run('configure', change);
+  const canApplyPersona = native && companionCan(data.backend, 'persona');
+  const instructionsDirty = instructions !== settings.instructions;
+  const canSaveOrSync = canApplyPersona ? (instructionsDirty || !data.personaWritten) : instructionsDirty;
+  const saveAndSyncPersona = async () => {
+    if (syncingPersona || !canSaveOrSync) return;
+    setSyncingPersona(true);
+    setPersonaFeedback('');
+    try {
+      let saved = true;
+      if (instructionsDirty) {
+        saved = await run('configure', {instructions});
+      }
+      if (!saved) return;
+      if (canApplyPersona) {
+        const applied = await run('persona-apply');
+        if (applied) setPersonaFeedback('已儲存並同步角色指引至原生工作區規則。');
+      } else {
+        setPersonaFeedback('角色指引已儲存在本機。');
+      }
+    } finally {
+      setSyncingPersona(false);
+    }
+  };
+  const personaStatusText = syncingPersona
+    ? (canApplyPersona ? '正在儲存並同步角色指引至原生工作區規則…' : '正在儲存角色指引…')
+    : native
+      ? (data.personaWritten && !instructionsDirty
+        ? '已寫入工作區規則，原生生效待確認。'
+        : canApplyPersona
+          ? (instructionsDirty
+            ? '角色指引已變更，儲存時將一併寫入原生工作區規則。'
+            : '角色指引儲存在本機，點擊即可同步寫入原生工作區規則。')
+          : (personaFeedback || '角色指引儲存在本機（目前原生連線不支援自動寫入工作區規則）。'))
+      : (personaFeedback || '離線試用使用固定回覆，角色指引會儲存在本機。');
   return <div className="companion-options">
     <label><input type="checkbox" checked={settings.enabled} onChange={e => set({enabled: e.target.checked})}/> 陪伴互動</label>
     <label>個性<select aria-label="個性" value={settings.tone} onChange={e => set({tone: e.target.value as CompanionSettings['tone']})}>
       <option value="warm">溫柔</option><option value="playful">活潑</option><option value="quiet">安靜</option>
     </select></label>
-    <form onSubmit={e => {e.preventDefault(); set({instructions});}}>
+    <form className="persona-form" onSubmit={e => {e.preventDefault(); void saveAndSyncPersona();}}>
       <label htmlFor="companion-instructions">角色指引</label>
-      <textarea id="companion-instructions" maxLength={2000} rows={4} value={instructions} onChange={e => setInstructions(e.target.value)}/>
-      <button type="submit" disabled={instructions === settings.instructions}>儲存角色指引</button>
-      {native ? <p>{data.personaWritten ? '已寫入工作區規則，原生生效待確認。' : '角色指引儲存在本機。'}</p> :
-        <p>離線試用使用固定回覆，角色指引會儲存在本機。</p>}
+      <textarea id="companion-instructions" maxLength={2000} rows={4} value={instructions}
+        onChange={e => {setInstructions(e.target.value); if (personaFeedback) setPersonaFeedback('');}}/>
+      <div className="companion-sync-row">
+        <button type="submit" className="companion-primary" disabled={syncingPersona || !canSaveOrSync}>
+          <CompanionGlyph name={canApplyPersona ? 'sync' : 'check'} size={14}/>
+          {syncingPersona
+            ? (canApplyPersona ? '儲存並同步中…' : '儲存中…')
+            : (canApplyPersona ? '儲存並同步角色指引' : '儲存角色指引')}
+        </button>
+      </div>
+      <p className="companion-sync-status">{personaStatusText}</p>
     </form>
-    {native && companionCan(data.backend, 'persona') && <button type="button"
-      disabled={writing || instructions !== settings.instructions || !!data.personaWritten} onClick={async () => {
-        setWriting(true);
-        try {await run('persona-apply');} finally {setWriting(false);}
-      }}>寫入原生工作區規則</button>}
     <label><input type="checkbox" checked={settings.proactive} onChange={e => set({proactive: e.target.checked})}/> 主動搭話</label>
     <label>搭話間隔<select aria-label="搭話間隔" value={settings.interval} onChange={e => set({interval: Number(e.target.value)})}>
       {[30, 45, 60, 120, 240].map(n => <option key={n} value={n}>{n} 分鐘</option>)}
@@ -129,17 +190,20 @@ function Memories({data, run}: {data: Snapshot; run: Run}) {
   </div>;
 }
 
-export function CompanionView({data, sendKey}: {data?: Snapshot; sendKey: 'enter' | 'ctrl-enter'}) {
+export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; sendKey: 'enter' | 'ctrl-enter'; avatarDataUri?: string}) {
   const [page, setPage] = useState<'chat' | 'preferences' | 'memory'>('chat');
   const [error, setError] = useState('');
   const [remove, setRemove] = useState<string>();
+  const [avatarFallback, setAvatarFallback] = useState(false);
   const run = useCallback<Run>(async (operation, value) => {
     try {
       await invoke(operation, value);
       if (operation !== 'editing') setError('');
+      return true;
     } catch (error) {
       const message = (error as Error).message.replace(/^Error invoking remote method 'pet:invoke': Error: /, '');
       setError(personaWorkspaceText[message] ?? message);
+      return false;
     }
   }, []);
   const reportEditing = useCallback((target: EventTarget | null) => {
@@ -159,9 +223,25 @@ export function CompanionView({data, sendKey}: {data?: Snapshot; sendKey: 'enter
     // Replacing an editor when switching tabs or chats can remove focus without a blur event.
     if (available) reportEditing(document.activeElement);
   }, [available, page, data?.selected, reportEditing]);
-  const tail = useRef<HTMLDivElement>(null);
-  useEffect(() => {tail.current?.scrollIntoView({block: 'end'});}, [data?.selected, data?.turns.at(-1)?.id]);
-  if (!data) return <div className="companion-window"><h1>碎碎念</h1><p role="status">陪伴資料無法讀取，原始資料已保留。</p></div>;
+  const history = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const [showLatest,setShowLatest] = useState(false);
+  const lastTurn=data?.turns.at(-1);
+  const latest=()=>{
+    const pane=history.current;
+    if(pane)pane.scrollTop=pane.scrollHeight;
+    pinned.current=true;
+    setShowLatest(false);
+  };
+  useLayoutEffect(()=>{
+    setRemove(undefined);
+    latest();
+  },[page,data?.selected]);
+  useLayoutEffect(()=>{
+    if(pinned.current)latest();
+    else setShowLatest(true);
+  },[lastTurn?.id,lastTurn?.reply]);
+  if (!data) return <div className="companion-window panel-glass-root"><h1>碎碎念</h1><p role="status">陪伴資料無法讀取，原始資料已保留。</p></div>;
   const offline = data.backend?.kind === 'mock';
   const send = data.backend?.capabilities.send;
   const ready = send?.supported && send.verification === 'live-validated' && send.health === 'ready';
@@ -169,13 +249,31 @@ export function CompanionView({data, sendKey}: {data?: Snapshot; sendKey: 'enter
     ready ? 'Antigravity 已連線' : send?.verification === 'live-validated' ? 'Antigravity 傳送暫停' : '原生整合尚未開放';
   const historyGap = !offline && ['companion-native-history-gap', 'companion-native-history-changed', 'companion-native-history-unavailable',
     'companion-native-receipt-unavailable', 'companion-native-receipt-conflict', 'companion-event-gap', 'companion-event-unbound'].includes(data.error ?? '');
-  return <div className="companion-window" onFocus={e => reportEditing(e.target)}
+  const avatarSrc = !avatarFallback
+    ? '../assets/app-avatar.png'
+    : (typeof avatarDataUri === 'string' && avatarDataUri ? avatarDataUri : '../assets/app-avatar-64.png');
+  return <div className="companion-window panel-glass-root" data-page={page} onFocus={e => reportEditing(e.target)}
     onBlur={e => reportEditing(e.relatedTarget)}>
-    <header><h1>碎碎念</h1><p role="status">{status}</p></header>
-    <nav aria-label="碎碎念功能" className="companion-tabs">
-      <button aria-pressed={page === 'chat'} onClick={() => setPage('chat')}>對話</button>
-      <button aria-pressed={page === 'preferences'} onClick={() => setPage('preferences')}>陪伴設定</button>
-      <button aria-pressed={page === 'memory'} onClick={() => setPage('memory')}>記憶</button>
+    <header>
+      <div className="companion-header-brand">
+        <span className="app-avatar-ring app-avatar-ring-sm">
+          <img
+            className="app-avatar"
+            src={avatarSrc}
+            alt="Gemini 桌寵大頭貼"
+            width={34}
+            height={34}
+            onError={() => { if (!avatarFallback) setAvatarFallback(true); }}
+          />
+        </span>
+        <h1>碎碎念</h1>
+      </div>
+      <p role="status" data-ready={!!ready}>{status}</p>
+    </header>
+    <nav aria-label="碎碎念功能" className="companion-tabs glass">
+      <button aria-pressed={page === 'chat'} onClick={() => setPage('chat')}><CompanionGlyph name="chat" size={15}/>對話</button>
+      <button aria-pressed={page === 'preferences'} onClick={() => setPage('preferences')}><CompanionGlyph name="sliders" size={15}/>陪伴設定</button>
+      <button aria-pressed={page === 'memory'} onClick={() => setPage('memory')}><CompanionGlyph name="spark" size={15}/>記憶</button>
     </nav>
     {error && <p role="alert" className="companion-error">{error}</p>}
     {data.error && !error && <p role="status">{personaWorkspaceText[data.error] ??
@@ -190,20 +288,27 @@ export function CompanionView({data, sendKey}: {data?: Snapshot; sendKey: 'enter
           {data.conversations.map(chat => <option key={chat.slot} value={chat.slot}>{chat.title}</option>)}
         </select>
         <button onClick={() => void run('new')}>＋新對話</button>
-        {data.selected && <button disabled={!data.canRemove} onClick={() => {
+        {data.selected && <button className="remove-chat" disabled={!data.canRemove} onClick={() => {
           if (remove === data.selected) {void run('remove', {id: data.selected}); setRemove(undefined);}
           else setRemove(data.selected);
         }}>{remove === data.selected ? '確認刪除' : '刪除'}</button>}
       </div>
-      <div className="companion-history" aria-label="對話內容">
+      <div className="companion-history" ref={history} aria-label="對話內容" onScroll={e=>{
+        const pane=e.currentTarget;
+        pinned.current=pane.scrollHeight-pane.scrollTop-pane.clientHeight<24;
+        if(pinned.current)setShowLatest(false);
+      }}>
         {data.hasOlder && <button onClick={() => void run('more')}>載入較早訊息</button>}
         {data.turns.map(turn => <article key={turn.id}>
           {turn.trigger === 'text' || turn.trigger === 'native' ? <p className="companion-user">{turn.text}</p> : <small>{turn.trigger === 'touch' ? '觸摸互動' : '主動搭話'}</small>}
           <p className="companion-reply">{turn.reply}</p>
         </article>)}
-        {!data.selected && <p>開始一段新對話，或從清單接續。</p>}
-        <div ref={tail}/>
+        {!data.turns.length&&<div className="empty-history">
+          <strong>{data.selected?'想說什麼都可以':'今天過得如何？'}</strong>
+          <p>{data.selected?'在下方寫下第一句話。':'開啟新對話，或從清單接續。'}</p>
+        </div>}
       </div>
+      {showLatest&&<button className="jump-latest" onClick={latest}>回到最新訊息 ↓</button>}
       {data.pending === 'sending' && <p role="status">等待回覆…</p>}
       {data.pending === 'unknown' && <p role="status">上次傳送結果待確認，草稿已保留。 <button onClick={() => void run('sync')}>查詢原操作</button></p>}
       {!data.pending && data.sendRejection && <p role="status">{data.conversationBusy && data.sendRejection === 'companion-turn-unresolved' ? '' :

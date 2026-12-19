@@ -8,9 +8,9 @@
 
 **Windows desktop pet, AI companion, and local `agy-local://` deep-link plugin suite for Google Antigravity.**
 
-[![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![Release](https://img.shields.io/github/v/release/Superboy234/Antigravity-Pet)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)](plugins/antigravity-bridge/package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](plugins/gemini-desktop-pet/package.json)
 [![Node.js](https://img.shields.io/badge/Node.js-24-339933?logo=nodedotjs&logoColor=white)](plugins/gemini-desktop-pet/package.json)
@@ -31,6 +31,7 @@
 - **Animated Electron Desktop Pet (`gemini-desktop-pet`)**:
   - Ships with the multi-atlas smooth character pack **Gemini · 紫星 0.3** (`gemini-purple`, 11 animations: `idle`, `thinking`, `working`, `waiting`, `done`, `error`, `dragging`, `wave`, `celebrate`, `stretch`, `look`), fixed foot anchor, clickable hit regions (`head`, `body`), click squish/particles, mini toolbar mode, reduced-motion toggle, and custom character pack import.
   - Reflects live public Antigravity task states (`idle`, `thinking`, `working`, `waiting`, `done`, `error`) directly on your desktop and in the Windows system tray.
+  - Features a pure-GPU DirectComposition liquid-glass underlay engine with 4 transparency presets (Classic 35% default), a minimal concentric single-pill toolbar with refined line icons, native Antigravity Settings integration, and background hot-update / hot-restart / rollback without restarting Antigravity.
 - **Live Conversation Notifications & Quick Input**:
   - Desktop overlays and optional Windows system notifications for `waiting`, `error`, and `done` events.
   - Floating mini composer supporting background follow-up messaging (`chat.create` / `chat.send`), project routing, inline `@` mentions, `/` operations, browser context, and drag-and-drop / paste file attachments (up to 5 files, 20 MiB total per message).
@@ -52,10 +53,10 @@
 
 ### Prebuilt Installer (Recommended)
 
-[Download Gemini Pet v0.3.35 Windows x64 Installer & SHA-256](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35)
+[Download Gemini Pet v0.3.36 Windows x64 Installer & SHA-256](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36)
 
 1. Install **Google Antigravity Desktop** (launch it at least once) and install the [official Antigravity CLI (`agy`)](https://antigravity.google/docs/getting-started?tab=cli).
-2. Extract `Gemini-Pet-0.3.35-Windows-x64.zip` completely, close Antigravity, double-click `Install.cmd`, and enter `Y` to confirm.
+2. Extract `Gemini-Pet-0.3.36-Windows-x64.zip` completely, close Antigravity, double-click `Install.cmd`, and enter `Y` to confirm.
    - To verify bundle integrity before installing, run `Install.cmd --check` in the extracted folder.
    - First-time installation requires internet access to download and SHA-256-verify Python helper wheels (`pyside6_essentials==6.10.2`, `shiboken6==6.10.2`, `uiautomation==2.0.29`, `comtypes==1.4.17`).
 3. Reopen Antigravity. The desktop pet launches automatically with the plugins and can also be opened from the Windows notification area (system tray).
@@ -72,9 +73,9 @@ This monorepo contains three versioned Antigravity plugins plus Windows release 
 | Component | Version | Stack | Responsibility |
 | --- | --- | --- | --- |
 | [`plugins/antigravity-bridge`](plugins/antigravity-bridge/) | `0.3.33` | TypeScript, Node.js 24, Python | Managed local sidecar, lifecycle hooks (`hooks.json`), capability detection, background chat, context candidates, project routing, typeface sync, and window navigation |
-| [`plugins/gemini-desktop-pet`](plugins/gemini-desktop-pet/) | `0.3.24` | Electron 45, React 19, Radix UI, TypeScript | Desktop pet overlay, tray & settings UI, notifications, mini quick-composer, companion small-talk & memory, and `pet-actions` MCP server (`dist/mcp.js`) |
+| [`plugins/gemini-desktop-pet`](plugins/gemini-desktop-pet/) | `0.3.25` | Electron 45, React 19, Radix UI, TypeScript | Desktop pet overlay, DirectComposition liquid-glass engine, tray & settings UI, notifications, mini quick-composer, companion small-talk & memory, hot-updater, and `pet-actions` MCP server (`dist/mcp.js`) |
 | [`plugins/local-conversation-links`](plugins/local-conversation-links/) | `0.3.10` | Python, Bridge SDK | Per-user `agy-local://` URI scheme handler (`receive.py` / `broker.py`) delegating navigation to `antigravity-bridge` |
-| [`tools/release/windows-setup`](tools/release/windows-setup/) | `0.3.35` | Node.js, Python, Batch | Portable Windows x64 installer entry (`Install.cmd`, `install.cjs`) and bundle builder (`build.py`) |
+| [`tools/release/windows-setup`](tools/release/windows-setup/) | `0.3.36` | Node.js, Python, Batch | Portable Windows x64 installer entry (`Install.cmd`, `install.cjs`) and bundle builder (`build.py`) |
 
 ```text
 Google Antigravity Desktop / CLI
@@ -126,7 +127,7 @@ npm test --prefix plugins/gemini-desktop-pet
 python -m unittest discover -s plugins/local-conversation-links/tests -v
 ```
 
-> **Note on Rebuilding Release Archives**: Prebuilt installers and `.sha256` checksums are published in [GitHub Releases](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.35). Packaging a frozen release archive with `tools/release/windows-setup/build.py` additionally requires that release's frozen candidate archive and acceptance proof records.
+> **Note on Rebuilding Release Archives**: Prebuilt installers and `.sha256` checksums are published in [GitHub Releases](https://github.com/Superboy234/Antigravity-Pet/releases/tag/v0.3.36). Packaging a frozen release archive with `tools/release/windows-setup/build.py` additionally requires that release's frozen candidate archive and acceptance proof records.
 
 ## FAQ
 

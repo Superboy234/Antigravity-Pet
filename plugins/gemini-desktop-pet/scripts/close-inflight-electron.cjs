@@ -103,10 +103,16 @@ async function main(){
   const state=await snapshot();
   return state.cid===target&&state.unknown;
  },'mismatched follow-up receipt was not treated as unknown');
+ let lastStatus;
  const kept=await until(async()=>{
   const value=await status(next);
+  lastStatus=value;
   if(value?.length===follow.length&&value.disabled&&value.message.includes('結果未確認'))return value;
- },'mismatched receipt did not preserve the follow-up');
+ },'mismatched receipt did not preserve the follow-up').catch(async error=>{
+   console.error({lastStatus,expectedLength:follow.length,receipt:await evaluate(next,
+    "window.pet.invoke('snapshot').then(s=>[s.miniBusy,s.miniUnknown,s.receipt?.status,s.receipt?.code])")});
+   throw error;
+ });
  assert.ok(kept);
  const calls=read('harness-report.json');
  assert.deepEqual(calls.attempts.map(item=>item.op),['chat.create','chat.create','chat.send']);

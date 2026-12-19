@@ -4,6 +4,7 @@ import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
+import {createTestDirectory} from './scratch';
 import {BackendError, companionPrompts, PAGE_SIZE, type CompanionDescription, type CompanionBackend, type CompanionEventPage,
   type CompanionHistory, type CompanionReceipt, type CompanionTurn, type MemoryRuleSnapshot, type TurnInput} from '../../pet/bridge-sdk/companion-contract';
 import {connectCompanion} from '../companion/backend';
@@ -240,9 +241,7 @@ test('native memory is only sent when the backend specifically supports verified
 });
 
 test('native send with unverified memory skips the index and still checks the memory snapshot', async () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive: true});
-  const directory = fs.mkdtempSync(path.join(root, 'pet-test-'));
+  const directory = createTestDirectory();
   const memoryFile = path.join(directory, 'memory.json');
   const memory = new MemoryService(fileRepository(memoryFile, initialMemory, isMemoryState), digest, {
     lookup: () => assert.fail('unverified memory must not reach the index'),
@@ -675,9 +674,7 @@ test('native event recovery requires verified sync and rejects an unbound turn b
 });
 
 test('an oversized Unicode memory does not block other turns or stall the saved cursor', () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive:true});
-  const file = path.join(fs.mkdtempSync(path.join(root, 'memory-unicode-')), 'memory.json');
+  const file = path.join(createTestDirectory(), 'memory.json');
   const open = () => new MemoryService(fileRepository(file, initialMemory, isMemoryState), digest);
   const conversationId = randomUUID();
   const atLimit = '🍵'.repeat(120);
@@ -758,9 +755,7 @@ test('memory rule snapshots version learned, edited and forgotten entries withou
 });
 
 test('native memory sync resumes after offline forgetting and clears the original workspace after an offline withdrawal', async () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive:true});
-  const dir = fs.mkdtempSync(path.join(root, 'memory-sync-'));
+  const dir = createTestDirectory();
   const file = path.join(dir, 'memory.json');
   const openMemory = () => new MemoryService(fileRepository(file, initialMemory, isMemoryState), digest);
   let memory = openMemory();
@@ -1548,9 +1543,7 @@ test('a live touch can show its fresh reply after a brief native history gap wit
 });
 
 test('invalid and newer snapshots stay verbatim on disk, and legacy bridge is unavailable', async () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive: true});
-  const dir = fs.mkdtempSync(path.join(root, 'pet-test-'));
+  const dir = createTestDirectory();
   const settings = path.join(dir, 'settings.json');
   const memory = path.join(dir, 'memory.json');
   fs.writeFileSync(settings, '{ broken');
@@ -1570,9 +1563,7 @@ test('invalid and newer snapshots stay verbatim on disk, and legacy bridge is un
 });
 
 test('staged memory restore preserves later corrections and forgetting across restart and event replay', () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive: true});
-  const dir = fs.mkdtempSync(path.join(root, 'pet-test-'));
+  const dir = createTestDirectory();
   const backupPath = path.join(dir, 'backup.json');
   const currentPath = path.join(dir, 'current.json');
   const currentStore = fileRepository(currentPath, initialMemory, isMemoryState);
@@ -1624,9 +1615,7 @@ test('staged memory restore preserves later corrections and forgetting across re
 });
 
 test('changed snapshots stop local writes and stale memory cannot reach a dispatch', async () => {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive: true});
-  const dir = fs.mkdtempSync(path.join(root, 'pet-test-'));
+  const dir = createTestDirectory();
   const settingsFile = path.join(dir, 'settings.json');
   const memoryFile = path.join(dir, 'memory.json');
   const conflicts: string[] = [];
