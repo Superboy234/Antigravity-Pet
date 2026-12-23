@@ -94,3 +94,23 @@ test('a single permanent approval sends the displayed native rule and requires t
  Object.assign(permission,{suggestedPersistPattern:'other'});
  assert.notEqual(pendingPermission(raw,cid)?.view.id,pending.view.id);
 });
+
+test('a command with invisible or look-alike space characters is not offered for quick approval',()=>{
+ const {cid,permission,raw}=fixture();
+ Object.assign(permission,{persistSuggestionType:1,suggestedPersistPattern:'git status'});
+ const options=()=>pendingPermission(raw,cid)?.view.options.map(option=>option.id);
+ const hidden=['\u00a0','\u2003','\u3000','\u2028','\u2029','\u200b','\u200d','\u2060','\ufeff','\u00ad','\u202e',
+  '\u2800','\u3164','\u115f','\u1160','\uffa0'];
+ const offered=hidden.filter(char=>{
+  permission.resource.target='git status'+char.repeat(20)+'; other command';
+  return options()!==undefined;
+ });
+ assert.deepEqual(offered.map(char=>char.codePointAt(0)!.toString(16)),[]);
+ for(const command of ['git status  --short','Write-Output "測試，完成 😀"','echo é한글']){
+  permission.resource.target=command;
+  assert.deepEqual(options(),['deny','allow-once','allow-always']);
+ }
+ // A permanent rule is checked in the same way as the command itself.
+ Object.assign(permission,{suggestedPersistPattern:'git\u00a0status'});
+ assert.deepEqual(options(),['deny','allow-once']);
+});
