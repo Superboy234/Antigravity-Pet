@@ -82,22 +82,33 @@ export class ContextStore {
  private entries=new Map<string,Stored>();
  constructor(private rpc:RpcClient,private prepareImage?:(file:string,extension:string)=>Promise<ImageBytes>,
   private prepareVideo?:(bytes:Buffer,extension:string)=>Promise<VideoBytes>){}
- private add(owner:string,kind:ContextItem['kind'],label:string,payload:{scope?:Stored['scope'];media?:Attachment;disabled?:boolean;category?:ContextItem['category'];promptArguments?:ContextItem['promptArguments'];browserCid?:string;query?:CandidateQuery;extension?:string;transfer?:'drop'|'paste'},candidate=false,signal?:AbortSignal):ContextItem{
+ private add(owner:string,kind:ContextItem['kind'],label:string,payload:{scope?:Stored['scope'];media?:Attachment;disabled?:boolean;category?:ContextItem['category'];promptArguments?:ContextItem['promptArguments'];browserCid?:string;query?:CandidateQuery;extension?:string;transfer?:'drop'|'paste'},candidate:Set<string>|false=false,signal?:AbortSignal):ContextItem{
   requireOpen(signal);
   const {scope,media,disabled,category,promptArguments,browserCid,query,extension,transfer}=payload;
   const item={id:randomUUID(),kind,label:label.slice(0,240),...(disabled?{disabled:true}:{}),...(category?{category}:{}),...(promptArguments?{promptArguments}:{})};
   if(payload.disabled||payload.category)return item;
   const now=Date.now();
   const candidateKey=candidate?createHash('sha256').update(JSON.stringify([kind,item.label,scope,browserCid,query?.cid,query?.projectId])).digest('hex'):undefined;
-  let bufferedBytes=0;
+  let bufferedBytes=0,own:Stored|undefined,other:Stored|undefined;
   for(const [id,entry] of this.entries){
    if(now-entry.at>3600000){this.entries.delete(id);continue;}
-   if(candidateKey&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;return entry.item;}
+   if(candidate&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;candidate.add(id);return entry.item;}
    if(media&&entry.media)bufferedBytes+=sizeOf(entry.media);
+   // Only search results may make room: the least recently offered one, never one this lookup returns.
+   if(!entry.candidateKey||candidate&&candidate.has(id))continue;
+   if(entry.owner===owner){if(!own||entry.at<own.at)own=entry;}
+   else if(!other||entry.at<other.at)other=entry;
   }
   if(media&&bufferedBytes+sizeOf(media)>64*MIB)throw Error('media-buffer-limit');
-  if(this.entries.size>=1000)throw Error('context-limit');
-  this.entries.set(item.id,{owner,at:now,item,scope,media,candidateKey,browserCid,query,extension,transfer});return item;
+  if(this.entries.size>=1000){
+   // Attachments and configured prompts stay. A connection gives up its own results before another's.
+   const spare=own??other;
+   if(!spare)throw Error('context-limit');
+   this.entries.delete(spare.item.id);
+  }
+  this.entries.set(item.id,{owner,at:now,item,scope,media,candidateKey,browserCid,query,extension,transfer});
+  if(candidate)candidate.add(item.id);
+  return item;
  }
  private entry(owner:string,id:string){
   const e=this.entries.get(id);
@@ -132,6 +143,7 @@ export class ContextStore {
   const workspaceUris=route?.workspaceUris??(projectId?(await localProject(this.rpc,projectId)).workspaceUris:[]);
   const verified=(proof:string|undefined)=>proof!==undefined&&options.verifiedOperations?.has(proof)===true;
   let extra:ContextItem[]=[];
+  const offered=new Set<string>();
   if(['operation','browser','mention'].includes(q.kind)){
    const config=q.kind==='mention'?undefined:await cascadeConfig(this.rpc,projectId);
    const browserEnabled=q.kind!=='mention'&&options.browserEnabled===true&&options.verifiedOperations?.has(BROWSER_PROOF)===true
@@ -144,7 +156,7 @@ export class ContextStore {
    const items=allowed.map(({kind,label,...payload})=>this.add(owner,kind,label,{...payload,
     ...(options.desktop231?{query:{...q,projectId}}:{}),
     ...(browserEnabled&&isSystemSlash(payload.scope?.slashCommand?.info?.type)&&payload.scope?.slashCommand.info.name==='browser'?{browserCid:q.cid}:{}),
-   },true,options.signal));
+   },offered,options.signal));
    extra=[...new Map(items.map(item=>[item.id,item])).values()];
    if(q.kind!=='mention'||!mentionQuery.trim()||/^(rules|conversation):/i.test(mentionQuery)||
       (options.desktop230||options.desktop231)&&!verified('context.mention.file')&&!verified('context.mention.folder'))return extra;
@@ -167,7 +179,7 @@ export class ContextStore {
    let name:string;
    try{name=path.basename(decodeURIComponent(new URL(uri).pathname));}catch{continue;}
    extra.push(this.add(owner,q.kind,name||uri,{scope:{[directory?'directory':'file']:row},
-    ...(options.desktop231?{query:{...q,projectId}}:{})},true,options.signal));
+    ...(options.desktop231?{query:{...q,projectId}}:{})},offered,options.signal));
   }
   return extra;
  }
