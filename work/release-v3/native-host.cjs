@@ -40,7 +40,7 @@ class WindowsHost {
  privateDirectory(dir){
   const absolute=path.resolve(dir);if(![this.layout.backups,this.layout.runtime,...Object.values(this.layout.data)].some(root=>{if(absolute===path.resolve(root))return true;try{within(absolute,root);return true;}catch{return false;}}))throw Error('private-directory-outside-owned-layout');
   noLinks(absolute);fs.mkdirSync(absolute,{recursive:true});
-  if(!this.sid){const who=run(path.join(system,'whoami.exe'),['/user','/fo','csv','/nh'],'current-user-sid-unavailable');this.sid=who.match(/S-1-5-[0-9-]+/)?.[0];if(!this.sid)throw Error('current-user-sid-unavailable');}
+  if(!this.sid){const who=run(path.join(system,'whoami.exe'),['/user','/fo','csv','/nh'],'current-user-sid-unavailable');this.sid=who.match(/(S-1-[0-9]+(?:-[0-9]+)+)"?$/)?.[1];if(!this.sid)throw Error('current-user-sid-unavailable');}
   run(path.join(system,'icacls.exe'),[absolute,'/inheritance:r','/grant:r','*'+this.sid+':(OI)(CI)F','*S-1-5-18:(OI)(CI)F'],'private-directory-acl-failed');
  }
  async withUpgradeLock(action){
@@ -51,7 +51,7 @@ class WindowsHost {
    return action(lease);
   });
  }
- registry(action,args=[]){regular(this.python);return run(this.python,[path.join(__dirname,'registry.py'),action,...args],'registry-'+action+'-failed');}
+ registry(action,args=[]){regular(this.python);return run(this.python,['-I',path.join(__dirname,'registry.py'),action,...args],'registry-'+action+'-failed');}
  checkRegistryOwner(){const value=JSON.parse(this.registry('check'));if(value.safe!==true)throw Error('registry-ownership-unconfirmed');return {safe:true,present:value.owner!==null};}
  registrySnapshot(file){within(file,this.layout.backups);noLinks(path.dirname(file));this.registry('backup',['--file',file]);}
  registerScheme(plugin,python,data){if(path.resolve(plugin)!==path.join(this.layout.config,'plugins','local-conversation-links')||path.resolve(data)!==this.layout.data['local-conversation-links'])throw Error('wrong-registry-target');this.registry('install',['--plugin',plugin,'--python',python,'--data',data]);}

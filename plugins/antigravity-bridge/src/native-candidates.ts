@@ -32,7 +32,9 @@ function list(response:unknown,key:string):any[]{
  return response[key];
 }
 function matches(query:string,...values:unknown[]){return !query||values.some(v=>str(v)&&v.toLocaleLowerCase().includes(query.toLocaleLowerCase()));}
-function label(value:unknown,fallback:string){return str(value)&&value.trim()?value.slice(0,240):fallback.slice(0,240);}
+// Some of these values are sent back to the native server, so never cut a surrogate pair in half.
+const shorten=(value:string,length:number)=>Array.from(value).slice(0,length).join('');
+function label(value:unknown,fallback:string){return shorten(str(value)&&value.trim()?value:fallback,240);}
 function argumentsRequired(args:unknown){return Array.isArray(args)&&args.some(a=>record(a)&&a.required===true);}
 function argsValid(args:unknown){return args===undefined||Array.isArray(args)&&args.every(a=>record(a)&&str(a.name));}
 function promptArguments(args:unknown):PromptArgument[]|undefined{
@@ -44,7 +46,7 @@ function promptArguments(args:unknown):PromptArgument[]|undefined{
    ['__proto__','constructor','prototype'].includes(arg.name)||names.has(arg.name))return;
   if(arg.required!==undefined&&typeof arg.required!=='boolean')return;
   names.add(arg.name);
-  result.push({name:arg.name,required:arg.required===true,...(str(arg.description)?{description:arg.description.slice(0,500)}:{})});
+  result.push({name:arg.name,required:arg.required===true,...(str(arg.description)?{description:shorten(arg.description,500)}:{})});
  }
  return result;
 }

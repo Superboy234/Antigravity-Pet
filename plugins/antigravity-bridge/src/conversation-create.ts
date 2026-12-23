@@ -26,8 +26,9 @@ export async function registerConversation(rpc: RpcClient, cid: string, text: st
   {annotationOptional = false} = {}) {
   const createdTime = new Date().toISOString();
   // The sidebar entry comes from the native summary. Merge recency into existing annotations.
+  // Shorten by code point: the native endpoint gets JSON, where half of a surrogate pair is not valid text.
   await rpc.call('JetboxWriteSummary', {cascadeId: cid, summary: {
-    summary: text.replace(/\s+/g, ' ').slice(0, 120) || 'New conversation',
+    summary: Array.from(text.replace(/\s+/g, ' ')).slice(0, 120).join('') || 'New conversation',
     workspaces: workspaceUris.map(uri => ({workspaceFolderAbsoluteUri: uri})),
     lastUserInputTime: createdTime, createdTime, cloud: false,
     trajectoryMetadata: {projectId: projectId ?? OUTSIDE_PROJECT, workspaceUris},

@@ -3,7 +3,7 @@ function deadline(promise,ms,code){let timer;return Promise.race([promise,new Pr
 async function acquireLock({directory,python}){
  if(!path.isAbsolute(directory)||!path.isAbsolute(python)||!fs.statSync(python).isFile())throw Error('invalid-lock-runtime');
  fs.mkdirSync(directory,{recursive:true,mode:0o700});if(fs.lstatSync(directory).isSymbolicLink())throw Error('symlink-lock-directory');
- const child=spawn(python,[path.join(__dirname,'lock.py'),'--lock',path.join(directory,'.upgrade.lock')],{windowsHide:true,stdio:['pipe','pipe','ignore']});
+ const child=spawn(python,['-I',path.join(__dirname,'lock.py'),'--lock',path.join(directory,'.upgrade.lock')],{windowsHide:true,stdio:['pipe','pipe','ignore']});
  let resolveReady,rejectReady,buffer='',ready=false;
  const announced=new Promise((resolve,reject)=>{resolveReady=resolve;rejectReady=reject;}),terminal=new Promise(resolve=>{child.once('exit',(code,signal)=>{if(!ready)rejectReady(Error('upgrade-lock-unavailable'));resolve({code,signal});});child.once('error',()=>{rejectReady(Error('upgrade-lock-unavailable'));resolve({code:null,signal:null});});});
  child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{buffer+=chunk;if(buffer.length>1024){rejectReady(Error('invalid-lock-result'));child.stdin.end();return;}const end=buffer.indexOf('\n');if(end<0)return;try{const record=JSON.parse(buffer.slice(0,end));if(record.locked!==true)throw Error(record.code==='upgrade-busy'?'upgrade-busy':'upgrade-lock-unavailable');ready=true;resolveReady();}catch(error){rejectReady(error);child.stdin.end();}});

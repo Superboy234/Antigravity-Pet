@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';
-import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver,observedIds} from '../native-observer';
+import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver,observedIds,UnknownBackoff} from '../native-observer';
 const cid='00000000-0000-4000-8000-000000000003';
 const snapshot=(extra:Partial<NativeActivityObservation>={}):NativeActivityObservation=>({cid,source:'native-summary',observedAt:2000,present:true,state:'working',mode:'background',backgroundTaskCount:2,...extra});
 
@@ -136,4 +136,31 @@ test('conversations are grouped by how soon the native state matters',()=>{
  add(1,'working',2*86400000);add(2,'idle',1000,'native-summary');add(3,'idle',1000);add(4,'unknown',3600000);
  add(5,'unknown',5*86400000);add(6,'unknown',5*86400000);add(7,'waiting',10);s.settings.excluded=[id(7)];
  assert.deepEqual(observedIds(s,new Map([[id(6),{}]]),[id(9)],now),{live:[id(2),id(1),id(6)],rest:[id(4),id(9)],stale:[id(5)]});
+});
+
+test('a conversation that stays unknown is read less and less often, until something happens',()=>{
+ const backoff=new UnknownBackoff(5000,300000);let reads=0;
+ for(let now=0;now<24*3600000;now+=5000)if(backoff.due(cid,1000,now)){reads++;backoff.settle(cid,1000,now,true);}
+ assert.ok(reads>250&&reads<320,`${reads} reads a day`);
+ const now=24*3600000;backoff.settle(cid,1000,now,true);
+ assert.equal(backoff.due(cid,1000,now+5000),false);
+ assert.equal(backoff.due(cid,2000,now+5000),true);
+ backoff.reset();
+ assert.equal(backoff.due(cid,1000,now+5000),true);
+ backoff.settle(cid,1000,now,true);backoff.settle(cid,1000,now,false);
+ assert.equal(backoff.due(cid,1000,now+5000),true);
+});
+
+test('old unknown conversations stay in the slow lane while their backoff runs',async()=>{
+ const s=initial(),day=86400000,start=10*day;let now=start,reads=0;
+ for(let i=0;i<100;i++){const id=randomUUID();apply(s,{version:1,id,cid:id,at:start-2*day,event:'PreInvocation',source:'hook'});}
+ markUnconfirmed(s);
+ const backoff=new UnknownBackoff();
+ const observer=new NativeObserver({enabled:()=>true,now:()=>now,known:()=>observedIds(s,new Map(),[],now,c=>backoff.due(c.cid,c.at,now)),
+  read:async()=>{reads++;return {status:'confirmed',value:[]};},health:()=>{},
+  accept:(_,requested)=>{for(const id of requested)backoff.settle(id,s.conversations[id].at,now,true);}});
+ for(;now<start+600000;now+=5000)await observer.refresh();
+ observer.close();
+ // Four batches cover all of them once, then at most one batch a minute.
+ assert.ok(reads>=4&&reads<=14,String(reads));
 });

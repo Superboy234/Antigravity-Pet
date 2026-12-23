@@ -18,7 +18,7 @@ class FakeElement{closest(){return null;}}
 let calls:Array<{op:string;payload:any}>=[];
 let reply:(op:string)=>Promise<any>=async()=>undefined;
 let listeners:Record<string,(value?:any)=>void>={};
-let capacity:(source:string)=>unknown=()=>0;
+let plan:(source:string,hasText:boolean)=>unknown=()=>undefined;
 let report:(value:any)=>void=()=>{};
 let frames=0;
 const g=globalThis as any;
@@ -30,7 +30,7 @@ Object.assign(g,{
   pet:{
     on:(name:string,fn:()=>void)=>{listeners[name]=fn;return ()=>{};},
     invoke:(op:string,payload:any)=>{calls.push({op,payload});return reply(op);},
-    onFileTransfer:(room:any,done:any)=>{capacity=room;report=done;return ()=>{};},
+    onFileTransfer:(decide:any,done:any)=>{plan=decide;report=done;return ()=>{};},
   },
 });
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
@@ -99,25 +99,23 @@ test('a failing card layout gets one delayed retry',async t=>{
   assert.equal(layouts(),1);
 });
 
-test('the list opens past a pending question, and only a new question closes it',()=>{
+test('a pending question keeps its card and answer buttons in front instead of the list',()=>{
   const view=card(frame([item('A'),ask('P','q1'),ask('Q','q2')]));
-  assert.equal(rows(view.flush()).length,0);
+  const inFront=(tree:any)=>[rows(tree).length,withClass(tree,'activity-options').length];
   wheel(view.flush(),40);
-  const open=view.flush();
-  assert.deepEqual(rows(open).map(n=>n.props.item.cid),['P','Q','A']);
-  const row=rows(open)[1],drawn=renderToStaticMarkup(React.createElement(row.type,row.props));
-  assert.match(drawn,/允許 q2？/);
-  assert.doesNotMatch(drawn,/忽略此活動提示|追問回覆/);
-  row.props.onNavigate('Q');
-  assert.deepEqual(calls.filter(c=>c.op==='navigate-activity').map(c=>c.payload),[{cid:'Q'}]);
-  // Replying to another row works while the question rows stay listed.
-  rows(open)[2].props.onOpenReply('A');
+  assert.deepEqual(inFront(view.flush()),[0,1]);
+  assert.equal(calls.filter(c=>c.op==='toggle-notifications').length,0);
+  const open=view.send(frame([item('A'),item('B')]));
+  assert.equal(rows(open).length,0,'the earlier wheel must not open the list later');
+  wheel(open,-1);
+  wheel(view.flush(),40);
+  assert.equal(rows(view.flush()).length,2);
+  // Replying works from a row, and a new question takes over with its buttons.
+  rows(view.flush())[1].props.onOpenReply('B');
   assert.equal(withClass(view.flush(),'activity-reply-input').length,1);
-  assert.equal(rows(view.send(frame([item('A'),ask('Q','q2')]))).length,2,'an answered question keeps the list open');
-  const fresh=view.send(frame([item('A'),ask('Q','q3')]));
-  assert.equal(rows(fresh).length,0);
-  assert.equal(withClass(fresh,'activity-options').length,1);
-  assert.equal(rows(view.send(frame([item('A'),item('B')]))).length,0);
+  const asked=view.send(frame([item('A'),item('B'),ask('Q','q3')]));
+  assert.deepEqual(inFront(asked),[0,1]);
+  assert.equal(withClass(asked,'activity-reply-input').length,0);
   view.unmount();
 });
 
@@ -176,7 +174,12 @@ test('a restored draft names its conversation in the compact composer, typed tex
   const empty=mini();
   listeners.visibility(true);
   assert.equal(heading(empty.type('新的訊息')),'');
-  assert.match(heading(empty.send({miniTarget:undefined})),/新對話/);
+  // The draft stays with its conversation and is named again when it returns.
+  assert.equal(field(empty.send({miniTarget:undefined})).props.value,'');
+  assert.equal(heading(empty.flush()),'');
+  const back=empty.send({});
+  assert.equal(field(back).props.value,'新的訊息');
+  assert.match(heading(back),/週末行程/);
   empty.unmount();
 });
 
@@ -186,12 +189,13 @@ test('a refused paste or drop is explained only for the two known reasons',()=>{
   assert.deepEqual(transferRoom(true,true,0),{slots:0,code:'media-limit'});
   assert.equal(transferRoom(true,true,3),3);
   const view=mini();
-  assert.equal(capacity('drop'),5);
-  assert.deepEqual(capacity('paste'),{slots:0,code:'file-transfer-unverified'});
+  assert.deepEqual(plan('drop',false),{intercept:true,slots:5});
+  assert.deepEqual(plan('paste',false),{intercept:false,slots:0,code:'file-transfer-unverified'});
+  assert.deepEqual(plan('paste',true),{intercept:false,slots:0});
   report({busy:true});view.flush();
-  assert.equal(capacity('paste'),0);
+  assert.deepEqual(plan('paste',false),{intercept:false,slots:0});
   report({busy:false,items:[1,2,3,4,5].map(n=>({id:String(n),kind:'file',label:String(n)}))});view.flush();
-  assert.deepEqual(capacity('drop'),{slots:0,code:'media-limit'});
+  assert.deepEqual(plan('drop',false),{intercept:true,slots:0,code:'media-limit'});
   view.unmount();
 });
 

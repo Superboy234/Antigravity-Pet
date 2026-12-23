@@ -2,6 +2,11 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import path from 'node:path';import {pathToFileURL} from 'node:url';
 import {mcpPromptCapability,nativeCandidates,prepareNativeScope} from '../native-candidates';
 import {ContextStore} from '../context';
+import {randomUUID} from 'node:crypto';
+import {BridgeService} from '../service';
+import {DESKTOP_229_HASH} from '../version';
+import type {BridgeRequest,ContextItem} from '../protocol';
+import {createTestDirectory} from './scratch';
 const cid='57e2d580-df43-4eda-b90f-a05b06594033';
 function rpc(responses:Record<string,unknown>){const calls:Array<{method:string;body:any}>=[];return {calls,call:async<T=any>(method:string,body:unknown)=>{calls.push({method,body});const value=responses[method];if(value instanceof Error)throw value;return (value??{}) as T;}};}
 test('bare mentions expose navigation categories, not fake file candidates or eager private data',async()=>{
@@ -156,4 +161,32 @@ test('verified native system commands are rechecked against the destination befo
 });
 test('one source failure preserves other actions and reports stable error codes',async()=>{
  const client=rpc({GetSlashCommands:new Error('PRIVATE-SERVER-ERROR'),GetAllWorkflows:{workflows:[{name:'Available',path:'file:///C:/a.md',content:'CONTENT'}]}}),errors:string[]=[];const rows=await nativeCandidates(client,{kind:'operation',query:''},{cascadeConfig:{},onSourceError:(s,c)=>errors.push(s+':'+c)});assert.equal(rows.length,1);assert.deepEqual(errors,['GetSlashCommands:candidate-source-unavailable']);
+});
+
+test('shortened conversation titles and prompt descriptions reach the native send as valid text',async()=>{
+ const items:any[]=[];
+ const client=rpc({
+  ListProjects:{projectIds:[]},
+  GetConversationMetadata:{metadata:{projectId:'outside-of-project'}},
+  GetUserSettings:{userSettings:{lastSelectedCascadeModel:246}},
+  SearchConversations:{results:[{cascadeId:cid,title:'t'.repeat(239)+'😀 more'}]},
+  ListMcpPrompts:{prompts:[{serverName:'notes',name:'draft',arguments:[{name:'subject',description:'d'.repeat(499)+'😀 more'}]}]},
+  GetMcpPrompt:{messages:[{role:'user',text:'fixture'}]},
+ });
+ const service=new BridgeService(createTestDirectory(),{configured:true,call:async(method:string,body:any)=>{
+  if(method==='SendUserCascadeMessage')items.push(...body.items);
+  return client.call(method,body);
+ }},undefined,true,async()=>DESKTOP_229_HASH);
+ await service.initialize();
+ try{
+  const request=(op:BridgeRequest['op'],params:unknown)=>service.handle({apiVersion:1,id:randomUUID(),op,params},'owner');
+  const pick=async(kind:string,query:string)=>((await request('context.candidates',{kind,query,cid})).value as ContextItem[])[0].id;
+  const conversation=await pick('mention','conversation:t');
+  const prompt=await request('context.configurePrompt',{id:await pick('operation',''),values:{}});
+  const sent=await request('chat.send',{cid,text:'fixture',contextIds:[conversation,(prompt.value as ContextItem).id]});
+  assert.equal(sent.code,'accepted-by-antigravity');
+ }finally{service.close();}
+ const title=items[0].item.conversation.title,description=items[1].item.mcpPrompt.arguments[0].description;
+ assert.deepEqual([title,description].map(text=>/\p{Surrogate}/u.test(text)),[false,false]);
+ assert.deepEqual([title,description],['t'.repeat(239)+'😀','d'.repeat(499)+'😀']);
 });

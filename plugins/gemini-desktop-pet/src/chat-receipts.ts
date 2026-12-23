@@ -40,6 +40,8 @@ export class ChatReceipts {
  }
  pending(){return this.rows.filter(unresolved);}
  begin(target?:string){
+  // The constructor refuses a stored target that is not a conversation id.
+  if(target!==undefined&&!isCid(target))throw Error('無效的對話識別碼');
   const previous=this.latest(target);
   if(previous&&unresolved(previous))throw Error('請先確認上一筆傳送結果');
   if(this.pending().length>=128)throw Error('待確認的傳送過多，請先核對結果');

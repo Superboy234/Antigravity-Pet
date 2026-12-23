@@ -36,7 +36,8 @@ function writeAtomic(file:string,value:string,exclusive:boolean,validateTarget?:
 }
 export function systemTool(name:string,root=process.env.SystemRoot){return path.join(root&&/^[a-z]:[\\/]/i.test(root)?root:'C:\\Windows','System32',name);}
 export function privateDirectory(dir:string){fs.mkdirSync(dir,{recursive:true,mode:0o700});if(process.platform!=='win32'){fs.chmodSync(dir,0o700);return;}
- const identity=execFileSync(systemTool('whoami.exe'),['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true,timeout:30000});const sid=identity.match(/S-1-5-[0-9-]+/)?.[0];if(!sid)throw Error('current-user-sid-unavailable');
+ // Entra ID accounts are S-1-12-1-…, not S-1-5-…. The SID is the last field.
+ const identity=execFileSync(systemTool('whoami.exe'),['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true,timeout:30000});const sid=identity.match(/S-1-[0-9]+(?:-[0-9]+)+/g)?.at(-1);if(!sid)throw Error('current-user-sid-unavailable');
  execFileSync(systemTool('icacls.exe'),[dir,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F','*S-1-5-18:(OI)(CI)F'],{windowsHide:true,stdio:'pipe',timeout:30000});
 }
 export function diagnostic(data:string,source:string,code:string){if(!/^[a-z0-9_.-]{1,80}$/.test(source)||!/^[a-z0-9_.-]{1,100}$/.test(code))return;const dir=path.join(data,'diagnostics');fs.mkdirSync(dir,{recursive:true});const day=new Date().toISOString().slice(0,10);fs.appendFileSync(path.join(dir,day+'.jsonl'),JSON.stringify({at:Date.now(),source,code})+'\n');pruneDiagnostics(data);}

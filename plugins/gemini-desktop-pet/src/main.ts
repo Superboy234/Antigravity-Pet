@@ -1,5 +1,5 @@
-import {activitySummary,markUnconfirmed,reconcileActivity,markNativeUnconfirmed,reconcileNativeActivity} from './core';
-import {NativeObserver,observedIds} from './native-observer';
+import {activitySummary,alreadyApplied,markUnconfirmed,reconcileActivity,markNativeUnconfirmed,reconcileNativeActivity} from './core';
+import {NativeObserver,observedIds,UnknownBackoff} from './native-observer';
 import {NEAR_MS,hoverSample} from './pointer-sampling';
 import {applyGlass,available,dcompAvailable,detectGlassEngine,type GlassEngine} from './windows-glass';
 import {DcompGlassManager,type GlassRectInput} from './dcomp-glass';
@@ -19,6 +19,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,acknowledgeViewed,activityAt,attentionNeeded,dismissActivity,dismissalEnds,errorExpiry,expireStaleActivity,pruneByConversation,ERROR_TTL,type ActivityDismissal,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,toastExpired,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch,UnreadableData} from './io';import {StateStore,UiStateWriter,loadState,pruneResults,pruneTemporary,type StateRecovery,type Urgency} from './state-store';import {FrameSender,windowConstants,windowFrame,type FrameRole} from './frames';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
+import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -40,6 +41,7 @@ let trayIcon:Electron.NativeImage|undefined;
 let avatarDataUri='';
 const lastGlassRects=new Map<'win'|'card'|'mini',{rects:GlassRectInput[];sigma:number}>();
 const dismissedActivityTurns=new Map<string,ActivityDismissal>();
+const activityTargets=new Map<string,string>();
 let glassPreset:GlassPresetChoice=DEFAULT_GLASS_PRESET;
 let glassTransparency=DEFAULT_GLASS_TRANSPARENCY;
 let uiStateTimer:NodeJS.Timeout|undefined;
@@ -123,7 +125,8 @@ async function invokeHostControl(action:string,payload?:Record<string,unknown>):
  const resPath=path.join(hostControlResultsDir,`${id}.json`);
  try{atomic(reqPath,{id,action,payload:payload??{},at:Date.now()});}
  catch(err){return {ok:false,error:`寫入主管指令失敗：${(err as Error).message}`};}
- const timeoutMs=['hot-restart','hot-update','rollback'].includes(action)?60000:3500;
+ // An update may wait 45 s for the new pet and then still has to roll back.
+ const timeoutMs=action==='hot-update'?90000:['hot-restart','rollback'].includes(action)?60000:3500;
  const deadline=Date.now()+timeoutMs;
  while(Date.now()<deadline){
   if(fs.existsSync(resPath)){
@@ -214,7 +217,7 @@ function withinTestScope(event:{cid:string;at:number}){
 }
 const visibility=new VisibilityGate<BrowserWindow>();
 const auxVisibility=new VisibilityGate<BrowserWindow>();
-let nativeObserver:NativeObserver|undefined;
+let nativeObserver:NativeObserver|undefined;const unknownReads=new UnknownBackoff();
 let openingNoticeId:string|undefined;
 let companion:CompanionHost|undefined;
 let bubble:string|undefined;
@@ -529,7 +532,7 @@ function setHealth(source:string,ok:boolean,code:string){health[source]={ok,at:D
 let store:StateStore|undefined;
 function openStore(){
  store=new StateStore({dir:DATA,snapshot:()=>{
-   pruneConversations(state);pruneByConversation(state,dismissedActivityTurns,completedTools);
+   pruneConversations(state);pruneByConversation(state,dismissedActivityTurns,completedTools,activityTargets);
    return state;
   },
   committed:()=>{if(measureResources)resourceCounters.stateCommits++;},
@@ -574,7 +577,7 @@ function snapshotFrame(summary=activitySummary(state)){
  const receipt=miniReceipt();
  const common={
   companionEnabled:companion?.enabled===true,activeCount:summary.activeCount,openingActivityCid,
-  action,actionInstance:scheduler.current?.instance??0,profile:measureResources,windowReview,
+  action,actionInstance:scheduler.current?.instance??0,actionBlocked:scheduler.refusal()!==undefined,profile:measureResources,windowReview,
   fonts:fontPresentation(state.settings,desktopTypeface),health,capabilities:cap,layout:win?layout(height):undefined,
   contextMenu:menuOpen,menuOpen,compactBar:state.settings.mini,glassTransparency,glassPreset,
   miniOpen:miniVisible(),miniTarget,miniBusy,miniUnknown:miniUnknown(receipt),
@@ -923,24 +926,36 @@ function reopenMini(opened:BrowserWindow){
 }
 /** Hands text over only when a composer for that conversation can take it. False leaves it with the caller. */
 async function offerMiniDraft(cid:string|undefined,text:string){
- if(quitting||mini&&(!miniHidden||miniBusy||miniSelecting||miniTarget===cid)||parkedMinis.some(p=>p.target===cid))return false;
+ if(quitting)return false;
+ const own=mini&&!mini.isDestroyed()&&miniTarget===cid;
+ if(own&&(miniBusy||miniClosing||!miniReady&&miniFallbackDraft!==undefined))return false;
+ // The composer takes the same words only once, so a repeat would vanish.
+ if((own?miniFallbackDraft:parkedMinis.filter(p=>p.target===cid).at(-1)?.fallbackDraft)===text)return false;
  openMini(cid,text,true);
- return new Promise<boolean>(resolve=>{miniOpened=resolve;});
+ return miniReady||new Promise<boolean>(resolve=>{miniOpened=resolve;});
 }
-/** Without a cid the last composer returns. fresh asks for a new conversation instead. */
-function openMini(cid?:string,fallbackDraft?:string,fresh=false){
- if(cid&&!UUID.test(cid))throw Error('Invalid conversation');
+/** Nothing requested returns to the last composer. fresh asks for a new conversation instead. */
+function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
+ const cid=requestedConversation(requested);
  if(mini&&!mini.isDestroyed()){
-  const other=(cid!==undefined||fresh)&&cid!==miniTarget;
+  const other=composerTarget(miniTarget,{cid,fresh},miniBusy||miniSelecting)!==miniTarget;
   if(!miniHidden){
-   if(miniReady){if(miniClosing)miniRequest={cid,fresh};else showAuxiliary(mini,'mini');return;}
+   if(miniReady){
+    if(miniClosing){miniRequest={cid,fresh};return;}
+    if(fallbackDraft!==undefined&&!other){miniFallbackDraft=fallbackDraft;broadcast();}
+    showAuxiliary(mini,'mini');return;
+   }
    // Still loading, so its composer is empty unless a draft came with it.
-   if(!other||miniFallbackDraft!==undefined)return;
+   if(!other){miniFallbackDraft??=fallbackDraft;return;}
+   if(miniFallbackDraft!==undefined)return;
    if(!parkedMinis.some(p=>p.target===cid)){miniTarget=cid;broadcast();checkMiniReceipt();return;}
    const loading=mini;
    forgetMini();dcomp.removePrefix('mini');loading.destroy();
   }
-  else if(!other||miniBusy||miniSelecting){reopenMini(mini);return;}
+  else if(!other){
+   if(fallbackDraft!==undefined)miniFallbackDraft=fallbackDraft;
+   reopenMini(mini);return;
+  }
   else{
    parkedMinis.push({window:mini,target:miniTarget,createOperation:miniCreateOperation,fallbackDraft:miniFallbackDraft,mode:miniLastMode,height:miniLastHeight});
    forgetMini();
@@ -950,7 +965,7 @@ function openMini(cid?:string,fallbackDraft?:string,fresh=false){
  if(parked){
   parkedMinis.splice(parkedMinis.indexOf(parked),1);
   mini=parked.window;miniReady=true;miniHidden=true;
-  miniTarget=parked.target;miniCreateOperation=parked.createOperation;miniFallbackDraft=parked.fallbackDraft;
+  miniTarget=parked.target;miniCreateOperation=parked.createOperation;miniFallbackDraft=fallbackDraft??parked.fallbackDraft;
   miniLastMode=parked.mode;miniLastHeight=parked.height;
   reopenMini(parked.window);
   return;
@@ -993,7 +1008,10 @@ function openMini(cid?:string,fallbackDraft?:string,fresh=false){
  });
  broadcast();checkMiniReceipt();
 }
-async function fallBackToMini(cid:string|undefined,text:string,reason:string){
+/** Without fallbackMini the card keeps the reply in its own input. */
+async function continueReplyInMini(cid:string|undefined,text:string,reason:string){
+ if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:miniActive()||visibility.active||miniBusy||miniSelecting}:undefined,cid))
+  return {ok:false,error:reason+'；迷你聊天正用於其他對話，內容已保留在卡片'};
  return await offerMiniDraft(cid,text)?{ok:false,error:reason+'，已為你開啟迷你聊天保留草稿',fallbackMini:true}
   :{ok:false,error:reason+'，內容已保留在卡片'};
 }
@@ -1435,7 +1453,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       const unconfirmed=!!latest&&!latest.dismissed&&['pending','unknown'].includes(latest.status);
       if(!cid||!bridgeTransport||!cap.send||inFlight.has(cid)||unconfirmed){
         const reason=!cid?'尚未對應可回覆對話':!bridgeTransport||!cap.send?'背景送訊暫不可用':inFlight.has(cid)?'目前正在傳送上一則訊息':'上一則傳送待確認';
-        return fallBackToMini(cid,text,reason);
+        return continueReplyInMini(cid,text,reason);
       }
       const receipt=receipts.begin(cid);
       inFlight.add(cid);broadcast();
@@ -1452,7 +1470,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       }finally{
         inFlight.delete(cid);broadcast();
       }
-      return fallBackToMini(cid,text,'傳送失敗');
+      return continueReplyInMini(cid,text,'傳送失敗');
     }
     if(op==='copy-text'){
       if(typeof p?.text!=='string'||p.text.length>64000)throw Error('Invalid text');
@@ -1514,8 +1532,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     if(op==='menu-close'){if(source===win||source===cardWin)dismissContextMenu();return;}
     if(op==='hide'){companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty('urgent');win.hide();syncCardWindow();updateTrayMenu();broadcast();return;}
     if(op==='settings'){endDrag();setMenuOpen(false);openSettings();broadcast();return;}
-    if(op==='new'){openMini(undefined,undefined,true);return;}
-    if(op==='chat'){openMini(p?.cid);return;}
+    if(op==='chat'||op==='new'){openMini(p?.cid,undefined,op==='new');return;}
     if(op==='toggle-notifications'){
       if(!miniActive()){
         const next=typeof p?.open==='boolean'?p.open:!noticeExpanded;
@@ -1531,7 +1548,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      const card=list.find(c=>c.cid===p?.cid)??list[resolveActivityIndex(list)];
      if(!card||p?.cid!==card.cid)return;
      openingActivityCid=card.cid;broadcast();
-     try{await navigate(card.cid);}finally{openingActivityCid=undefined;broadcast();}
+     try{await navigate(activityDestination(state.notices,card.cid,activityTargets.get(card.cid)));}finally{openingActivityCid=undefined;broadcast();}
      return;
     }
     if(op==='answer-activity'){
@@ -1594,6 +1611,8 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         return {ok:false,inFlight:true};
       }
       if(p?.keepDraft===true){
+        // Only drafts for other conversations are left. The latest is shown next; without an id it is the new chat's.
+        if(p.finished===true){miniTarget=requestedConversation(p.next);miniCreateOperation=undefined;miniFallbackDraft=undefined;}
         miniClosing=false;miniHidden=true;mini.setIgnoreMouseEvents(false);
         dcomp.hidePrefix('mini');
         mini.hide();
@@ -1712,7 +1731,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      clearTimeout(active.timer);
      return;
     }
-    if(op==='action'){if(scheduler.playIdleAction(String(p?.id)))broadcast();return;}
+    if(op==='action'){const result=scheduler.requestAction(String(p?.id));if(result.played)broadcast();return result;}
     if(op==='fonts'){await syncFonts();return;}
     if(op==='import-character'){const pick=await dialog.showOpenDialog({title:'匯入角色 manifest',properties:['openFile'],filters:[{name:'角色 manifest',extensions:['json']}]});if(!pick.canceled){const pack=importCharacter(pick.filePaths[0]);characterCatalog.set(pack.manifest.id,pack);selectCharacter(pack);dirty('urgent');broadcast();}return;}
     if(op==='drag-start'){if(event.sender.id!==win.webContents.id||miniActive()||menuOpen||!win.isVisible()||visibility.active)return;const b=win.getBounds();if(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>b.width||p.y>b.height)throw Error('Invalid drag origin');companion?.interact();pointer.arm({x:b.x+p.x,y:b.y+p.y},b);refreshPointerSampling();if(externalAction||companionActionInstance!==undefined||bubble)broadcast();return;}
@@ -1746,7 +1765,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     const now=Date.now();
     for(const [cid,at] of titleReads)if(now-at>=30000)titleReads.delete(cid);
     const unresolved=state.notices.slice().reverse().filter(n=>!state.settings.excluded.includes(n.cid)&&!titleReads.has(n.cid)&&(!n.target||!noticeTitle(state,n))).map(n=>n.cid);
-    return observedIds(state,questions,unresolved,now);
+    return observedIds(state,questions,unresolved,now,c=>unknownReads.due(c.cid,c.at,now));
    },
    read:cids=>{
     for(const cid of cids)titleReads.set(cid,Date.now());
@@ -1761,6 +1780,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     for(const cid of requested)pending.delete(cid);
     for(const e of items){
      const c=state.conversations[e.cid];
+     if(e.present&&e.noticeTarget)activityTargets.set(e.cid,e.noticeTarget.cid);
      if(c&&!state.settings.excluded.includes(e.cid)&&e.observedAt>=Math.max(c.lifecycleAt??0,c.visibleAt??0,c.nativeObservedAt??0)){
       if(e.question&&e.question.cid===e.cid&&attemptedQuestions.get(e.cid)!==e.question.id)pending.set(e.cid,e.question);
       if(!['working','thinking'].includes(e.state))detailsChanged=completedTools.delete(e.cid)||detailsChanged;
@@ -1771,8 +1791,12 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      if(!reconcileNativeActivity(state,e,foreground))continue;
      reviewDismissal(e.cid);
      changed=true;
-     const notice=state.notices.at(-1);
-     if(notice&&notice.id!==prior){notified=true;queueSystemNotice(notice);}
+     const notice=addedNotice(state.notices,prior);
+     if(notice){notified=true;queueSystemNotice(notice);}
+    }
+    for(const cid of requested){
+     const c=state.conversations[cid];
+     if(c)unknownReads.settle(cid,c.at,Date.now(),c.state==='unknown');
     }
     const questionsChanged=questions.size!==pending.size||[...pending].some(([cid,question])=>questions.get(cid)?.id!==question.id);
     questions=pending;
@@ -1810,7 +1834,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    bridgeTransport=connected;nativeBridgeReady=connected&&capabilities().evidence.connected===true;
    setHealth('bridge',connected,connected?'connected':'state-unconfirmed');
    setHealth('bridge-native',nativeBridgeReady,nativeBridgeReady?'ready':'unavailable');
-   if(wasConnected!==connected||wasNativeReady!==nativeBridgeReady)nativeObserver?.reset();
+   if(wasConnected!==connected||wasNativeReady!==nativeBridgeReady){unknownReads.reset();nativeObserver?.reset();}
    void syncFonts();
    if(!connected){
     if(wasConnected){bridgeGeneration++;for(const w of [mini,...parkedMinis.map(p=>p.window)])if(w)miniMedia.get(w)?.clear();}
@@ -1822,13 +1846,14 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    let changed=false,notified=false;
    for(const e of values){
     if(!withinTestScope(e))continue;
-    const seen=state.seen.includes(e.id);
+    const seen=alreadyApplied(state,e);
+    const prior=state.notices.at(-1)?.id;
     if(reconcileActivity(state,e,foregroundView.current())){
      // A reconnect replays seen events; they say nothing new about a dismissed card.
      if(!seen)reviewDismissal(e.cid,e.turnStarted===true);
      updateActivityDetails(e);changed=true;
-     const notice=state.notices.at(-1);
-     if(notice?.id===e.id){notified=true;queueSystemNotice(notice);}
+     const notice=addedNotice(state.notices,prior);
+     if(notice){notified=true;queueSystemNotice(notice);}
     }
    }
    if(changed){expireActivity();dirty(notified?'urgent':'activity');broadcast({updateActivity:true});}
@@ -1863,7 +1888,7 @@ app.on('before-quit',()=>{
  for(const timer of [actionTimer,errorTimer,captureTimer,inboxTimer,uiStateTimer,...pendingSystemNotices.values()])clearTimeout(timer);
  pendingSystemNotices.clear();clearTimeout(bubbleTimer);dcomp.dispose();companion?.dispose();inboxWatcher?.close();nativeObserver?.close();stopBridge();
  if(app.isReady())protocol.unhandle('pet-asset');
- store?.close();
+ try{store?.close();}catch(error){console.error(error);}
  if(tray)tray.destroy();
  const runtime=path.join(DATA,'runtime.json');
  try{if(read<any>(runtime,{}).pid===process.pid)atomic(runtime,stopRecord());}catch{}

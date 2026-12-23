@@ -246,7 +246,7 @@ describe('host supervisor',{concurrency:3},()=>{
      host.setSourceDir(call.dir).then(value=>fs.writeFileSync(path.join(data,'page-'+call.n+'.json'),JSON.stringify(value)));
     },25);
     let stopped;
-    return {stop:options=>stopped??=(clearInterval(timer),new Promise(done=>setTimeout(()=>{log('stop:'+!!options?.dispose);done();},100))),reinjectAll:async()=>{}};
+    return {stop:options=>stopped??=(clearInterval(timer),new Promise(done=>setTimeout(()=>{log('stop:'+!!options?.removePane);done();},100))),reinjectAll:async()=>{}};
    };`});
   rig.extraEnv={GEMINI_PET_DISABLE_CDP_BRIDGE:'',GEMINI_PET_CDP_PORT_FILE:path.join(rig.data,'none')};
   return rig.start();

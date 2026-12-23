@@ -25,6 +25,10 @@ export function mount<P,R>(component:(props:P)=>R,initial:P){
       }};
       return [slot.value,slot.set];
     },
+    useReducer:(reduce:any,initial:any)=>{
+      const [value,set]=hooks.useState(initial);
+      return [value,slots[index++]??=(action:any)=>set((state:any)=>reduce(state,action))];
+    },
     useRef:(current:any)=>slots[index++]??={current},
     useMemo:memo,
     useCallback:(fn:any,deps:any[])=>memo(()=>fn,deps),

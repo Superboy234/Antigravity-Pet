@@ -45,7 +45,11 @@ const availableModels = {userStatus:{cascadeModelConfigData:{clientModelConfigs:
 
 test('native transcript keeps public text only and does not project a running tail or partial line', () => {
   const raw = log(...first, input('第二筆'), reply('稍後補齊'));
-  assert.deepEqual(projectNativeTurns(raw, false), [{inputStep:0, replyStep:3, text:'原生直接輸入', reply:'公開回覆', at:Date.parse(at)}]);
+  assert.deepEqual(projectNativeTurns(raw, false), [{inputStep:0, replyStep:3, text:'原生直接輸入', reply:'公開回覆', at:Date.parse(at), inputAt:Date.parse(at)}]);
+  // The time of the input is optional, since only the reply time is required.
+  const timed = (created_at: unknown) => projectNativeTurns(log({...input('問題'), created_at}, reply('好')), true)[0].inputAt;
+  assert.equal(timed('2026-11-14T07:58:00Z'), Date.parse('2026-11-14T07:58:00Z'));
+  assert.equal(timed(undefined), undefined);
   assert.equal(projectNativeTurns(raw, true).length, 2);
   assert.throws(() => projectNativeTurns(raw.slice(0,-3), true), /history-gap/);
   assert.throws(() => projectNativeTurns(log({...input('跳號'), step_index: 8},reply('回覆')), true), /history-gap/);
@@ -60,6 +64,181 @@ test('an unlisted App archive rejects the managed App before its executables are
   // Neither executable exists here, so reading one would report ENOENT.
   assert.throws(() => managedDesktopIdentity(resources), /companion-native-fingerprint-mismatch/);
   assert.throws(() => nativeDesktopIdentity(resources), /ENOENT/);
+});
+
+test('a user request keeps a line that repeats its closing tag and never includes the metadata after it', () => {
+  const text = '第一行\n</USER_REQUEST>\n第三行';
+  const projected = (content: string) => projectNativeTurns(log({type:'USER_INPUT', source:'USER_EXPLICIT', content}, reply('收到')), true)[0].text;
+  assert.equal(projectNativeTurns(log(input(text), reply('收到')), true)[0].text, text);
+  assert.equal(projectNativeTurns(log(input(text + '\n</USER_REQUEST>'), reply('收到')), true)[0].text, text + '\n</USER_REQUEST>');
+  assert.equal(projected(`<USER_REQUEST>\n${text}\n</USER_REQUEST>`), text);
+  // A CRLF wrapper loses only its own line ending.
+  const metadata = '<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>';
+  assert.equal(projected(`<USER_REQUEST>\r\n單行\r\n</USER_REQUEST>\r\n${metadata}`), '單行');
+  assert.equal(projected(`<USER_REQUEST>\r\n${text.replaceAll('\n', '\r\n')}\r\n</USER_REQUEST>\r\n${metadata}`), text.replaceAll('\n', '\r\n'));
+  // Text after the closing tag on its line is not a closing line.
+  assert.equal(projected(`<USER_REQUEST>\n單行\n</USER_REQUEST>\n${metadata}\n</USER_REQUEST> private`), '單行');
+});
+
+test('a Pet message containing the closing tag of a user request settles its own receipt', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const text = '貼上的紀錄\n</USER_REQUEST>\n後續說明';
+  let transcript = log(...first);
+  let clientMessageId: string | undefined;
+  const adapter = new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async (id: string) => {clientMessageId = id;},
+    inputIds:async () => new Map([[4, clientMessageId!]]),
+  });
+  const id = randomUUID();
+  const sent = (await adapter.handle(id, 'backend.v1.turns.submit', {target:{conversationId:binding.id}, text, trigger:'text',
+    persona:{tone:'warm', revision:1, instructions:''}, memories:[]})).value;
+  assert.ok(isReceipt(sent));
+  assert.equal(sent.status, 'unknown');
+  transcript = log(...first, input(text), reply('收到'));
+  const synchronized = await adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  assert.equal(synchronized.status, 'confirmed', synchronized.code);
+  assert.ok(isEventPage(synchronized.value));
+  assert.deepEqual(synchronized.value.completed.map(row => [row.turn.id, row.turn.text, row.turn.trigger]).at(-1), [sent.turnId, text, 'text']);
+  assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value, {...sent, phase:'finished', status:'confirmed'});
+});
+
+const shortenedMarker = '\n\n（內容過長，以下省略）';
+const kept = 4000 - shortenedMarker.length;
+
+test('a public reply above the contract limit is shortened to 4000 characters and stays stable across syncs', async () => {
+  const limit = 4000;
+  assert.equal(projectNativeTurns(log(input('問題'), reply('x'.repeat(limit + 1))), true)[0].reply, 'x'.repeat(kept) + shortenedMarker);
+  assert.equal(projectNativeTurns(log(input('問題'), reply('y'.repeat(limit))), true)[0].reply, 'y'.repeat(limit));
+  const parts = log(input('問題'), reply('a'.repeat(2500)), reply('b'.repeat(2500)), input('下一題'), reply('好'));
+  assert.deepEqual(projectNativeTurns(parts, true).map(turn => [turn.inputStep, turn.replyStep, turn.reply]),
+    [[0, 2, 'a'.repeat(2500) + '\n\n' + 'b'.repeat(kept - 2502) + shortenedMarker], [3, 4, '好']]);
+  // The cut never leaves half of a surrogate pair.
+  assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(kept - 1) + '🍵' + '尾'.repeat(limit))), true)[0].reply, 'z'.repeat(kept - 1) + shortenedMarker);
+  assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(kept - 2) + '🍵' + '尾'.repeat(limit))), true)[0].reply, 'z'.repeat(kept - 2) + '🍵' + shortenedMarker);
+  // An unfinished turn remains a gap.
+  assert.throws(() => projectNativeTurns(log(input('問題'), {...reply('x'.repeat(limit + 1)), status:'RUNNING'}), true), /history-gap/);
+
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  let transcript = log(input('請寫長文'), reply('長'.repeat(limit)), reply('尾'.repeat(limit)));
+  const source = {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async () => {assert.fail('must not dispatch');},
+    inputIds:async () => new Map<number, string>(),
+  };
+  const adapter = new NativeCompanion(file, scope, source);
+  const events = (target: NativeCompanion) => target.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  const started = await events(adapter);
+  assert.equal(started.status, 'confirmed', started.code);
+  assert.ok(isEventPage(started.value));
+  assert.deepEqual(started.value.completed.map(row => row.turn.reply), ['長'.repeat(kept) + shortenedMarker]);
+  // The stored snapshot equals a later projection of the same transcript, also after a restart.
+  assert.deepEqual((await events(adapter)).value, started.value);
+  const restarted = new NativeCompanion(file, scope, source);
+  assert.deepEqual((await events(restarted)).value, started.value);
+  transcript += log({...input('下一題'), step_index:3}, {...reply('好'), step_index:4});
+  const history = (await restarted.handle(randomUUID(), 'backend.v1.conversations.get', {id:binding.id})).value;
+  assert.ok(isHistory(history));
+  assert.deepEqual(history.turns.map(turn => [turn.id, turn.reply.length]), [[started.value.completed[0].turn.id, limit], [history.turns[1].id, 1]]);
+  // A change inside the retained part of an already synchronized reply is still a changed history.
+  transcript = log(input('請寫長文'), reply('短' + '長'.repeat(limit - 1)), reply('尾'.repeat(limit)), input('下一題'), reply('好'));
+  assert.equal((await events(restarted)).code, 'companion-native-history-changed');
+});
+
+test('a Desktop input above the contract limit is stored shortened to 4000 characters and blocks no conversation', async () => {
+  const limit = 4000;
+  const file = path.join(createTestDirectory(), 'native.json');
+  const [long, other] = [0, 1].map(() => ({id:randomUUID(), cid:randomUUID(), title:'QA', trajectoryId:randomUUID()}));
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[long, other].map(({trajectoryId: _, ...binding}) => binding)};
+  const withInput = (text: string) => log(...first, input(text), reply('收到'));
+  let transcript = withInput('q'.repeat(kept - 1) + '🍵' + '尾'.repeat(limit));
+  const open = () => new NativeCompanion(file, scope, {
+    inspect:async binding => {
+      const raw = binding.id === long.id ? transcript : log(...first);
+      return {idle:true, transcript:raw, trajectoryId:binding.id === long.id ? long.trajectoryId : other.trajectoryId, stepCount:stepsIn(raw)};
+    },
+    prepareSend:async () => {throw Error('not used');},
+  });
+  const listed = await open().handle(randomUUID(), 'backend.v1.conversations.list', {containerId:scope.projectId});
+  assert.equal(listed.status, 'confirmed', listed.code);
+  // The cut never leaves half of a surrogate pair, and a restart reads the same store.
+  for (let round = 0; round < 2; round++) {
+    const events = await open().handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+    assert.equal(events.status, 'confirmed', events.code);
+    assert.ok(isEventPage(events.value));
+    assert.deepEqual(events.value.completed.map(row => [row.conversationId, row.turn.text]),
+      [[long.id, '原生直接輸入'], [long.id, 'q'.repeat(kept - 1) + shortenedMarker], [other.id, '原生直接輸入']]);
+  }
+  transcript = withInput('Q' + 'q'.repeat(kept - 2) + '🍵' + '尾'.repeat(limit));
+  // Events skip a changed chat while another stays readable; its own history reports the change.
+  assert.equal((await open().handle(randomUUID(), 'backend.v1.conversations.get', {id:long.id})).code, 'companion-native-history-changed');
+});
+
+test('a longer input that starts with the text sent by the Pet does not settle its receipt', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const text = 'q'.repeat(4000);
+  let transcript = log(...first);
+  let clientMessageId: string | undefined;
+  const adapter = new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async (id: string) => {clientMessageId = id;},
+    inputIds:async () => new Map([[4, clientMessageId!]]),
+  });
+  const id = randomUUID();
+  await adapter.handle(id, 'backend.v1.turns.submit', {target:{conversationId:binding.id}, text, trigger:'text',
+    persona:{tone:'warm', revision:1, instructions:''}, memories:[]});
+  const events = () => adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  transcript = log(...first, input(text + '尾'), reply('收到'));
+  assert.equal((await events()).code, 'companion-native-receipt-conflict');
+  transcript = log(...first, input(text), reply('收到'));
+  assert.equal((await events()).status, 'confirmed');
+  const receipt = (await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value;
+  assert.ok(isReceipt(receipt));
+  assert.equal(receipt.status, 'confirmed');
+});
+
+test('a store that holds a request cut at its first closing line stays readable', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  let transcript = log(input('第一行'), reply('收到'));
+  const open = () => new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => {throw Error('not used');},
+  });
+  const snapshot = () => open().handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  // This is what 0.3.36 stored for the longer request below.
+  assert.equal((await snapshot()).status, 'confirmed');
+  transcript = log(input('第一行\n</USER_REQUEST>\n第三行'), reply('收到'));
+  const reopened = await snapshot();
+  assert.equal(reopened.status, 'confirmed', reopened.code);
+  // The part after the closing line can make the whole request longer than the contract limit.
+  for (const prefix of ['第一行', 'x'.repeat(3999)]) {
+    fs.rmSync(file);
+    transcript = log(input(prefix), reply('收到'));
+    assert.equal((await snapshot()).status, 'confirmed');
+    transcript = log(input(prefix + '\n</USER_REQUEST>\n' + 'x'.repeat(5000)), reply('收到'));
+    const long = await snapshot();
+    assert.equal(long.status, 'confirmed', long.code);
+  }
+  fs.rmSync(file);
+  transcript = log(input('第一行'), reply('收到'));
+  assert.equal((await snapshot()).status, 'confirmed');
+  // Any other difference is still a changed history.
+  transcript = log(input('第一\n</USER_REQUEST>\n第三行'), reply('收到'));
+  assert.equal((await snapshot()).code, 'companion-native-history-changed');
+  transcript = log(input('第一行\n第三行'), reply('收到'));
+  assert.equal((await snapshot()).code, 'companion-native-history-changed');
 });
 
 test('a corrupt or newer native snapshot disables only companion operations', async () => {
@@ -392,6 +571,48 @@ test('a Desktop turn starting during sampling cannot publish an unfinished reply
   assert.ok(Array.isArray(idle) && isConversation(idle[0]));
   assert.equal(idle[0].busy,false);
   assert.equal((await events()).status,'confirmed');
+});
+
+test('a failed cloud check reports the same unavailable state as a failed activity check and sends nothing', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const projectId = randomUUID(), trajectoryId = randomUUID();
+  const workspace = 'file:///C:/isolated/companion';
+  const transcript = log(...first);
+  let failing: 'activity' | 'cloud' | undefined;
+  let sends = 0;
+  const source = localCompanionSource({configured:true,
+    activitySnapshot: async ([cid]) => {
+      if (failing === 'activity') throw Error('native-snapshot-unavailable');
+      return [{cid, observedAt:1, source:'native-summary', present:true, state:'idle', mode:'inactive'}];
+    },
+    conversationCloud: async () => {
+      if (failing === 'cloud') throw Error('native-snapshot-unavailable');
+      return false;
+    },
+    async call(method) {
+      switch (method) {
+        case 'ReadProject': return {project:{id:projectId, backendType:1, projectResources:{resources:[{folderUri:workspace}]}}};
+        case 'GetConversationMetadata': return {metadata:{projectId, workspaceUris:[workspace]}, trajectoryId, numSteps:stepsIn(transcript)};
+        case 'GetUserSettings': return {userSettings:{lastSelectedCascadeModel:246}};
+        case 'GetUserStatus': return availableModels;
+        case 'SendUserCascadeMessage': sends++; return {};
+        default: assert.fail(method);
+      }
+    }} as RpcClient, projectId, () => transcript, workspace);
+  const adapter = new NativeCompanion(file, {projectId, label:'碎碎念 QA', conversations:[binding]}, source);
+  const ask = {target:{conversationId:binding.id}, text:'QA', trigger:'text', memories:[], persona:{tone:'warm', revision:1, instructions:''}};
+  for (failing of ['activity', 'cloud'] as const) {
+    const id = randomUUID();
+    const response = await adapter.handle(id, 'backend.v1.turns.submit', ask);
+    assert.deepEqual([failing, response.status, response.code], [failing, 'failed', 'companion-native-state-unavailable']);
+    assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value,
+      {operationId:id, rejectedBeforeDispatch:true, code:'companion-native-state-unavailable'});
+  }
+  assert.equal(sends, 0);
+  failing = undefined;
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).status, 'confirmed');
+  assert.equal(sends, 1);
 });
 
 test('native synchronization waits for a stable step count and retains the previous snapshot across restart', async () => {
@@ -882,6 +1103,58 @@ test('native receipt recovery uses the original client message ID, including aft
   assert.equal((await restored.handle(randomUUID(),'backend.v1.turns.submit',ask)).status,'confirmed');
   assert.equal(sends,2);
   assert.doesNotThrow(() => new NativeCompanion(file, scope, source));
+});
+
+test('a turn whose message record was never stored settles as failed and releases its conversation', async t => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const transcript = log(...first);
+  let sends = 0;
+  const source = {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async () => {sends++;},
+    inputIds:async () => new Map<number, string>(),
+  };
+  const adapter = new NativeCompanion(file, scope, source);
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0})).status, 'confirmed');
+  const ask = {target:{conversationId:binding.id}, text:'桌寵送出', trigger:'text', memories:[],
+    persona:{tone:'warm', revision:1, instructions:''}};
+  const id = randomUUID();
+  const lookup = (target: NativeCompanion) => target.handle(randomUUID(), 'backend.v1.operations.get', {id});
+  const sent = (await adapter.handle(id, 'backend.v1.turns.submit', ask)).value;
+  assert.ok(isReceipt(sent));
+  assert.equal(sends, 1);
+  sends = 0;
+  // Until 0.3.36 the intent was stored before the message record, and nothing was sent without that record.
+  const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const {message: _, ...intent} = store.operations[id];
+  store.operations[id] = {...intent, phase:'intent', status:'unknown'};
+  fs.writeFileSync(file, JSON.stringify(store));
+  const interrupted = fs.readFileSync(file);
+  const attempt = {...sent, phase:'intent', status:'unknown'};
+  const older = new NativeCompanion(file, scope, source);
+  // A receipt that cannot be stored stays unknown.
+  const rename = fs.renameSync;
+  const locked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === file) throw Object.assign(Error('fixture store write failure'), {code:'EIO'});
+    rename(from, to);
+  });
+  try {assert.deepEqual((await lookup(older)).value, attempt);}
+  finally {locked.mock.restore();}
+  const failed = {...attempt, phase:'finished', status:'failed'};
+  assert.deepEqual((await lookup(older)).value, failed);
+  // The same record settles after a restart, and the settled store can be opened again.
+  fs.writeFileSync(file, interrupted);
+  assert.deepEqual((await lookup(new NativeCompanion(file, scope, source))).value, failed);
+  const reopened = new NativeCompanion(file, scope, source);
+  assert.deepEqual((await reopened.handle(id, 'backend.v1.turns.submit', ask)).value, failed);
+  assert.equal(sends, 0);
+  const next = (await reopened.handle(randomUUID(), 'backend.v1.turns.submit', ask)).value;
+  assert.ok(isReceipt(next));
+  assert.equal(next.phase, 'accepted');
+  assert.equal(sends, 1);
 });
 
 test('native memory context is scoped to the bound project and stays separate from the original message', async () => {

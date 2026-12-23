@@ -31,7 +31,7 @@ class Broker(QWidget):
         self.uri=QLineEdit();self.uri.setPlaceholderText('agy-local://conversation/對話UUID');box.addWidget(self.uri)
         self.button=QPushButton('開啟對話');self.button.clicked.connect(self.open);box.addWidget(self.button)
         self.status=QLabel('等待連結');self.status.setWordWrap(True);box.addWidget(self.status)
-        self.pool=ThreadPoolExecutor(max_workers=1);self.future=None;self.settling=None;self.helper=None;self.quit_requested=False
+        self.pool=ThreadPoolExecutor(max_workers=1);self.future=None;self.settling=None;self.unopened=False;self.helper=None;self.quit_requested=False
         self.notice=Notice();self.recovered=False;self.recovery_alert=time.monotonic()+5
         self.next_prune=time.monotonic()+3600;self.busy_until=0
         self.watcher=QFileSystemWatcher(self);self.watcher.directoryChanged.connect(self.changed)
@@ -75,11 +75,15 @@ class Broker(QWidget):
             return False
         result=self.settling[2];self.settling=None;self.button.setEnabled(True);self.stay_busy()
         self.status.setText('已開啟正確對話' if result.get('ok') else result.get('error','導航失敗'))
+        # The message in the window waits for the receipt, so it is never about an unsaved result.
+        if self.unopened:
+            self.unopened=False
+            if not self.quit_requested:self.show();self.raise_()
         return True
     def collect(self):
         try:result=self.future.result()
         except Exception:result=navigation_result('unknown','broker-result-unconfirmed')
-        self.future=self.helper=None;self.settling=(self.claim,self.request_cid,result)
+        self.future=self.helper=None;self.settling=(self.claim,self.request_cid,result);self.unopened=not result.get('ok')
         return result
     def shutdown(self):
         """Settle an active navigation before the lock is released."""
@@ -89,6 +93,7 @@ class Broker(QWidget):
             if self.helper and time.monotonic()>=grace:self.helper.kill()
             time.sleep(.05)
         if self.future:self.collect()
+        self.unopened=False
         if self.settling:self.settle()
         return True
     def step(self):
@@ -110,7 +115,10 @@ class Broker(QWidget):
             prune_receipts();self.next_prune=time.monotonic()+3600
         try:entry=claim_next(report=self.report)
         except ReceiptPending as pending:self.settling=pending.settlement;return
-        if not entry:return
+        if not entry:
+            # One poll does bounded work, and a request can be handed back.
+            if any((data()/'inbox').glob('*.json')):self.stay_busy()
+            return
         self.claim,cid=entry;self.request_cid=cid;self.uri.setText('agy-local://conversation/'+cid if cid else 'agy-local://new')
         self.status.setText('正在核對對話連結…');self.button.setEnabled(False)
         self.future=self.pool.submit(bridge_call,cid or '--new',self.started)

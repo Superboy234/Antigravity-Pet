@@ -149,7 +149,7 @@ class NavigationQueue(unittest.TestCase):
         self.assertEqual(self.result(mismatched)['code'], 'invalid-request')
 
     def test_recovery_continues_past_a_locked_claim(self):
-        claims = [queue('agy-local://new'), queue('agy-local://new')]
+        claims = [queue('agy-local://new'), queue('agy-local://conversation/' + str(uuid.uuid4()))]
         for _ in claims:
             claim_next()
         attempted = []
@@ -209,11 +209,51 @@ class NavigationQueue(unittest.TestCase):
     def test_rejected_receipt_can_be_retried(self):
         rid = queue('agy-local://new')
         report = []
-        with patch('navigation_queue.atomic', side_effect=PermissionError()), self.assertRaises(ReceiptPending) as caught:
+        rename = Path.rename
+
+        def stuck(path, target):
+            if path.parent.name == 'in-flight':
+                raise PermissionError()
+            return rename(path, target)
+
+        # Only a request that cannot be handed back stays with the caller.
+        with patch('navigation_queue.atomic', side_effect=PermissionError()), patch.object(Path, 'rename', stuck), \
+                self.assertRaises(ReceiptPending) as caught:
             claim_next(now=time.time() + 121, report=report.append)
         finish(*caught.exception.settlement)
         self.assertEqual(self.result(rid)['code'], 'request-expired')
         self.assertEqual(len(report), 1)
+        self.assertEqual(list((data() / 'in-flight').iterdir()), [])
+
+    def test_handed_back_request_is_reported_once_when_its_receipt_is_saved(self):
+        rid = queue('agy-local://new')
+        report = []
+        late = time.time() + 121
+        with patch('navigation_queue.atomic', side_effect=PermissionError()):
+            for _ in range(3):
+                self.assertIsNone(claim_next(now=late, report=report.append))
+        self.assertEqual(report, [])
+        self.assertIsNone(claim_next(now=late, report=report.append))
+        self.assertEqual([entry['code'] for entry in report], ['request-expired'])
+        self.assertEqual(self.result(rid)['code'], 'request-expired')
+        self.assertIsNone(claim_next(now=late, report=report.append))
+        self.assertEqual(len(report), 1)
+
+    def test_rejection_without_its_summary_is_finished_by_the_caller(self):
+        rid = queue('agy-local://new')
+        report = []
+        last = data() / 'last-result.json'
+
+        def interrupt(path, value):
+            if path == last:
+                raise PermissionError()
+            atomic(path, value)
+
+        with patch('navigation_queue.atomic', side_effect=interrupt), self.assertRaises(ReceiptPending) as caught:
+            claim_next(now=time.time() + 121, report=report.append)
+        finish(*caught.exception.settlement)
+        self.assertEqual(read(last, None), self.result(rid))
+        self.assertEqual([entry['code'] for entry in report], ['request-expired'])
         self.assertEqual(list((data() / 'in-flight').iterdir()), [])
 
     def test_interruption_is_reported_once_when_recovery_is_retried(self):
@@ -266,3 +306,154 @@ class NavigationQueue(unittest.TestCase):
             claim_next(report=report)
         self.assertEqual(self.result(rid)['code'], 'request-expired')
         self.assertEqual(list((data() / 'in-flight').iterdir()), [])
+
+    def temp_files(self):
+        return [file.name for file in data().rglob('*.tmp')]
+
+    def test_failed_receipt_write_leaves_no_temp_files(self):
+        rid = queue('agy-local://new')
+        claim, cid = claim_next()
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            for _ in range(5):
+                with self.assertRaises(PermissionError):
+                    finish(claim, cid, navigation_result('confirmed', 'navigation-confirmed'))
+        self.assertEqual(self.temp_files(), [])
+        self.assertTrue(claim.exists())
+        self.assertIsNone(self.result(rid))
+        finish(claim, cid, navigation_result('confirmed', 'navigation-confirmed'))
+        self.assertTrue(self.result(rid)['ok'])
+        self.assertFalse(claim.exists())
+
+    def test_torn_write_keeps_the_previous_file_and_leaves_no_temp_file(self):
+        target = data() / 'runtime.json'
+        atomic(target, {'pid': 1})
+
+        def torn(path, text, **_):
+            path.write_bytes(text.encode('utf-8')[:3])
+            raise OSError(28, 'No space left on device')
+
+        with patch.object(Path, 'write_text', torn):
+            with self.assertRaises(OSError):
+                atomic(target, {'pid': 2})
+        self.assertEqual(self.temp_files(), [])
+        self.assertEqual(read(target, None), {'pid': 1})
+
+    def test_unsaved_rejection_is_handed_back_and_recorded_later(self):
+        expired = queue('agy-local://new')
+        late = time.time() + 121
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            self.assertIsNone(claim_next(now=late))
+            self.assertIsNone(claim_next(now=late))
+        self.assertEqual(list((data() / 'in-flight').glob('*.json')), [])
+        self.assertEqual(self.temp_files(), [])
+        self.assertIsNone(self.result(expired))
+        self.assertIsNone(claim_next(now=late))
+        self.assertEqual(self.result(expired)['code'], 'request-expired')
+        self.assertEqual(list((data() / 'inbox').glob('*.json')), [])
+        mismatched = str(uuid.uuid4())
+        atomic(data() / 'inbox' / (mismatched + '.json'), {'id': 'invalid', 'kind': 'new', 'at': time.time()})
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            self.assertIsNone(claim_next())
+        self.assertEqual(list((data() / 'in-flight').glob('*.json')), [])
+        self.assertIsNone(claim_next())
+        self.assertEqual(self.result(mismatched)['code'], 'invalid-request')
+
+    def queue_in_order(self, *uris):
+        # Requests are taken in file time order. Space the times out so that
+        # the order does not depend on the resolution of the file system clock.
+        oldest = time.time() - len(uris)
+        rids = []
+        for position, uri in enumerate(uris):
+            rid = queue(uri)
+            os.utime(data() / 'inbox' / (rid + '.json'), (oldest + position, oldest + position))
+            rids.append(rid)
+        return rids
+
+    def pending(self, folder):
+        return sorted(file.stem for file in (data() / folder).glob('*.json'))
+
+    def dispatch_all(self):
+        # Poll like the broker does: a poll without an entry is not the end.
+        dispatched = []
+        for _ in range(500):
+            entry = claim_next()
+            if entry:
+                claim, target = entry
+                dispatched.append((claim.stem, target))
+                finish(claim, target, navigation_result('confirmed', 'navigation-confirmed'))
+            elif not self.pending('inbox'):
+                return dispatched
+        self.fail('the queue did not drain')
+
+    def test_identical_pending_links_are_coalesced_into_the_newest(self):
+        cid = str(uuid.uuid4())
+        rids = self.queue_in_order(*['agy-local://conversation/' + cid] * 50)
+        self.assertEqual(len(self.pending('inbox')), 50)
+        self.assertEqual(self.dispatch_all(), [(rids[-1], cid)])
+        for rid in rids[:-1]:
+            receipt = self.result(rid)
+            self.assertEqual((receipt['status'], receipt['code'], receipt['cid']), ('failed', 'superseded', cid))
+        self.assertTrue(self.result(rids[-1])['ok'])
+        self.assertEqual(self.pending('inbox') + self.pending('in-flight'), [])
+
+    def test_one_poll_answers_a_bounded_number_of_superseded_requests(self):
+        cid = str(uuid.uuid4())
+        rids = self.queue_in_order(*['agy-local://conversation/' + cid] * 6)
+        with patch('navigation_queue.COALESCE_BATCH', 3):
+            self.assertIsNone(claim_next())
+            self.assertEqual(self.pending('inbox'), sorted(rids[3:]))
+            claim, target = claim_next()
+        self.assertEqual((claim.stem, target), (rids[5], cid))
+        self.assertEqual([self.result(rid)['code'] for rid in rids[:5]], ['superseded'] * 5)
+        self.assertEqual(self.pending('in-flight'), [rids[5]])
+
+    def test_duplicates_beyond_the_lookahead_are_dispatched_separately(self):
+        link = 'agy-local://conversation/'
+        first, second, third = (str(uuid.uuid4()) for _ in range(3))
+        rids = self.queue_in_order(link + first, link + second, link + third, link + first)
+        with patch('navigation_queue.COALESCE_LOOKAHEAD', 2):
+            self.assertEqual(self.dispatch_all(), list(zip(rids, (first, second, third, first))))
+        rids = self.queue_in_order(link + first, link + second, link + first)
+        with patch('navigation_queue.COALESCE_LOOKAHEAD', 2):
+            self.assertEqual(self.dispatch_all(), [(rids[1], second), (rids[2], first)])
+        self.assertEqual(self.result(rids[0])['code'], 'superseded')
+
+    def test_coalescing_keeps_the_queue_order_of_the_newest_requests(self):
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        link = 'agy-local://conversation/'
+        rids = self.queue_in_order(link + first, 'agy-local://new', link + second, link + first, 'agy-local://new')
+        self.assertEqual(self.dispatch_all(), [(rids[2], second), (rids[3], first), (rids[4], None)])
+        self.assertEqual((self.result(rids[0])['code'], self.result(rids[0])['cid']), ('superseded', first))
+        self.assertEqual((self.result(rids[1])['code'], self.result(rids[1])['cid']), ('superseded', None))
+
+    def test_only_a_request_that_will_be_dispatched_supersedes_an_older_one(self):
+        cid = str(uuid.uuid4())
+        link = 'agy-local://conversation/' + cid
+        kept, expired, unstamped, answered = self.queue_in_order(link, link, link, link)
+        inbox = data() / 'inbox'
+        for rid, request in ((expired, {'at': time.time() - 500}), (unstamped, {})):
+            file = inbox / (rid + '.json')
+            times = (file.stat().st_atime, file.stat().st_mtime)
+            atomic(file, {'id': rid, 'cid': cid, 'kind': 'conversation', **request})
+            os.utime(file, times)
+        atomic(data() / 'results' / (answered + '.json'), {'request': answered, 'status': 'confirmed'})
+        claim, target = claim_next()
+        self.assertEqual((claim.stem, target), (kept, cid))
+        finish(claim, target, navigation_result('confirmed', 'navigation-confirmed'))
+        self.assertIsNone(claim_next())
+        self.assertEqual(self.result(expired)['code'], 'request-expired')
+        self.assertIsNone(claim_next())
+        self.assertEqual(self.result(unstamped)['code'], 'invalid-request')
+        self.assertIsNone(claim_next())
+        self.assertEqual(self.result(answered)['status'], 'confirmed')
+        self.assertEqual(self.pending('inbox') + self.pending('in-flight'), [])
+
+    def test_unsaved_superseded_receipt_holds_the_queue_in_order(self):
+        cid = str(uuid.uuid4())
+        older, newer = self.queue_in_order(*['agy-local://conversation/' + cid] * 2)
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            self.assertIsNone(claim_next())
+        self.assertEqual(self.pending('inbox'), sorted((older, newer)))
+        self.assertEqual(self.pending('in-flight'), [])
+        self.assertEqual(self.dispatch_all(), [(newer, cid)])
+        self.assertEqual(self.result(older)['code'], 'superseded')

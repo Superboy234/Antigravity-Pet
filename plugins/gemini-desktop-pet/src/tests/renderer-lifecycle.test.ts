@@ -43,7 +43,7 @@ test('idle actions stay off when disabled, busy, hidden or blocked by OS reduced
   context.mock.timers.enable({apis:['setInterval']});
   let reduced=false;
   const played:string[]=[],timer=new IdleActionTimer(id=>played.push(id),()=>reduced);
-  for(const change of [{enabled:false},{active:1},{visible:false},{character:{id:'b',actions:{}}}]){
+  for(const change of [{enabled:false},{active:1},{blocked:true},{visible:false},{character:{id:'b',actions:{}}}]){
     timer.update(idle(change));
     context.mock.timers.tick(30000);
   }
@@ -54,6 +54,21 @@ test('idle actions stay off when disabled, busy, hidden or blocked by OS reduced
   reduced=false;
   context.mock.timers.tick(15000);
   assert.deepEqual(played,['wave']);
+});
+
+test('only values that matter restart the idle countdown',context=>{
+  context.mock.timers.enable({apis:['setInterval']});
+  const plays=(change:Partial<IdleActionOptions>)=>{
+    let count=0;
+    const timer=new IdleActionTimer(()=>{count++;},()=>false);
+    timer.update(idle());context.mock.timers.tick(10000);
+    timer.update(idle(change));timer.update(idle({...change,blocked:false}));context.mock.timers.tick(6000);
+    timer.stop();
+    return count;
+  };
+  assert.equal(plays({}),1);
+  assert.equal(plays({blocked:true}),1);
+  for(const change of [{active:1},{visible:false},{enabled:false},{seconds:60}])assert.equal(plays(change),0);
 });
 
 test('card animations pause while hidden and default to running without events',()=>{

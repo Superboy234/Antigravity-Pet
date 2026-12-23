@@ -1,6 +1,7 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {ContextItem,FileTransferSource,Project} from './bridge';
 import {PromptFields} from './prompt-fields';
+import {transferPlan} from './file-transfer';
 import {Icon} from './icons';
 import {candidateRows,carryDismissed,closesPicker,findTrigger,firstEnabled,transferRoom,type Dismissed,type Results,type Row,type TransferRoom} from './panel-logic';
 import {conversationTitle} from './core';
@@ -62,6 +63,29 @@ const release=(items:ContextItem[])=>{
  if(ids.length)void run('release-media',{ids}).catch(()=>{});
 };
 const inlineContext=(item:ContextItem)=>item.kind==='mention'||item.kind==='operation';
+
+// Whether the open menu keeps Enter and Send for itself. A list opened by typing
+// @ or / that has loaded without anything to pick is ordinary text, not a choice.
+export function menuHoldsSend(menu:Menu,list:{typed:boolean;loaded:boolean;selectable:boolean}):boolean{
+ if((menu==='mention'||menu==='operation')&&list.typed&&list.loaded)return list.selectable;
+ return menu!==null;
+}
+
+// A card reply that could not be sent arrives as a draft. The card has already
+// cleared it, so it joins a draft kept here instead of being dropped.
+export function mergeFallbackDraft(current:string,fallback:string):string{
+ return current.trim()?current.replace(/\n$/,'')+'\n'+fallback:fallback;
+}
+
+interface ComposerState {target?:string;receipt?:{operationId:string;status:string};}
+// Whether the mini chat now addresses another conversation than the one its draft
+// was written for. A new chat that has just been created is still the same one.
+export function draftBelongsElsewhere(before:ComposerState,now:ComposerState):boolean{
+ if(before.target===now.target)return false;
+ const created=before.target===undefined&&['pending','unknown'].includes(before.receipt?.status??'')&&
+  now.receipt?.operationId===before.receipt?.operationId&&now.receipt?.status==='confirmed';
+ return !created;
+}
 const composerClip=(radius:number)=>`inset(0px round ${radius}px)`;
 function toolbarClip(panel:HTMLElement,anchor:Rect,radius:number){
  const {width,height}=panel.getBoundingClientRect();
@@ -96,10 +120,12 @@ export function MiniView({data}:{data:any}){
  const composing=useRef(false);
  const trigger=useRef<{start:number;end:number}|null>(null);
  const dismissed=useRef<Dismissed>({text:'',starts:[]});
- const unconfirmedDraft=useRef<{id:string;text:string;attached:string[]}|undefined>(undefined);
+ const unconfirmedDrafts=useRef(new Map<string,{text:string;attached:string[]}>());
  const generation=useRef(data.bridgeGeneration);
  const appliedMiniDraft=useRef<string|undefined>(typeof data.miniDraft==='string'&&data.miniDraft?data.miniDraft:undefined);
  const receipt=data.receipt as ChatReceipt|undefined;
+ const composer=useRef<ComposerState>({target:data.miniTarget,receipt});
+ const otherDrafts=useRef(new Map<string,{text:string;items:ContextItem[];project:Project|null}>());
  const panel=useRef<HTMLElement>(null);
  const opening=useRef<Animation|undefined>(undefined);
  const closing=useRef(false);
@@ -159,6 +185,7 @@ export function MiniView({data}:{data:any}){
  const resolved=results?.key===queryKey;
  const listed=results&&results.menu===menu?candidateRows(menu,menu==='project'?query:results.query,results.rows,canProject&&canListProjects):[];
  const candidates=resolved?listed:[];
+ const menuHolds=menuHoldsSend(menu,{typed:!!trigger.current,loaded:resolved,selectable:firstEnabled(candidates)>=0});
  const remaining=5-items.filter(item=>item.kind==='file').length;
  const transferCapacity=useRef<(source:FileTransferSource)=>TransferRoom>(()=>0);
  transferCapacity.current=source=>transferRoom(canSend&&!busy&&!importing&&menu!=='prompt',!!data.capabilities.fileTransfers?.includes(source),remaining);
@@ -218,8 +245,11 @@ export function MiniView({data}:{data:any}){
     await exitClip.finished;
    }
   }finally{
-   const result=await run('mini-close',keepDraft?{keepDraft:true}:undefined).catch(()=>undefined);
-   if(keepDraft||result?.ok===false){
+   const keepOthers=!keepDraft&&otherDrafts.current.size>0;
+   const latest=[...otherDrafts.current.keys()].at(-1);
+   const next=latest==='new'?undefined:latest;
+   const result=await run('mini-close',keepDraft?{keepDraft:true}:keepOthers?{keepDraft:true,finished:true,next}:undefined).catch(()=>undefined);
+   if(keepDraft||keepOthers||result?.ok===false){
     exitClip?.cancel();
     exitControls?.cancel();
     node.inert=false;
@@ -260,7 +290,7 @@ export function MiniView({data}:{data:any}){
  useEffect(()=>{
   if(typeof data.miniDraft==='string'&&data.miniDraft&&data.miniDraft!==appliedMiniDraft.current){
    appliedMiniDraft.current=data.miniDraft;
-   setText(current=>current.trim()?current:String(data.miniDraft));
+   setText(current=>mergeFallbackDraft(current,data.miniDraft));
    setRestored(true);
    requestAnimationFrame(()=>{
     const field=input.current;
@@ -271,7 +301,7 @@ export function MiniView({data}:{data:any}){
   }else if(!data.miniDraft){
    appliedMiniDraft.current=undefined;
   }
- },[data.miniDraft]);
+ },[data.miniDraft,data.miniTarget]);
 
  useLayoutEffect(()=>{
   const node=panel.current;
@@ -319,25 +349,48 @@ export function MiniView({data}:{data:any}){
   wasMiniOpen.current=opened;
  },[data.miniOpen]);
 
- useEffect(()=>window.pet.onFileTransfer(source=>pending.current?0:transferCapacity.current(source),event=>{
+ useEffect(()=>window.pet.onFileTransfer((source,hasText)=>
+  transferPlan({source,hasText,slots:pending.current?0:transferCapacity.current(source)}),event=>{
   setImporting(event.busy);
   if(event.busy)return;
   setItems(previous=>[...previous,...event.items]);
   setMessage(event.code?attachmentMessage(event.code):'');
  }),[data.bridgeGeneration]);
 
+ // A draft belongs to one conversation. It is set aside before the composer is
+ // shown for another one, and returns with its own.
+ useLayoutEffect(()=>{
+  const before=composer.current,now={target:data.miniTarget as string|undefined,receipt};
+  composer.current=now;
+  if(!draftBelongsElsewhere(before,now)){
+   if(before.target!==now.target)setRestored(!!text);
+   return;
+  }
+  if(hasDraft)otherDrafts.current.set(before.target??'new',{text,items,project});
+  // The same words can fail again for the next conversation.
+  appliedMiniDraft.current=undefined;
+  const kept=otherDrafts.current.get(now.target??'new');
+  otherDrafts.current.delete(now.target??'new');
+  setText(kept?.text??'');setItems(kept?.items??[]);setProject(kept?.project??null);
+  dismissed.current={text:'',starts:[]};setRestored(!!kept?.text);
+  setMessage('');setMenu(null);setPrompt(undefined);setQuery('');trigger.current=null;
+ },[data.miniTarget,receipt?.operationId,receipt?.status]);
+
  useLayoutEffect(()=>{
   if(generation.current===data.bridgeGeneration)return;
   generation.current=data.bridgeGeneration;
   if(items.length||prompt||importing)setMessage(attachmentMessage('attachment-reconnect'));
   setItems([]);setPrompt(undefined);setMenu(null);setResults(undefined);setImporting(false);trigger.current=null;
+  for(const [key,draft] of otherDrafts.current){
+   draft.items=[];
+   if(!draft.text&&!draft.project)otherDrafts.current.delete(key);
+  }
  },[data.bridgeGeneration]);
 
  const promptTarget=useRef(data.miniTarget);
  useLayoutEffect(()=>{
   if(promptTarget.current===data.miniTarget)return;
   promptTarget.current=data.miniTarget;
-  setRestored(!!text);
   if(!prompt)return;
   setMessage(attachmentMessage('context-expired'));
   setPrompt(undefined);setMenu(null);trigger.current=null;
@@ -346,9 +399,9 @@ export function MiniView({data}:{data:any}){
  useEffect(()=>{if(!text){dismissed.current={text:'',starts:[]};setRestored(false);}},[text]);
 
  useEffect(()=>{
-  const draft=unconfirmedDraft.current;
-  if(!draft||receipt?.operationId!==draft.id||receipt.status==='pending'||receipt.status==='unknown'&&!receipt.dismissed)return;
-  unconfirmedDraft.current=undefined;
+  const draft=receipt&&unconfirmedDrafts.current.get(receipt.operationId);
+  if(!draft||receipt.status==='pending'||receipt.status==='unknown'&&!receipt.dismissed)return;
+  unconfirmedDrafts.current.delete(receipt.operationId);
   if(receipt.status!=='confirmed')return;
   setText(value=>value===draft.text?'':value);
   setItems(old=>old.filter(item=>!draft.attached.includes(item.id)));
@@ -451,8 +504,9 @@ export function MiniView({data}:{data:any}){
  };
 
  const submit=async()=>{
-  if(menu||pending.current||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length)return;
+  if(menuHolds||pending.current||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length)return;
   const sent=text,attached=items.map(item=>item.id);
+  trigger.current=null;
   pending.current=true;setBusy(true);setMenu(null);setInFlightNotice(false);setMessage('傳送中…');
   try{
    const result=await run('send',{text:sent,contextIds:attached,projectId:project?.id,bridgeGeneration:generation.current});
@@ -461,7 +515,7 @@ export function MiniView({data}:{data:any}){
     setText(value=>value===sent?'':value);setItems(old=>old.filter(item=>!attached.includes(item.id)));
     setProject(null);setMessage('已送達 Antigravity');
    }else if(result.status==='unknown'){
-    unconfirmedDraft.current={id:result.id,text:sent,attached};
+    unconfirmedDrafts.current.set(result.id,{text:sent,attached});
     setMessage('');
    }
    else if(result.code==='mcp-prompt-changed')setMessage('MCP 提示已變更，請移除後重新選取');
@@ -507,8 +561,8 @@ export function MiniView({data}:{data:any}){
  const status=busy?'傳送中…':importing?'加入附件中…':data.miniPreviousSend?'上一筆傳送仍在處理':
   data.miniUnknown?receipt?.status==='pending'?'正在等待 Antigravity 回執':'上一筆傳送結果未確認':
   unavailable||message||(showReceipt?'上一筆已由 Antigravity 接受':'');
- const sendDisabled=!!(menu||busy||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length);
- const sendHint=menu?'請先完成選取':busy||importing||data.miniPreviousSend||data.miniUnknown||unavailable?status:
+ const sendDisabled=!!(menuHolds||busy||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length);
+ const sendHint=menuHolds?'請先完成選取':busy||importing||data.miniPreviousSend||data.miniUnknown||unavailable?status:
   sendDisabled?'請先輸入訊息':'傳送訊息 ('+(data.state.settings.sendKey==='ctrl-enter'?'Ctrl + Enter':'Enter')+')';
  const emptyHint=!canQuery?'目前無法使用這項功能':!resolved?'搜尋中…':
   results.failed?'未能載入，請稍後再試':query?'找不到符合的項目':'目前沒有可選項目';
@@ -564,7 +618,7 @@ export function MiniView({data}:{data:any}){
   onChange={e=>{setText(e.target.value);if(!composing.current)updateTrigger(e.target);}}
   onKeyDown={e=>{
    if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;
-   if(menu){selectByKey(e);return;}
+   if(menuHolds){selectByKey(e);return;}
    if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.metaKey&&(data.state.settings.sendKey==='ctrl-enter'?e.ctrlKey:!e.ctrlKey)){
     e.preventDefault();if(!e.repeat)void submit();
    }

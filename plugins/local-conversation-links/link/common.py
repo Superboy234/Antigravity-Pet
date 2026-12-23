@@ -24,8 +24,11 @@ def atomic(path,value):
     try:
         tmp.write_text(json.dumps(value,ensure_ascii=False),encoding='utf-8')
         os.replace(tmp,path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException:
+        # Nothing else removes *.tmp. Keep the original write or replace error.
+        try:tmp.unlink(missing_ok=True)
+        except OSError:pass
+        raise
 def read(path,default):
     try:return json.loads(Path(path).read_text(encoding='utf-8-sig'))
     except (OSError,ValueError):return default

@@ -10,8 +10,10 @@ export const permanentPermissionOption='allow-always';
 const denied='deny';
 const once='allow-once';
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// Used for commands only. What the card shows must be what runs, so refuse control and format characters,
+// every separator except the ASCII space, the blank braille pattern and all characters that Unicode renders as nothing.
 const displayable=(value:unknown):value is string=>typeof value==='string'&&!!value.trim()&&value.length<=2048&&
- !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value);
+ !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|[^\P{Zs} ]/u.test(value);
 
 export interface PendingPermission {
  view:QuestionView;

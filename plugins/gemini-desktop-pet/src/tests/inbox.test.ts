@@ -30,3 +30,25 @@ test('inbox distinguishes a full batch from a backlog without dropping the next 
  assert.equal(last.more,false);
  assert.ok(!names.includes(last.names[0]));
 });
+
+test('a batch follows the time its commands were written, not their random file names', () => {
+ const dir=createTestDirectory();
+ const write=(name:string,value:unknown)=>fs.writeFileSync(path.join(dir,name+'.json'),JSON.stringify(value));
+ write('ffff',{op:'configure',payload:{size:120},at:1000});
+ write('0000',{op:'configure',payload:{size:180},at:1001});
+ assert.deepEqual(inboxBatch(dir).names,['ffff.json','0000.json']);
+ write('aaaa',{op:'configure',at:1001});
+ assert.deepEqual(inboxBatch(dir).names,['ffff.json','0000.json','aaaa.json']);
+});
+
+test('events without a usable time keep their place in the batch', t => {
+ const dir=createTestDirectory();
+ fs.writeFileSync(path.join(dir,'a.json'),'{"at":30}');
+ fs.writeFileSync(path.join(dir,'b.json'),'{"event":"quit"}');
+ fs.writeFileSync(path.join(dir,'c.json'),'{"at":10}');
+ fs.writeFileSync(path.join(dir,'d.json'),'{broken');
+ fs.writeFileSync(path.join(dir,'e.json'),'{"at":"20"}');
+ fs.writeFileSync(path.join(dir,'f.json'),'{"at":20}');
+ t.mock.method(fs,'readdirSync',()=>['a.json','b.json','c.json','d.json','e.json','f.json']);
+ assert.deepEqual(inboxBatch(dir),{names:['c.json','b.json','f.json','d.json','e.json','a.json'],more:false});
+});

@@ -49,15 +49,15 @@ test('samples delivered up to a second late leave no gap, and the view still exp
  }
  assert.equal(view.current(33500),undefined);
 });
-test('tracking stays on one task while it runs and moves on when it ends, is excluded or becomes uncertain',()=>{
+test('tracking stays on one task until it ends or is excluded, and an uncertain one yields the front to running work',()=>{
  const s=initial(),c='3f0c35b1-3f57-4a0a-8f6e-0a4f0f6f7a11';
  apply(s,event());apply(s,event({cid:b}));assert.equal(s.trackedCid,a);
  apply(s,event({event:'Stop',fullyIdle:true}));
  for(let i=0;i<3;i++)for(const cid of [b,c]){apply(s,event({cid,event:'PostToolUse'}));assert.equal(preferred(s)?.cid,b);}
  apply(s,event({cid:b,event:'PreToolUse',tool:'ask_user'}));apply(s,event({cid:c,event:'PostToolUse'}));assert.equal(s.trackedCid,b);
  apply(s,event({cid:b,event:'Stop',fullyIdle:true}));apply(s,event({cid:c,event:'PostToolUse'}));assert.equal(preferred(s)?.cid,c);
- s.conversations[c].state='unknown';apply(s,event({cid:a}));assert.equal(preferred(s)?.cid,a);
- s.settings.excluded=[a];apply(s,event({cid:b}));assert.equal(s.trackedCid,b);
+ s.conversations[c].state='unknown';apply(s,event({cid:a}));assert.equal(preferred(s)?.cid,a);assert.equal(s.trackedCid,c);
+ s.settings.excluded=[c];apply(s,event({cid:b}));assert.equal(s.trackedCid,b);assert.equal(preferred(s)?.cid,b);
 });
 test('global and event notification controls never cancel or hide work',()=>{
  const s=initial();s.settings.notifications=false;apply(s,event({event:'Stop',fullyIdle:true}));assert.equal(s.notices.length,0);assert.equal(s.conversations[a].state,'done');

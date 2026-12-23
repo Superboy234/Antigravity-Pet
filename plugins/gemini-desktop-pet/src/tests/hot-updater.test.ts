@@ -188,6 +188,215 @@ test('syncFromSource and rollbackFromBackup strictly preserve sidecar.json and m
  assert.equal(fs.readFileSync(path.join(installed,'mcp_config.json'),'utf8'),installedMcp);
 });
 
+test('syncFromSource with nothing to change keeps the existing rollback backup',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const freshData=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ const v1Hash=computeBuildHash(installed);
+ const v2Hash=computeBuildHash(source);
+ assert.notEqual(v1Hash,v2Hash);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ const manifestPath=path.join(dataDir,'hot-backups','prev','manifest.json');
+ assert.equal(JSON.parse(fs.readFileSync(manifestPath,'utf8')).buildHash,v1Hash);
+
+ // Pressing "hot update" again with an unchanged source must not replace the only backup.
+ const again=syncFromSource(installed,source,dataDir);
+ assert.equal(again.ok,true);
+ assert.deepEqual(again.changedFiles,[]);
+ assert.equal(again.previousHash,v2Hash);
+ assert.equal(again.newHash,v2Hash);
+ assert.equal(JSON.parse(fs.readFileSync(manifestPath,'utf8')).buildHash,v1Hash,'the v1 backup was replaced by a copy of the installed v2');
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(computeBuildHash(installed),v1Hash);
+
+ // A no-op sync has nothing to roll back to, so it must not invent a backup either.
+ writeTree(installed,makeBasePluginFiles('v2'));
+ assert.equal(syncFromSource(installed,source,freshData).ok,true);
+ assert.equal(hasRollbackBackup(freshData),false);
+});
+
+function isCaseInsensitiveDirectory(dir:string):boolean{
+ const probe=path.join(dir,'CaseProbe.txt');
+ fs.writeFileSync(probe,'');
+ const insensitive=fs.existsSync(path.join(dir,'caseprobe.txt'));
+ fs.unlinkSync(probe);
+ return insensitive;
+}
+
+test('syncFromSource keeps a managed file whose name only changed case',t=>{
+ const installed=createTestDirectory();
+ if(!isCaseInsensitiveDirectory(installed)){t.skip('needs a case-insensitive file system');return;}
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ writeTree(installed,{...makeBasePluginFiles('v1'),'ui/Panel.css':'/* panel v1 */'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'ui/panel.css':'/* panel v2 */'});
+
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.ok,true);
+ assert.equal(fs.existsSync(path.join(installed,'ui/panel.css')),true,'the renamed file was deleted right after it was copied');
+ assert.equal(fs.readFileSync(path.join(installed,'ui/panel.css'),'utf8'),'/* panel v2 */');
+ assert.deepEqual(fs.readdirSync(path.join(installed,'ui')).sort(),['antigravity-settings-pane.js','panel.css','style.css']);
+ assert.equal(synced.newHash,computeBuildHash(source));
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+});
+
+test('rollbackFromBackup keeps a restored file whose name only differs in case from the current one',t=>{
+ const installed=createTestDirectory();
+ if(!isCaseInsensitiveDirectory(installed)){t.skip('needs a case-insensitive file system');return;}
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ writeTree(installed,{...makeBasePluginFiles('v1'),'ui/Panel.css':'/* panel v1 */'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'ui/panel.css':'/* panel v2 */'});
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ // The precondition (v2 tree with ui/panel.css, v1 backup with ui/Panel.css) must not depend on the sync above.
+ writeTree(installed,{'ui/panel.css':'/* panel v2 */'});
+
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(fs.existsSync(path.join(installed,'ui/Panel.css')),true,'the restored file was deleted right after it was restored');
+ assert.equal(fs.readFileSync(path.join(installed,'ui/Panel.css'),'utf8'),'/* panel v1 */');
+ assert.deepEqual(fs.readdirSync(path.join(installed,'ui')).sort(),['Panel.css','antigravity-settings-pane.js','style.css']);
+ assert.equal(rb.restoredHash,v1Hash);
+});
+
+test('rollbackFromBackup does not rewrite files that already match the backup',t=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ // The DirectComposition helper is the same binary in both versions and can still be running during a rollback.
+ writeTree(installed,{...makeBasePluginFiles('v1'),'platform/win/dcomp-underlay.exe':'same-helper-binary'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'platform/win/dcomp-underlay.exe':'same-helper-binary'});
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+
+ const rename=fs.renameSync;
+ t.mock.method(fs,'renameSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  if(String(to).replace(/\\/g,'/').endsWith('platform/win/dcomp-underlay.exe')){
+   throw Object.assign(new Error('EPERM: operation not permitted, rename'),{code:'EPERM'});
+  }
+  return rename(from,to);
+ });
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true,rb.error??'rollback failed');
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(computeBuildHash(installed),v1Hash);
+ assert.equal(fs.readFileSync(path.join(installed,'ui/style.css'),'utf8'),'/* style v1 */');
+});
+
+test('a failed backup removes its staging directory and keeps the previous backup',t=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const backups=path.join(dataDir,'hot-backups');
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ const v2Hash=computeBuildHash(installed);
+ writeTree(source,makeBasePluginFiles('v3'));
+
+ const write=fs.writeFileSync as (...args:any[])=>void;let refused=0;
+ const locked=t.mock.method(fs,'writeFileSync',(...args:any[])=>{
+  if(String(args[0]).startsWith(backups)&&String(args[0]).replace(/\\/g,'/').endsWith('dist/renderer.js')){
+   refused++;throw Object.assign(new Error('EBUSY: resource busy or locked, open'),{code:'EBUSY'});
+  }
+  return write(...args);
+ });
+ const failed=syncFromSource(installed,source,dataDir);
+ locked.mock.restore();
+ assert.equal(refused,1);
+ assert.equal(failed.ok,false);
+ assert.match(failed.error??'',/^建立回退備份失敗/);
+ assert.equal(computeBuildHash(installed),v2Hash);
+ assert.deepEqual(fs.readdirSync(backups),['prev']);
+ assert.equal(JSON.parse(fs.readFileSync(path.join(backups,'prev','manifest.json'),'utf8')).buildHash,v1Hash);
+});
+
+test('a completed backup clears what earlier failed attempts left in hot-backups',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const backups=path.join(dataDir,'hot-backups');
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ writeTree(backups,{
+  'stage-0b0e6c0e-6a55-4b54-9f43-0d1c5a5d7f01/files/dist/main.js':'// half-copied',
+  'old-7c1d2a34-5b6f-4e8a-9a10-2f3b4c5d6e7f/manifest.json':'{}',
+  'notes.txt':'not ours',
+ });
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ assert.deepEqual(fs.readdirSync(backups).sort(),['notes.txt','prev']);
+ assert.equal(hasRollbackBackup(dataDir),true);
+});
+
+test('a hot update and its rollback carry the bridge SDK that dist was built against',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const sdk=(tag:string)=>({'pet/bridge-sdk/client.js':`// client ${tag}`,'pet/bridge-sdk/protocol.js':`// protocol ${tag}`});
+ writeTree(installed,{...makeBasePluginFiles('v1'),...sdk('v1')});
+ writeTree(source,{...makeBasePluginFiles('v2'),...sdk('v2')});
+ const v1Hash=computeBuildHash(installed);
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.ok,true);
+ assert.equal(fs.readFileSync(path.join(installed,'pet/bridge-sdk/client.js'),'utf8'),'// client v2','the new dist was paired with the old bridge SDK');
+ assert.equal(synced.newHash,computeBuildHash(source));
+
+ // An update that only touches the SDK is an update too.
+ writeTree(source,{'pet/bridge-sdk/protocol.js':'// protocol v3'});
+ assert.deepEqual(checkUpdate(installed,source).changedFiles,['pet/bridge-sdk/protocol.js']);
+
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(fs.readFileSync(path.join(installed,'pet/bridge-sdk/client.js'),'utf8'),'// client v1');
+});
+
+test('an installed bridge SDK is never deleted by a source or a backup that lacks it',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const client=path.join(installed,'pet/bridge-sdk/client.js');
+ const extra=path.join(installed,'pet/bridge-sdk/extra.js');
+ writeTree(installed,{...makeBasePluginFiles('v1'),'pet/bridge-sdk/client.js':'// client v1','pet/bridge-sdk/extra.js':'// extra v1'});
+
+ // pet/bridge-sdk is generated by the build and git-ignored, so a source directory may have only part of it.
+ writeTree(source,makeBasePluginFiles('v1'));
+ const same=checkUpdate(installed,source);
+ assert.equal(same.hasChanges,false);
+ assert.equal(same.sourceHash,same.installedHash);
+ writeTree(source,makeBasePluginFiles('v2'));
+ assert.equal(checkUpdate(installed,source).changedFiles.includes('pet/bridge-sdk/extra.js'),false);
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.ok,true);
+ assert.equal(fs.existsSync(client)&&fs.existsSync(extra),true);
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+
+ // Incomplete SDK in the source: what is there is copied, the rest stays.
+ writeTree(source,{'pet/bridge-sdk/client.js':'// client v3'});
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ assert.equal(fs.readFileSync(client,'utf8'),'// client v3');
+ assert.equal(fs.readFileSync(extra,'utf8'),'// extra v1');
+
+ // Backups written by an earlier version of the updater do not list the SDK.
+ const prev=path.join(dataDir,'hot-backups','prev');
+ const manifest=JSON.parse(fs.readFileSync(path.join(prev,'manifest.json'),'utf8'));
+ // Those manifests carry neither the scope nor the extra files.
+ assert.ok(manifest.extraFiles.includes('pet/bridge-sdk/client.js'));
+ for(const key of ['extraFiles','keptFiles','scope'])delete manifest[key];
+ fs.writeFileSync(path.join(prev,'manifest.json'),JSON.stringify(manifest));
+ fs.rmSync(path.join(prev,'files','pet'),{recursive:true,force:true});
+ assert.equal(hasRollbackBackup(dataDir),true);
+ assert.equal(rollbackFromBackup(installed,dataDir).ok,true);
+ assert.equal(fs.existsSync(client)&&fs.existsSync(extra),true);
+});
+
 test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
  assert.equal(DEFAULT_SOURCE_DIR,path.join(os.homedir(),'Documents','Projects','Gemini Pet','plugins','gemini-desktop-pet'));
  const dataDir=createTestDirectory();
@@ -239,12 +448,13 @@ test('SDK, character and atlas changes are detected, synced and rolled back exac
  assert.ok(manifest.files.every((rel:string)=>/^(plugin|package)\.json$|^(dist|ui|src)\//.test(rel)));
  const restored=rollbackFromBackup(installed,dataDir);
  assert.equal(restored.ok,true);
- assert.deepEqual(restored.changedFiles,changed);
+ // SDK files are replaced but never deleted, so the one that the update added stays.
+ assert.deepEqual(restored.changedFiles,changed.filter(rel=>rel!=='pet/bridge-sdk/extra.js'));
  assert.equal(readText(installed,atlas),'atlas-v1');
  assert.equal(readText(installed,kept),'same');
  assert.equal(fs.existsSync(path.join(prevDir(dataDir),'files',kept)),false);
  assert.equal(readText(installed,'pet/bridge-sdk/client.js'),'// client v1');
- assert.equal(fs.existsSync(path.join(installed,'pet/bridge-sdk/extra.js')),false);
+ assert.equal(readText(installed,'pet/bridge-sdk/extra.js'),'// extra');
  assert.equal(readText(installed,'pet/__pycache__/core.pyc'),'cache');
 });
 
@@ -279,6 +489,9 @@ function oldSync(installed:string,source:string,dataDir:string){
  writeTree(installed,Object.fromEntries(Object.entries(snapshot(source)).filter(([rel])=>isLegacy(rel))));
 }
 
+/** Rolling back restores everything, but leaves an SDK file that the update added. */
+const addedSdk={'pet/bridge-sdk/added.js':'// v2 only'};
+
 function oldInstall(){
  const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
  const idle='assets/gemini-v3-clean/idle-atlas.png',look='assets/gemini-v3-clean/look-atlas.png';
@@ -308,8 +521,11 @@ for(const real of [true,false])test(`leaving an old build takes two syncs and st
  if(old)assert.equal(old.hasRollbackBackup(dataDir),true);
  const restored=rollbackFromBackup(installed,dataDir);
  assert.equal(restored.ok,true,restored.error??'');
- assert.equal(restored.restoredHash,manifest.buildHash);
- assert.deepEqual(snapshot(installed),original);
+ assert.deepEqual(snapshot(installed),{...original,...addedSdk});
+ assert.equal(restored.restoredHash,computeBuildHash(installed));
+ // Without that file it is exactly the build that was backed up.
+ fs.unlinkSync(path.join(installed,'pet/bridge-sdk/added.js'));
+ assert.equal(computeBuildHash(installed),manifest.buildHash);
 });
 
 test('a failed second sync restores the complete old build',t=>{
@@ -324,7 +540,7 @@ test('a failed second sync restores the complete old build',t=>{
  assert.equal(failed.ok,false);
  assert.match(failed.error??'',/已還原舊版/);
  assert.notEqual(failed.newHash,failed.previousHash);
- assert.deepEqual(snapshot(installed),original);
+ assert.deepEqual(snapshot(installed),{...original,...addedSdk});
 });
 
 test('the installed build is backed up when the old backup is damaged or the source moved on',()=>{
@@ -339,7 +555,7 @@ test('the installed build is backed up when the old backup is damaged or the sou
   assert.equal(syncFromSource(installed,source,dataDir).ok,true,change);
   assert.equal(JSON.parse(readText(prevDir(dataDir),'manifest.json')).version,'0.3.26',change);
   assert.equal(rollbackFromBackup(installed,dataDir).ok,true,change);
-  assert.deepEqual(snapshot(installed),before,change);
+  assert.deepEqual(snapshot(installed),{...before,...addedSdk},change);
  }
 });
 
@@ -526,7 +742,10 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
       const ctlResDir=path.join(initial.dataDir,'host-control-results');
       fs.mkdirSync(ctlDir,{recursive:true});
       const ctlId='ctl-status-1';
-      fs.writeFileSync(path.join(ctlDir,ctlId+'.json'),JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
+      // Renamed into place like the pet does it: the host drops a request that it finds half-written.
+      const ctlFile=path.join(ctlDir,ctlId+'.json');
+      fs.writeFileSync(ctlFile+'.tmp',JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
+      fs.renameSync(ctlFile+'.tmp',ctlFile);
       let hostControlStatus=null;
       for(let i=0;i<500;i++){
        const f=path.join(ctlResDir,ctlId+'.json');
@@ -639,4 +858,23 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
    if(hostProc.exitCode===null&&hostProc.signalCode===null)hostProc.kill('SIGKILL');
   }
  }
+});
+
+for(const [name,before,after] of [
+ ['folder','ui/Sub/a.css','ui/sub/a.css'],
+ ['bridge SDK file','pet/bridge-sdk/Extra.js','pet/bridge-sdk/extra.js'],
+] as const)test(`a ${name} whose name only changed case updates once and can be rolled back`,t=>{
+ const installed=createTestDirectory();
+ if(!isCaseInsensitiveDirectory(installed)){t.skip('needs a case-insensitive file system');return;}
+ const source=createTestDirectory(),dataDir=createTestDirectory();
+ writeTree(installed,{...makeBasePluginFiles('v1'),[before]:'old'});
+ writeTree(source,{...makeBasePluginFiles('v2'),[after]:'new'});
+ const v1=computeBuildHash(installed);
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.error,undefined);
+ assert.equal(synced.newHash,computeBuildHash(source));
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+ assert.equal(rollbackFromBackup(installed,dataDir).ok,true);
+ assert.equal(readText(installed,before),'old');
+ assert.equal(computeBuildHash(installed),v1);
 });

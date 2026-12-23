@@ -23,8 +23,14 @@ def install_dependencies(manifest, target, cache):
                     raise ValueError("Unexpected download host")
                 shutil.copyfileobj(response, output)
         with wheel.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != dependency["sha256"]:
-                raise ValueError(f"Runtime checksum mismatch: {name}")
+            verified = hashlib.file_digest(stream, "sha256").hexdigest() == dependency["sha256"]
+        if not verified:
+            # A wheel that stays in the cache is never downloaded again, so a bad one must not stay.
+            try:
+                wheel.unlink()
+            except OSError:
+                pass
+            raise ValueError(f"Runtime checksum mismatch: {name}")
         with ZipFile(wheel) as bundle:
             for member in bundle.infolist():
                 path = PurePosixPath(member.filename)

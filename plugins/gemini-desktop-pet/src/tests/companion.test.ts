@@ -200,6 +200,66 @@ test('native persona status restores sending after restart and drops confirmatio
   assert.equal(statusCalls, 4);
 });
 
+test('saved instructions stay local when the native connection has no persona rule to carry them', async () => {
+  const local = await backend().describe();
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const persona = {supported:false, health:'unavailable', verification:'unverified'} as const;
+  for (const native of [true, false]) {
+    const observed: TurnInput['persona'][] = [];
+    const {core} = fixture(backend({
+      describe:async () => native ? {...local, kind:'antigravity', capabilities:{...local.capabilities,
+        persona, create:live, send:live, receipt:live}} : {...local, capabilities:{...local.capabilities, persona}},
+      containers:async () => [{id:containerId, kind:native ? 'antigravity' : 'mock', label:'QA'}],
+      submit:async (operationId, input) => {
+        observed.push(input.persona);
+        // The Bridge refuses instructions that it has no workspace rule for.
+        if (native && input.persona.instructions) throw new BackendError('companion-invalid-input');
+        return {operationId, conversationId:randomUUID(), turnId:randomUUID(), phase:'finished', status:'confirmed'};
+      },
+    }));
+    await core.refresh();
+    core.configure({instructions:'叫我小雪'});
+    const slot = core.newChat();
+    core.draft(slot, '早安');
+    assert.equal(core.view().canSend, true);
+    await core.send(slot);
+    assert.deepEqual(observed, [{tone:'warm', instructions:native ? '' : '叫我小雪', revision:2}]);
+    assert.equal(core.view().sendRejection, undefined);
+    assert.equal(core.view().draft, '');
+    assert.equal(core.settings.instructions, '叫我小雪');
+  }
+});
+test('changing the persona reports why sending is blocked until the rule is written again', async () => {
+  const local = await backend().describe();
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  let written = 0;
+  const {core} = fixture(backend({
+    describe:async () => ({...local, kind:'antigravity', capabilities:{...local.capabilities,
+      persona:live, personaStatus:live, create:live, send:live, receipt:live}}),
+    containers:async () => [{id:containerId, kind:'antigravity', label:'QA'}],
+    applyPersona:async (_, persona) => {
+      written = persona.revision;
+      return {containerId, revision:written, state:'written'};
+    },
+    personaStatus:async (_, persona) => persona.revision === written ? {containerId, revision:written, state:'written'} : undefined,
+  }));
+  assert.equal(core.view().sendBlocked, undefined);
+  await core.refresh();
+  core.newChat();
+  assert.equal(core.view().sendBlocked, 'persona-not-written');
+  await core.applyPersona();
+  assert.equal(core.view().sendBlocked, undefined);
+  assert.equal(core.view().canSend, true);
+  for (const tone of ['playful', 'warm'] as const) {
+    core.configure({tone});
+    await core.refresh();
+    assert.equal(core.view().canSend, false);
+    assert.equal(core.view().sendBlocked, 'persona-not-written');
+  }
+  await core.applyPersona();
+  assert.equal(core.view().sendBlocked, undefined);
+  assert.equal(core.view().canSend, true);
+});
 test('native memory is only sent when the backend specifically supports verified memory context', async () => {
   const description = await backend().describe();
   const live = {supported:true, health:'ready', verification:'live-validated'} as const;
@@ -644,6 +704,59 @@ test('history pages recover rounds missed while disconnected and reject a stale 
   assert.equal(core.view().hasOlder, false);
 });
 
+test('loading older turns and polling take turns instead of cancelling each other', async () => {
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  const conversation = {id:randomUUID(), nativeCid:randomUUID(), containerId, title:'碎碎念', updatedAt:0};
+  const turns: CompanionTurn[] = Array.from({length:PAGE_SIZE + 2}, (_, index) => ({id:randomUUID(), sequence:index + 1,
+    at:1, trigger:'native', text:'QA 輸入', reply:'QA 回覆'}));
+  for (const native of [true, false]) for (const first of ['poll', 'older'] as const) {
+    let updatedAt = 0;
+    let working = false;
+    let hold: {op: string; entered: () => void; finish: Promise<void>} | undefined;
+    const run = async <T>(op: string, value: () => T) => {
+      if (native && working) throw new BackendError('client-busy');
+      working = true;
+      try {
+        if (hold?.op === op) {
+          const {entered, finish} = hold;
+          hold = undefined;
+          entered();
+          await finish;
+        }
+        return value();
+      } finally { working = false; }
+    };
+    const {core} = fixture(backend({
+      describe:async () => native ? {...base, kind:'antigravity', capabilities:{...base.capabilities, history:live, events:live,
+        sync:live, send:live, receipt:live, persona:{supported:false, health:'unavailable', verification:'unverified'}}} : base,
+      list:() => run('list', () => [{...conversation, updatedAt}]),
+      history:(_, before) => run(before === undefined ? 'newest' : 'older', () => ({conversation,
+        turns:turns.filter(turn => before === undefined || turn.sequence < before).slice(-PAGE_SIZE)})),
+      events:() => run('events', () => ({epoch, cursor:0, revision:0, completed:[]})),
+    }));
+    await core.refresh();
+    await core.select(core.view().conversations[0].slot);
+    assert.equal(core.view().turns.length, PAGE_SIZE);
+    // A changed list makes the poll read the newest page again.
+    updatedAt = 1;
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => {entered = resolve;});
+    hold = {op:first === 'poll' ? 'list' : 'older', entered, finish:new Promise<void>(resolve => {release = resolve;})};
+    const operations = [first === 'poll' ? core.refresh() : core.loadHistory(true)];
+    await started;
+    operations.push(first === 'poll' ? core.loadHistory(true) : core.refresh());
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await Promise.all(operations);
+    const label = `${native ? 'native' : 'mock'}, ${first} first`;
+    assert.deepEqual(core.view().turns, turns, label);
+    assert.equal(core.view().error, undefined, label);
+    assert.equal(core.view().canSend, true, label);
+    await core.refresh();
+    assert.deepEqual(core.view().turns, turns, label);
+  }
+});
 test('native event recovery requires verified sync and rejects an unbound turn before moving the cursor', async () => {
   const bound = {id: randomUUID(), nativeCid: randomUUID(), containerId, title: '碎碎念', updatedAt: 0};
   const unbound = {id: randomUUID(), containerId, title: '未綁定', updatedAt: 0};
@@ -719,6 +832,88 @@ test('learned preferences survive chat removal and forgetting defeats replay, in
   assert.deepEqual(memory.recall('咖啡'), []);
 });
 
+test('a forgotten or edited memory can be taught again later while older turns stay suppressed', async () => {
+  let now = 0;
+  const conversationId = randomUUID();
+  const said = (at: number, text = '記住：週末想多休息') => ({conversationId,
+    turn:{id:randomUUID(), sequence:at, at, trigger:'native' as const, text, reply:'好'}});
+  const page = (...completed: CompanionEventPage['completed']): CompanionEventPage =>
+    ({epoch:randomUUID(), cursor:completed.length, revision:completed.length, completed});
+  for (const change of ['forget', 'edit'] as const) {
+    const {core, memory} = fixture(backend(), () => now);
+    const first = said(1000);
+    memory.consume(page(first), true);
+    now = 2000;
+    if (change === 'forget') await core.forgetMemory(first.turn.id);
+    else await core.editMemory(first.turn.id, '週末要早起');
+    const kept = change === 'forget' ? [] : ['週末要早起'];
+    const texts = () => memory.state.entries.map(entry => entry.text);
+    // A new epoch gives the old turn a new id.
+    memory.consume(page(said(1000), said(2000)), true);
+    assert.deepEqual(texts(), kept, change);
+    const backup = structuredClone(memory.state);
+    const again = said(3000);
+    memory.consume(page(said(1000), again), true);
+    assert.deepEqual(texts(), [...kept, '週末想多休息'], change);
+    assert.equal(memory.state.entries.at(-1)!.source.turnId, again.turn.id);
+
+    // The staged restore keeps the time of the latest suppression.
+    now = 4000;
+    await core.forgetMemory(again.turn.id);
+    assert.equal(isMemoryState(memory.state), true);
+    const restored = new MemoryService(repository(restoreMemorySnapshot(memory.state, backup, digest)), digest);
+    restored.consume(page(said(3500)), true);
+    assert.deepEqual(restored.state.entries.map(entry => entry.text), kept);
+    restored.consume(page(said(5000)), true);
+    assert.deepEqual(restored.state.entries.map(entry => entry.text), [...kept, '週末想多休息']);
+
+    // A file from an earlier version has no times, and its suppressions stay permanent.
+    const {suppressedAt: _, ...legacy} = memory.state as typeof memory.state & {suppressedAt?: unknown};
+    const old = new MemoryService(repository(legacy), digest);
+    old.consume(page(said(5000)), true);
+    assert.deepEqual(old.state.entries.map(entry => entry.text), kept);
+    core.dispose();
+  }
+});
+test('a message sent before a memory was forgotten does not teach it again when its reply arrives later', () => {
+  const memory = new MemoryService(repository(initialMemory()), digest);
+  const conversationId = randomUUID();
+  const teach = (inputAt: number | undefined, at: number) => memory.consume({epoch:randomUUID(), cursor:1, revision:1, completed:[{conversationId,
+    turn:{id:randomUUID(), sequence:1, at, ...(inputAt === undefined ? {} : {inputAt}), trigger:'native', text:'我喜歡週末爬山', reply:'好'}}]}, true);
+  teach(1000, 1500);
+  memory.forget(memory.state.entries[0].id, 5000);
+  teach(4000, 6000);
+  assert.equal(memory.state.entries.length, 0);
+  teach(7000, 8000);
+  assert.equal(memory.state.entries.length, 1);
+  // An older Bridge reports the reply time only.
+  memory.forget(memory.state.entries[0].id, 9000);
+  teach(undefined, 9500);
+  assert.equal(memory.state.entries.length, 1);
+});
+
+test('a restore keeps a memory that was forgotten and taught again before the backup', () => {
+  const memory = new MemoryService(repository(initialMemory()), digest);
+  const conversationId = randomUUID();
+  const teach = (at: number) => {
+    const id = randomUUID();
+    memory.consume({epoch:randomUUID(), cursor:1, revision:1, completed:[{conversationId,
+      turn:{id, sequence:1, at, trigger:'native', text:'我喜歡週末爬山', reply:'好'}}]}, true);
+    return id;
+  };
+  memory.forget(teach(1000), 2000);
+  const again = teach(3000);
+  const backup = structuredClone(memory.state);
+  const key = digest('我喜歡週末爬山');
+  const restored = (suppressed: string[], at?: number) => restoreMemorySnapshot(
+    {...initialMemory(), suppressed, ...(at === undefined ? {} : {suppressedAt:{[key]:at}})}, backup, digest).entries.map(entry => entry.id);
+  assert.deepEqual(restored([]), [again]);
+  // The same forgetting that the backup already knows.
+  assert.deepEqual(restored([key], 2000), [again]);
+  // Forgotten once more after the backup, or at an unknown time.
+  assert.deepEqual(restored([key], 4000), []);
+  assert.deepEqual(restored([key]), []);
+});
 test('memory rule snapshots version learned, edited and forgotten entries without exporting chat identifiers', async () => {
   const state = repository(initialMemory());
   let memory = new MemoryService(state, digest);
@@ -878,6 +1073,53 @@ test('native memory sync resumes after offline forgetting and clears the origina
   assert.equal(openMemory().state.ruleSync,undefined);
 });
 
+test('recreated companion files get past the higher rule revisions that the Bridge still has', async () => {
+  const now = Date.UTC(2026, 11, 1);
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  // The Bridge keeps its own state file and refuses a revision below the one it wrote.
+  const saved = {persona:5, memory:20};
+  const attempts: number[] = [];
+  const write = (kind: keyof typeof saved, revision: number) => {
+    attempts.push(revision);
+    if (revision <= saved[kind]) throw new BackendError(`companion-${kind === 'persona' ? 'persona' : 'memory-rule'}-version-conflict`);
+    saved[kind] = revision;
+    return {containerId, revision, state:'written'} as const;
+  };
+  const read = (kind: keyof typeof saved, revision: number) =>
+    revision === saved[kind] ? {containerId, revision, state:'written'} as const : undefined;
+  const {core, memory} = fixture(backend({
+    describe:async () => ({...base, kind:'antigravity', capabilities:{...base.capabilities,
+      persona:live, personaStatus:live, memoryRule:live, create:live, send:live, receipt:live}}),
+    containers:async () => [{id:containerId, kind:'antigravity', label:'QA'}],
+    applyPersona:async (_, persona) => write('persona', persona.revision),
+    personaStatus:async (_, persona) => read('persona', persona.revision),
+    applyMemoryRule:async (_, snapshot) => write('memory', snapshot.revision),
+    memoryRuleStatus:async (_, snapshot) => read('memory', snapshot.revision),
+  }), () => now);
+  await core.refresh();
+  core.newChat();
+  assert.equal(core.settings.revision, 1);
+  await core.applyPersona();
+  assert.deepEqual(attempts, [1, now]);
+  assert.equal(core.settings.revision, now);
+  assert.equal(core.view().canSend, true);
+
+  await core.configureMemoryRule(true);
+  assert.equal(core.view().memoryRule?.status, 'written');
+  assert.equal(core.view().canSend, true);
+  await core.configureMemoryRule(false);
+  assert.equal(memory.state.ruleSync, undefined);
+  assert.equal(core.view().canSend, true);
+
+  // A clock behind the stored revision still reports the conflict, after one retry.
+  saved.persona = now + 5;
+  core.configure({tone:'quiet'});
+  attempts.length = 0;
+  await assert.rejects(core.applyPersona(), /companion-persona-version-conflict/);
+  assert.deepEqual(attempts, [now + 1, now + 2]);
+  assert.equal(core.view().canSend, false);
+});
 test('automatic memory skips tentative or interrogative preferences from either entry point', () => {
   const memory = new MemoryService(repository(initialMemory()), digest);
   const conversationId = randomUUID();
@@ -1157,6 +1399,53 @@ test('proactive quota survives a same-day restart and resets on the next local d
   restored.dispose();
 });
 
+test('automatic messages resume after one interval when a fast wall clock is set back', async () => {
+  const minute = 60000;
+  let now = +new Date(2026, 10, 15, 12, 0);
+  const conversationId = randomUUID();
+  const deliveries: Array<[string, number]> = [];
+  const transport = backend({
+    list: async () => [{id: conversationId, containerId, title: '碎碎念', updatedAt: 0}],
+    submit: async (operationId, input) => {
+      deliveries.push([input.trigger, now]);
+      return {operationId, conversationId, turnId: randomUUID(), phase: 'finished', status: 'confirmed'};
+    },
+  });
+  const {core, store, memory} = fixture(transport, () => now);
+  await core.refresh();
+  await core.select(core.view().conversations[0].slot);
+  core.configure({enabled: true, proactive: true});
+  await core.touch('head', () => ready);
+  now += 30 * minute;
+  await core.tick(ready);
+  assert.deepEqual(deliveries.splice(0).map(([trigger]) => trigger), ['touch', 'proactive']);
+
+  // The saved schedule and the in-memory timestamps are now a day ahead.
+  now = +new Date(2026, 10, 14, 12, 0);
+  await core.tick(ready);
+  assert.equal(deliveries.length, 0);
+  now += 30 * minute;
+  await core.tick(ready);
+  assert.deepEqual(deliveries, [['proactive', now]]);
+  await core.touch('head', () => ready);
+  now += minute;
+  await core.touch('head', () => ready);
+  assert.deepEqual(deliveries.splice(0).map(([trigger]) => trigger), ['proactive', 'touch']);
+  core.dispose();
+
+  // A restart only has the saved schedule.
+  store.put({...store.get(), schedule: {day: '2026-11-15', count: 1, last: +new Date(2026, 10, 15, 12, 0)}});
+  const restored = new CompanionCore(store, memory, transport, () => now, randomUUID, () => {}, () => {});
+  await restored.refresh();
+  await restored.tick(ready);
+  assert.equal(deliveries.length, 0);
+  now += 30 * minute;
+  await restored.tick(ready);
+  assert.deepEqual(deliveries, [['proactive', now]]);
+  assert.deepEqual(store.get().schedule, {day: '2026-11-14', count: 1, last: now});
+  restored.dispose();
+});
+
 test('a receipt finished between scheduler checks starts a fresh interval before proactive delivery', async () => {
   const minute = 60000;
   let now = +new Date(2026, 10, 14, 12, 0);
@@ -1376,6 +1665,69 @@ test('native touch waits out an overlapping poll only while the original interac
   }
 });
 
+test('a text message sent during a native poll waits for it and is submitted exactly once', async () => {
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  const description: CompanionDescription = {...base, kind:'antigravity', capabilities:{...base.capabilities,
+    history:live, events:live, sync:live, send:live, receipt:live,
+    persona:{supported:false, health:'unavailable', verification:'unverified'}}};
+  const conversation = {id:randomUUID(), nativeCid:randomUUID(), containerId, title:'碎碎念', updatedAt:0};
+
+  for (const change of ['none', 'edit', 'native-busy', 'dispose'] as const) {
+    let busy = false;
+    let polling = false;
+    let hold: {entered: () => void; finish: Promise<void>} | undefined;
+    const seen: string[] = [];
+    const {core, store} = fixture(backend({
+      describe:async () => description,
+      list:async () => {
+        if (hold) {
+          polling = true;
+          hold.entered();
+          await hold.finish;
+          hold = undefined;
+          polling = false;
+        }
+        return [{...conversation, busy}];
+      },
+      submit:async (operationId, input) => {
+        seen.push(input.text);
+        if (polling) throw new BackendError('client-busy');
+        return {operationId, conversationId:conversation.id, turnId:randomUUID(), phase:'finished', status:'confirmed'};
+      },
+    }));
+    await core.refresh();
+    const slot = core.view().conversations[0].slot;
+    await core.select(slot);
+    core.draft(slot, '輪詢中送出');
+
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => {entered = resolve;});
+    hold = {entered, finish:new Promise<void>(resolve => {release = resolve;})};
+    const poll = core.refresh();
+    await started;
+    const sending = core.send(slot);
+    const repeat = core.send(slot);
+    const outcome = Promise.allSettled([sending, repeat]);
+    assert.deepEqual(seen, [], change);
+    assert.equal(core.view().pending, 'sending');
+    assert.equal(core.view().canSend, false);
+    if (change === 'edit') core.draft(slot, '下一筆草稿');
+    if (change === 'native-busy') busy = true;
+    if (change === 'dispose') core.dispose();
+    release();
+    await poll;
+    const [first, second] = await outcome;
+    assert.equal(second.status, 'fulfilled');
+    assert.equal(first.status, 'fulfilled');
+    const sent = change === 'none' || change === 'edit';
+    assert.deepEqual(seen, sent ? ['輪詢中送出'] : [], change);
+    assert.equal(core.view().draft, change === 'none' ? '' : change === 'edit' ? '下一筆草稿' : '輪詢中送出');
+    assert.equal(core.view().pending, undefined);
+    // A send cancelled while it waited keeps its reason next to the draft.
+    assert.equal(core.view().sendRejection, change === 'native-busy' ? 'companion-turn-unresolved' : undefined);
+  }
+});
 test('native automatic turns require their own verified capability and do not create memories', async () => {
   const id = randomUUID();
   const nativeCid = randomUUID();
@@ -1542,6 +1894,54 @@ test('a live touch can show its fresh reply after a brief native history gap wit
   await restored.refresh();
   assert.equal(reactions.length,1);
   restored.dispose();
+});
+
+test('polling reports a changed view once and stays quiet while the backend answers the same', async () => {
+  let title = '測試', down = false, listDown = false, changes = 0;
+  const conversation = {id: randomUUID(), containerId, updatedAt: 0};
+  const turn: CompanionTurn = {id: randomUUID(), sequence: 1, at: 0, trigger: 'text', text: 'QA 輸入', reply: 'QA 回覆'};
+  const description = await backend().describe();
+  const core = new CompanionCore(repository(initialCompanion()), new MemoryService(repository(initialMemory()), digest), backend({
+    describe: async () => {
+      if (down) throw new BackendError('bridge-unavailable-before-send');
+      return structuredClone(description);
+    },
+    list: async () => {
+      if (listDown) throw new BackendError('history-unavailable');
+      return [{...conversation, title}];
+    },
+    history: async () => ({conversation: {...conversation, title}, turns: [turn]}),
+  }), Date.now, randomUUID, () => {changes++;}, () => {});
+  const poll = async () => {
+    changes = 0;
+    await core.refresh();
+    return changes;
+  };
+  assert.ok(await poll() > 0);
+  await core.select(core.view().conversations[0].slot);
+  assert.deepEqual(core.view().turns, [turn]);
+  await poll();
+  const steps: Array<[string, () => void]> = [
+    ['new title', () => {title = '新標題';}],
+    ['bridge outage', () => {down = true;}],
+    ['bridge recovery', () => {down = false;}],
+    ['unreadable list', () => {listDown = true;}],
+    ['readable list', () => {listDown = false;}],
+  ];
+  for (const [step, apply] of steps) {
+    const before = structuredClone(core.view());
+    assert.equal(await poll(), 0, 'before ' + step);
+    assert.deepEqual(core.view(), before);
+    apply();
+    assert.ok(await poll() > 0, step);
+    assert.notDeepEqual(core.view(), before);
+  }
+  assert.equal(await poll(), 0);
+  // A user action always reports, and the next poll does not repeat it.
+  changes = 0;
+  core.configure({});
+  assert.equal(changes, 1);
+  assert.equal(await poll(), 0);
 });
 
 test('invalid and newer snapshots stay verbatim on disk, and legacy bridge is unavailable', async () => {

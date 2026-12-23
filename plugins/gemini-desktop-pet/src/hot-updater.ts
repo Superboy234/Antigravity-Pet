@@ -51,6 +51,9 @@ const MANAGED_SCOPE:ManagedScope={
  dirs:[...LEGACY_SCOPE.dirs,'pet/bridge-sdk'],
  atlasDirs:['assets/gemini-v3-clean'],
 };
+// dist loads the bridge SDK from here, so the two have to change together. The build generates this directory and git
+// ignores it: a source tree or an older backup may lack files, hence they are replaced but never deleted.
+const BRIDGE_SDK_DIR='pet/bridge-sdk';
 const ATLAS_SUFFIX='-atlas.png';
 const HOST_FILES=new Set(['dist/host.js','dist/host-support.js','dist/io.js']);
 const LOCK_RETRY_BUDGET_MS=2000;
@@ -191,6 +194,21 @@ export function collectManagedHashes(rootDir:string,options?:{atlases?:boolean})
  return hashes;
 }
 
+function isBridgeSdkFile(rel:string):boolean{
+ return rel.startsWith(BRIDGE_SDK_DIR+'/');
+}
+
+/** What the managed files will be after an update: the source, plus the installed SDK files it does not provide. */
+function collectSourceHashes(sourceDir:string,installedMap:Map<string,string>):Map<string,string>{
+ const hashes=collectManagedHashes(sourceDir);
+ // A name that only changed case is the same file on Windows, not one the source left out.
+ const provided=new Set([...hashes.keys()].map(rel=>rel.toLowerCase()));
+ for(const [rel,hash] of installedMap){
+  if(isBridgeSdkFile(rel)&&!provided.has(rel.toLowerCase()))hashes.set(rel,hash);
+ }
+ return hashes;
+}
+
 /** The 32 MB of atlases are compared and synced, but stay out of the build hash because the pet computes it while starting. */
 export function hashFromMap(hashes:Map<string,string>):string{
  const files=[...hashes.keys()].filter(rel=>!isAtlasPath(rel)).sort();
@@ -256,7 +274,7 @@ function inspectUpdate(pluginDir:string,sourceDir:string){
   }
  }
  if(missing.length)return refuse(`來源目錄缺少必要建置檔：${missing.join(', ')}`);
- try{sourceMap=collectManagedHashes(trimmed);}
+ try{sourceMap=collectSourceHashes(trimmed,installedMap);}
  catch(error){return refuse(`讀取來源檔案失敗：${(error as Error).message}`);}
  const images=unavailableImages(pluginDir,trimmed,sourceMap);
  if(images.length)return refuse(`來源角色圖檔缺少或不在熱更新範圍，請改用完整安裝：${images.join(', ')}`);
@@ -297,11 +315,40 @@ function atomicCopyFile(src:string,dest:string,retry:{ms:number}){
  }
 }
 
-function removeFiles(pluginDir:string,files:string[]):string[]{
+/** Returns the files that are still there. A name that is a wanted file in another case is left alone. */
+function removeFiles(pluginDir:string,files:string[],wanted:Iterable<string>):string[]{
+ const byLower=new Map([...wanted].map(rel=>[rel.toLowerCase(),rel] as const));
  return files.filter(rel=>{
+  if(isCaseAlias(pluginDir,rel,byLower.get(rel.toLowerCase())))return false;
   try{fs.unlinkSync(path.join(pluginDir,rel));return false;}
   catch(error){return (error as NodeJS.ErrnoException).code!=='ENOENT';}
  });
+}
+
+// On a case-insensitive file system a wanted file whose name differs only in case from a stale one is
+// the very same directory entry, so deleting the stale name would delete the file that was just written.
+function isCaseAlias(rootDir:string,rel:string,wanted:string|undefined):boolean{
+ if(wanted===undefined)return false;
+ try{
+  const a=fs.statSync(path.join(rootDir,rel),{bigint:true});
+  const b=fs.statSync(path.join(rootDir,wanted),{bigint:true});
+  return a.dev===b.dev&&a.ino===b.ino;
+ }catch{
+  return false;
+ }
+}
+
+/** Windows keeps a folder's old spelling when a file is written through a new one, and the file would then never match. */
+function alignDirCase(rootDir:string,rel:string){
+ let parent=rootDir;
+ for(const name of rel.split('/').slice(0,-1)){
+  const wanted=path.join(parent,name);
+  if(!fs.existsSync(wanted))return;
+  const names=fs.readdirSync(parent);
+  const actual=names.includes(name)?undefined:names.find(entry=>entry.toLowerCase()===name.toLowerCase());
+  if(actual)fs.renameSync(path.join(parent,actual),wanted);
+  parent=wanted;
+ }
 }
 
 function backupDirPath(dataDir:string){
@@ -348,43 +395,50 @@ function createBackup(pluginDir:string,dataDir:string,installedMap:Map<string,st
  const backupsRoot=path.join(dataDir,'hot-backups');
  fs.mkdirSync(backupsRoot,{recursive:true});
  const stage=path.join(backupsRoot,`stage-${randomUUID()}`);
- const stageFiles=path.join(stage,'files');
- fs.mkdirSync(stageFiles,{recursive:true});
- const keptFiles=[...installedMap.keys()].filter(rel=>isAtlasPath(rel)&&installedMap.get(rel)===sourceMap.get(rel)).sort();
- const older=buildToKeep(backupDirPath(dataDir),installedMap,sourceMap);
- const installed=[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!keptFiles.includes(rel));
- const files=(older?[...older.contents.keys(),...installed.filter(rel=>!inScope(rel,LEGACY_SCOPE))]:installed).sort();
- const staged=new Map<string,string>();
- for(const rel of files){
-  const dest=path.join(stageFiles,rel);
-  fs.mkdirSync(path.dirname(dest),{recursive:true});
-  // Hash the bytes being written: reading 160 new files back takes seconds under a virus scanner while the pet is down.
-  const content=older?.contents.get(rel)??fs.readFileSync(path.join(pluginDir,rel));
-  fs.writeFileSync(dest,content);
-  staged.set(rel,createHash('sha256').update(content).digest('hex'));
- }
- const manifest:BackupManifest={
-  version:older?.version??readPluginVersion(pluginDir),
-  buildHash:hashFromMap(staged),
-  backedUpAt:Date.now(),
-  files:files.filter(rel=>inScope(rel,LEGACY_SCOPE)),
-  extraFiles:files.filter(rel=>!inScope(rel,LEGACY_SCOPE)),
-  keptFiles,
-  scope:MANAGED_SCOPE,
-  hashes:Object.fromEntries(staged),
- };
- atomic(path.join(stage,'manifest.json'),manifest);
  const target=backupDirPath(dataDir);
  const old=path.join(backupsRoot,`old-${randomUUID()}`);
- if(fs.existsSync(target))fs.renameSync(target,old);
  try{
+  const stageFiles=path.join(stage,'files');
+  fs.mkdirSync(stageFiles,{recursive:true});
+  const keptFiles=[...installedMap.keys()].filter(rel=>isAtlasPath(rel)&&installedMap.get(rel)===sourceMap.get(rel)).sort();
+  const older=buildToKeep(backupDirPath(dataDir),installedMap,sourceMap);
+  const installed=[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!keptFiles.includes(rel));
+  const files=(older?[...older.contents.keys(),...installed.filter(rel=>!inScope(rel,LEGACY_SCOPE))]:installed).sort();
+  const staged=new Map<string,string>();
+  for(const rel of files){
+   const dest=path.join(stageFiles,rel);
+   fs.mkdirSync(path.dirname(dest),{recursive:true});
+   // Hash the bytes being written: reading 160 new files back takes seconds under a virus scanner while the pet is down.
+   const content=older?.contents.get(rel)??fs.readFileSync(path.join(pluginDir,rel));
+   fs.writeFileSync(dest,content);
+   staged.set(rel,createHash('sha256').update(content).digest('hex'));
+  }
+  const manifest:BackupManifest={
+   version:older?.version??readPluginVersion(pluginDir),
+   buildHash:hashFromMap(staged),
+   backedUpAt:Date.now(),
+   files:files.filter(rel=>inScope(rel,LEGACY_SCOPE)),
+   extraFiles:files.filter(rel=>!inScope(rel,LEGACY_SCOPE)),
+   keptFiles,
+   scope:MANAGED_SCOPE,
+   hashes:Object.fromEntries(staged),
+  };
+  atomic(path.join(stage,'manifest.json'),manifest);
+  if(fs.existsSync(target))fs.renameSync(target,old);
   fs.renameSync(stage,target);
  }catch(error){
+  // Whichever step failed, put the previous backup back and do not leave the half-built stage behind.
   if(fs.existsSync(old)&&!fs.existsSync(target)){try{fs.renameSync(old,target);}catch{}}
   try{fs.rmSync(stage,{recursive:true,force:true});}catch{}
   throw error;
  }
- if(fs.existsSync(old)){try{fs.rmSync(old,{recursive:true,force:true});}catch{}}
+ // With a complete backup in place, the replaced one and anything an earlier failed attempt left here is garbage.
+ try{
+  for(const name of fs.readdirSync(backupsRoot)){
+   if(!/^(?:stage|old)-[0-9a-f-]{36}$/.test(name))continue;
+   try{fs.rmSync(path.join(backupsRoot,name),{recursive:true,force:true});}catch{}
+  }
+ }catch{}
  return target;
 }
 
@@ -411,9 +465,10 @@ export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string)
   for(const rel of [...sourceMap.keys()].sort()){
    if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
    if(installedMap.get(rel)===sourceMap.get(rel))continue;
+   alignDirCase(pluginDir,rel);
    atomicCopyFile(path.join(check.sourceDir,rel),path.join(pluginDir,rel),retry);
   }
-  const leftoverFiles=removeFiles(pluginDir,[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!sourceMap.has(rel)));
+  const leftoverFiles=removeFiles(pluginDir,[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!sourceMap.has(rel)),sourceMap.keys());
   const writtenMap=collectManagedHashes(pluginDir);
   const mixed=[...sourceMap.keys()].filter(rel=>writtenMap.get(rel)!==sourceMap.get(rel));
   if(mixed.length)throw Error(`來源檔案在同步期間變動：${mixed.slice(0,5).join(', ')}`);
@@ -455,12 +510,12 @@ export function rollbackFromBackup(pluginDir:string,dataDir:string):HotRollbackR
   const retry={ms:LOCK_RETRY_BUDGET_MS};
   for(const [rel,hash] of backup){
    if(currentMap.get(rel)===hash)continue;
-   try{atomicCopyFile(path.join(dir,'files',rel),path.join(pluginDir,rel),retry);changedFiles.push(rel);}
+   try{alignDirCase(pluginDir,rel);atomicCopyFile(path.join(dir,'files',rel),path.join(pluginDir,rel),retry);changedFiles.push(rel);}
    catch(error){failed.push(`${rel}（${(error as NodeJS.ErrnoException).code??'錯誤'}）`);}
   }
   const scope=backupScope(manifest),kept=new Set(Array.isArray(manifest.keptFiles)?manifest.keptFiles:[]);
-  const added=[...currentMap.keys()].filter(rel=>isManagedRelativePath(rel)&&inScope(rel,scope)&&!backup.has(rel)&&!kept.has(rel));
-  const leftoverFiles=removeFiles(pluginDir,added);
+  const added=[...currentMap.keys()].filter(rel=>isManagedRelativePath(rel)&&inScope(rel,scope)&&!isBridgeSdkFile(rel)&&!backup.has(rel)&&!kept.has(rel));
+  const leftoverFiles=removeFiles(pluginDir,added,backup.keys());
   const result={restoredHash:computeBuildHash(pluginDir),changedFiles:[...changedFiles,...added].sort(),...(leftoverFiles.length?{leftoverFiles}:{})};
   if(failed.length)return {ok:false,...result,error:`回退還原不完整，未還原：${failed.join(', ')}`};
   return {ok:true,...result,filesRestored:files.length};

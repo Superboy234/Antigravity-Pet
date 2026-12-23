@@ -81,3 +81,14 @@ test('a send cannot begin until its receipt is synced and renamed',t=>{
  const {operationId}=receipts.begin(cid);
  assert.equal(new ChatReceipts(file).latest(cid)?.operationId,operationId);
 });
+
+test('a target that could not be read back is refused before it is written',()=>{
+ const file=path.join(createTestDirectory(),'chat-receipts.json');
+ const receipts=new ChatReceipts(file);
+ for(const target of ['',0,false,null,'not-a-conversation',[cid]])
+  assert.throws(()=>receipts.begin(target as any),/無效的對話/);
+ assert.equal(fs.existsSync(file),false);
+ receipts.begin(cid);
+ receipts.begin();
+ assert.equal(new ChatReceipts(file).pending().length,2);
+});

@@ -7,6 +7,7 @@ import {BridgeService} from '../service';
 import {ContextStore, type RpcClient} from '../context';
 import {mcpPromptCapability} from '../native-candidates';
 import {OUTSIDE_PROJECT} from '../projects';
+import type {BridgeRequest} from '../protocol';
 import {BRIDGE_VERSION,DESKTOP_231_CAPABILITIES,DESKTOP_231_HASH,DESKTOP_231_PROOF} from '../version';
 import {createTestDirectory} from './scratch';
 
@@ -110,4 +111,39 @@ test('transfer permissions are checked again before sending the attachment',asyn
  await assert.rejects(store.prepare('peer',[item.id],['txt'],new Set(['context.file']),route,false,true),/context-unverified/);
  const payload=await store.prepare('peer',[item.id],['txt'],new Set(['context.file','context.file.drop']),route,false,true);
  assert.equal(payload.media.length,1);
+});
+
+test('the 2.31 JPEG proof covers a .jpeg file name and nothing unproven',async()=>{
+ const data=createTestDirectory(),file=path.join(data,'photo.jpeg'),proofFile=path.join(data,DESKTOP_231_PROOF);
+ fs.writeFileSync(file,'isolated');
+ const sends:any[]=[],prepared:string[]=[];
+ const rpc:RpcClient={configured:true,async call(method,body){
+  if(method==='ListProjects')return {projectIds:[]} as any;
+  if(method==='GetConversationMetadata')return {metadata:{projectId:OUTSIDE_PROJECT}} as any;
+  if(method==='GetUserSettings')return {userSettings:{lastSelectedCascadeModel:246}} as any;
+  if(method==='SaveMediaAsArtifact')return {uri:'file:///fixture/photo.jpeg'} as any;
+  if(method==='SendUserCascadeMessage')sends.push(body);
+  return {} as any;
+ }};
+ const platform={available:()=>false,open:async()=>({observedAt:Date.now()}),foreground:async()=>{},observe:async()=>({}),
+  imagesAvailable:()=>true,prepareImage:async(_file:string,extension:string)=>{prepared.push(extension);return {inlineData:'AQ==',thumbnail:'Ag=='};}};
+ const service=new BridgeService(data,rpc,platform,false,async()=>DESKTOP_231_HASH);
+ const call=(op:BridgeRequest['op'],params:unknown)=>service.handle({apiVersion:1,id:randomUUID(),op,params},'owner');
+ const extensions=()=>service.capabilities().capabilities['context.file'].fileExtensions;
+ await service.initialize();
+ try{
+  fs.writeFileSync(proofFile,JSON.stringify({...proofBase,capabilities:DESKTOP_231_CAPABILITIES.filter(key=>key!=='context.file.jpg')}));
+  assert.deepEqual(extensions(),['txt','png']);
+  assert.equal((await call('context.attach',{kind:'file',path:file})).code,'media-type-unverified');
+  fs.writeFileSync(proofFile,JSON.stringify({...proofBase,capabilities:DESKTOP_231_CAPABILITIES}));
+  assert.deepEqual(extensions(),['txt','png','jpg','jpeg']);
+  const attached=await call('context.attach',{kind:'file',path:file});
+  assert.equal(attached.code,'ok');
+  assert.deepEqual(prepared,['jpeg']);
+  const sent=await call('chat.send',{cid,text:'image',contextIds:[(attached.value as {id:string}).id]});
+  assert.equal(sent.status,'confirmed');
+  assert.equal(sends.length,1);
+  assert.equal(sends[0].media[0].mimeType,'image/jpeg');
+  assert.equal(sends[0].media[0].displayName,'photo.jpeg');
+ }finally{service.close();}
 });

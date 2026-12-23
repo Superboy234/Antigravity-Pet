@@ -40,6 +40,8 @@
   const CLOSED_SCAN_MS = 150;
   const SELECT_HOLD_MS = 30000;
   const HOT_ACTION_TIMEOUT_MS = 60000;
+  // An update waits up to 45 s for the new pet, and stops the old one or rolls back on top of that.
+  const HOT_UPDATE_TIMEOUT_MS = 90000;
   // The host waits up to 60 s for the confirmation dialog in the pet window.
   const SOURCE_DIR_TIMEOUT_MS = 65000;
   const OFFLINE_AFTER_FAILURES = 2;
@@ -134,6 +136,8 @@
     unreachableCount: 0,
     offline: false,
     selectHoldUntil: 0,
+    focusedSelect: null,
+    focusedSelectUntil: 0,
     toastTimer: null,
     watchUntil: 0,
     reqSeq: 0,
@@ -1463,6 +1467,14 @@
     }
     const active = document.activeElement;
     if (active && active.id === 'gp-source-dir-input') return true;
+    // Replacing a focused select closes its dropdown. It keeps the focus after closing, hence the time limit.
+    if (active && active.tagName === 'SELECT' && active.closest(`#${PANE_ID}`)) {
+      if (state.focusedSelect !== active) {
+        state.focusedSelect = active;
+        state.focusedSelectUntil = Date.now() + SELECT_HOLD_MS;
+      }
+      return Date.now() < state.focusedSelectUntil;
+    }
     return false;
   }
 
@@ -1721,7 +1733,7 @@
       // Ignore marker failure
     }
 
-    const res = await callBridge(action, { force }, HOT_ACTION_TIMEOUT_MS);
+    const res = await callBridge(action, { force }, action === 'hotUpdate' ? HOT_UPDATE_TIMEOUT_MS : HOT_ACTION_TIMEOUT_MS);
     if (state.disposed) return;
 
     state.busyHotAction = '';
@@ -1828,6 +1840,8 @@
       return () => {
         const next = document.getElementById(id);
         if (!next) return;
+        // The redrawn dropdown is the same one to the user, so a finished choice does not hold redraws again.
+        if (state.focusedSelect === active) state.focusedSelect = next;
         next.focus({ preventScroll: true });
         if (isText) next.setSelectionRange(start, end);
       };
@@ -2578,6 +2592,10 @@
       if (!target) return;
       pane.__gpHtml = null;
       state.selectHoldUntil = 0;
+      if (target.tagName === 'SELECT') {
+        state.focusedSelect = target;
+        state.focusedSelectUntil = 0;
+      }
 
       if (target.matches && target.matches('input[type="range"]')) {
         endDragForSlider(target);
@@ -2953,7 +2971,7 @@
         })
       : null;
 
-  if (observer && document.body) {
+  if (observer) {
     observer.observe(document.body, { childList: true, subtree: true });
   }
   document.addEventListener('click', onDocClick, true);

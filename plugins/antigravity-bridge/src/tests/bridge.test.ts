@@ -29,6 +29,29 @@ test('a malformed peer cannot stop another authenticated client',async()=>{
  }finally{healthy.close();await server.close();}
 });
 
+test('idle unauthenticated peers cannot keep a client out, and authenticated peers are never displaced',async()=>{
+ const data=temp(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-slots-'+randomUUID():path.join(data,'ipc.sock'),token=randomUUID();
+ fs.writeFileSync(path.join(data,'access.json'),JSON.stringify({token}));
+ const service=new BridgeService(data,{configured:false,call:async()=>({}) as any});
+ const server=new BridgeServer(service,{address,data,token});await server.listen();
+ const client=new BridgeClient({address,data,timeout:1000}),late=new BridgeClient({address,data,timeout:1000}),idle:net.Socket[]=[];
+ const attempt=(from:BridgeClient)=>from.request('health').then(r=>r.status,(error:Error)=>'rejected/'+error.message);
+ try{
+  for(let n=0;n<32;n++){
+   const socket=net.createConnection(address);socket.on('error',()=>{});idle.push(socket);
+   await new Promise(resolve=>socket.once('connect',resolve));
+  }
+  const accepted=Date.now()+2000;
+  while((server as any).peers.size<32){if(Date.now()>accepted)throw Error('peers-not-accepted');await new Promise(resolve=>setTimeout(resolve,5));}
+  const displaced=new Promise(resolve=>idle[0].once('close',resolve));
+  assert.equal(await attempt(client),'confirmed');
+  await displaced;
+  await Promise.all(idle.slice(1).map(socket=>new Promise(resolve=>{socket.once('data',resolve);socket.write(JSON.stringify({hello:1,token})+'\n');})));
+  assert.match(await attempt(late),/^rejected\//);
+  assert.equal(await attempt(client),'confirmed');
+ }finally{for(const socket of idle)socket.destroy();client.close();late.close();await server.close();}
+});
+
 test('a companion setup failure keeps work events and verified legacy chat available on the same pipe',async()=>{
  const data=temp(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-companion-init-'+randomUUID():path.join(data,'ipc.sock');
  const token=randomUUID(),dispatches:string[]=[];
@@ -379,4 +402,32 @@ test('live proof requires matching App and bridge versions, and health loss disa
  const service=new BridgeService(data,rpc as any,undefined,false,async()=>DESKTOP_229_HASH);await service.initialize();
  const proof={apiVersion:1,bridgeVersion:'0.3.0',appVersion:'2.29.0',appHash:DESKTOP_229_HASH,capabilities:['chat.send','chat.createOutside']};const file=path.join(data,'validated-capabilities.json');
  try{fs.writeFileSync(file,JSON.stringify(proof));assert.equal(service.capabilities().capabilities['chat.send'].state,'available');fs.writeFileSync(file,JSON.stringify({...proof,bridgeVersion:'0.4.0'}));assert.equal(service.capabilities().capabilities['chat.send'].state,'unverified');fs.writeFileSync(file,JSON.stringify({...proof,appHash:'wrong'}));assert.equal(service.capabilities().capabilities['chat.createOutside'].state,'unverified');fs.writeFileSync(file,JSON.stringify(proof));healthy=false;await service.refreshNative();assert.equal(service.capabilities().capabilities['chat.send'].state,'unavailable');assert.equal(service.capabilities().capabilities['chat.send'].transport,'native-rpc');}finally{service.close();}
+});
+
+test('a timeout before anything is dispatched is a definite failure, a timeout while creating stays unknown',async()=>{
+ const dispatched:string[]=[];
+ let slow='';
+ const rpc={configured:true,async call(method:string){
+  if(['StartCascade','SendUserCascadeMessage'].includes(method))dispatched.push(method);
+  if(method===slow)throw Error('rpc-timeout');
+  if(method==='ListProjects')return {projectIds:[]};
+  if(method==='GetConversationMetadata')return {metadata:{projectId:'outside-of-project'}};
+  if(method==='GetUserSettings')return {userSettings:{lastSelectedCascadeModel:246}};
+  return {};
+ }};
+ const service=new BridgeService(temp(),rpc as any,undefined,true,async()=>DESKTOP_229_HASH);
+ await service.initialize();
+ const run=async(op:'chat.send'|'chat.create',params:unknown)=>{
+  const request=req(op,params),answer=await service.handle(request,'owner');
+  const receipt=(await service.handle(req('chat.receipt',{operationId:request.id}),'owner')).value as {status:string;phase:string};
+  return [answer.status,answer.code,receipt.status,receipt.phase,dispatched.splice(0)];
+ };
+ try{
+  slow='GetConversationMetadata';
+  assert.deepEqual(await run('chat.send',{cid,text:'fixture'}),['failed','pre-send-unavailable','failed','finished',[]]);
+  slow='StartCascade';
+  assert.deepEqual(await run('chat.create',{text:'fixture'}),['unknown','create-result-unknown','unknown','creating',['StartCascade']]);
+  slow='SendUserCascadeMessage';
+  assert.deepEqual(await run('chat.send',{cid,text:'fixture'}),['unknown','send-result-unknown','unknown','sending',['SendUserCascadeMessage']]);
+ }finally{service.close();}
 });

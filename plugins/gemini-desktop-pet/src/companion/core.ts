@@ -85,6 +85,8 @@ export interface CompanionView {
   sendRejection?: string;
   conversationBusy: boolean;
   canSend: boolean;
+  /** Set when the user has to act before any chat can send. */
+  sendBlocked?: 'persona-not-written';
   canRemove: boolean;
   unavailable?: true;
   conversations: Array<{slot: string; title: string}>;
@@ -169,9 +171,11 @@ export class CompanionCore {
   private canSendAutomatic() {
     return this.backend?.kind === 'mock' || companionCan(this.backend, 'automaticTurns');
   }
+  private nativePersona() {
+    return this.backend?.kind === 'antigravity' && this.backend.capabilities.persona.supported;
+  }
   private canSend(slot: Slot) {
-    const nativePersona = this.backend?.kind === 'antigravity' && this.backend.capabilities.persona.supported;
-    return !this.removing.has(slot.id) && (!nativePersona || this.personaWritten?.revision === this.settings.revision) &&
+    return !this.removing.has(slot.id) && (!this.nativePersona() || this.personaWritten?.revision === this.settings.revision) &&
       (this.backend?.kind !== 'antigravity' || !this.hasPendingMemoryRule) &&
       companionCan(this.backend, 'send') && companionCan(this.backend, 'receipt') && (slot.conversationId ?
       this.conversationsCurrent && this.conversations.some(row => row.id === slot.conversationId && !row.unavailable) :
@@ -265,6 +269,9 @@ export class CompanionCore {
       sendRejection: slot && this.sendRejections.get(slot.id),
       conversationBusy: !!slot && !pending && this.conversationBusy(slot),
       canSend: !!slot && this.canSend(slot) && !pending && !this.conversationBusy(slot),
+      // Same conditions as applyPersona(), so the user can always follow the hint.
+      sendBlocked: this.nativePersona() && companionCan(this.backend, 'persona') && this.containers.length === 1 &&
+        this.personaWritten?.revision !== this.settings.revision ? 'persona-not-written' : undefined,
       canRemove: !!slot && this.canRemove(slot),
       ...(slot && this.orphaned(slot) ? {unavailable: true} : {}),
       conversations: this.state.slots.slice().reverse().map(row => ({
@@ -292,7 +299,8 @@ export class CompanionCore {
   async applyPersona() {
     if (this.backend?.kind !== 'antigravity' || !companionCan(this.backend, 'persona') || !this.transport.applyPersona ||
         this.containers.length !== 1) throw Error('原生角色規則尚不可用');
-    const {tone, instructions, revision} = this.settings;
+    const {tone, instructions} = this.settings;
+    let {revision} = this.settings;
     const containerId = this.containers[0].id;
     if (this.personaPending) throw Error('正在寫入角色規則');
     this.personaWrites++;
@@ -301,7 +309,16 @@ export class CompanionCore {
           this.settings.revision !== revision || !companionCan(this.backend, 'persona')) {
         throw Error('角色設定或工作區已變更，請重新確認');
       }
-      const written = await this.transport.applyPersona!(containerId, {tone, instructions, revision});
+      let written: WrittenPersona;
+      try { written = await this.transport.applyPersona!(containerId, {tone, instructions, revision}); }
+      catch (error) {
+        if (!(error instanceof BackendError) || error.code !== 'companion-persona-version-conflict' ||
+            this.disposed || this.settings.revision !== revision) throw error;
+        // Recreated settings count from 1 again while the Bridge still has a higher revision. The user asked for this write.
+        revision = Math.max(revision + 1, this.clock());
+        this.update(state => { state.settings.revision = revision; });
+        written = await this.transport.applyPersona!(containerId, {tone, instructions, revision});
+      }
       if (!this.disposed && this.containers[0]?.id === containerId && this.settings.revision === revision &&
           companionCan(this.backend, 'persona')) this.personaWritten = written;
       return written;
@@ -407,7 +424,8 @@ export class CompanionCore {
   async loadHistory(older = false) {
     const selected = this.selected();
     const read = () => this.readHistory(older);
-    const loaded = this.backend?.kind === 'antigravity' && selected?.conversationId ?
+    // An older page always takes its turn, because a newest page read by a poll would cancel it.
+    const loaded = selected?.conversationId && (older || this.backend?.kind === 'antigravity') ?
       await this.exclusive(async () => this.disposed || this.selected()?.id !== selected.id || read()) : await read();
     if (!older && !loaded) this.historySync = true;
   }
@@ -512,7 +530,7 @@ export class CompanionCore {
     // Avoid starting another Bridge read while its single writer applies a rule.
     if (this.personaPending) return this.personaPending.then(() => undefined, () => undefined);
     // sendTurn refreshes after submission.
-    if (this.backend?.kind === 'antigravity' && this.queued) return Promise.resolve();
+    if (this.queued) return Promise.resolve();
     return this.loading = this.sync().finally(() => {
       this.loading = undefined;
       if (!this.disposed) this.publish();
@@ -664,6 +682,12 @@ export class CompanionCore {
     this.historySync ||= page.completed.length > 0;
   }
   send(id: string) { return this.sendTurn(id, 'text'); }
+  private turnTarget(slot: Slot): TurnInput['target'] {
+    const target = slot.conversationId ? {conversationId: slot.conversationId} : this.containers[0] && {containerId: this.containers[0].id};
+    if (!target || !this.canSend(slot)) throw Error('目前無法傳送，草稿已保留');
+    if (this.conversationBusy(slot)) throw Error('對話正在處理上一筆訊息');
+    return target;
+  }
   private async sendTurn(id: string, trigger: TurnInput['trigger'], automaticText?: string,
     schedule?: CompanionState['schedule']) {
     if (this.disposed) return;
@@ -671,12 +695,10 @@ export class CompanionCore {
     const text = (trigger === 'text' ? row.draft : automaticText ?? '').trim();
     if (!text || row.pending || this.waiting.has(id)) return;
     if (trigger !== 'text' && (!row.conversationId || !this.canSendAutomatic())) return;
-    const target = row.conversationId ? {conversationId: row.conversationId} : this.containers[0] && {containerId: this.containers[0].id};
-    if (!target || !this.canSend(row)) {
-      throw Error('目前無法傳送，草稿已保留');
-    }
-    if (this.conversationBusy(row)) throw Error('對話正在處理上一筆訊息');
-    const {tone, instructions, revision} = this.settings;
+    const target = this.turnTarget(row);
+    const {tone, revision} = this.settings;
+    // Native instructions only take effect through the workspace rule. Without one, the Bridge refuses them.
+    const instructions = this.nativePersona() || this.backend?.kind !== 'antigravity' ? this.settings.instructions : '';
     const turn: TurnRequest = {target, text, trigger, persona: {tone, instructions, revision}, draftRevision: row.revision};
     if (this.backend?.kind === 'antigravity') await this.dispatchInTurn(id, turn, schedule);
     else await this.dispatch(id, turn, schedule);
@@ -792,12 +814,12 @@ export class CompanionCore {
     await this.loadHistory();
   }
   async editMemory(id: string, text: string) {
-    this.memory.edit(id, text);
+    this.memory.edit(id, text, this.clock());
     this.changed();
     if (this.memory.state.ruleSync) await this.refresh();
   }
   async forgetMemory(id: string) {
-    this.memory.forget(id);
+    this.memory.forget(id, this.clock());
     this.changed();
     if (this.memory.state.ruleSync) await this.refresh();
   }
@@ -812,6 +834,7 @@ export class CompanionCore {
     this.interact();
     const slot = this.automaticTarget(context());
     const now = this.clock();
+    this.lastTouch = Math.min(this.lastTouch, now);
     if (!slot || now - this.lastTouch < 60000) return;
     if (this.backend?.kind === 'antigravity' && (this.loading || this.queued)) {
       const personaRevision = this.settings.revision;
@@ -841,6 +864,9 @@ export class CompanionCore {
     const now = this.clock(), time = new Date(now), minutes = time.getHours() * 60 + time.getMinutes();
     const quiet = quietFrom < quietTo ? minutes >= quietFrom && minutes < quietTo :
       quietFrom > quietTo && (minutes >= quietFrom || minutes < quietTo);
+    // After the wall clock is set back, wait from now instead of until it catches up.
+    this.lastInteraction = Math.min(this.lastInteraction, now);
+    if (this.state.schedule.last > now) this.update(state => { state.schedule.last = now; });
     const day = [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-');
     const previous = this.state.schedule;
     const count = previous.day === day ? previous.count : 0;

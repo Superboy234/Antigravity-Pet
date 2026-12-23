@@ -1,9 +1,11 @@
 import {useCallback,useState} from 'react';
+import {errorText} from './error-text';
+import {idleAction} from './idle-action';
 
 /** Stable callbacks: views put onError in effect deps that own observers and forced layout. */
 export function useErrorBanner(){
   const [error,setError]=useState('');
-  const onError=useCallback((e:any)=>setError(e?.message??'操作失敗'),[]);
+  const onError=useCallback((e:any)=>setError(errorText(e)),[]);
   const clear=useCallback(()=>setError(''),[]);
   return {error,onError,clear};
 }
@@ -17,6 +19,8 @@ export interface IdleActionOptions {
   enabled:boolean;
   seconds?:number;
   active:number;
+  /** The scheduler would refuse an action now, although no task may be active. */
+  blocked?:boolean;
   visible:boolean;
   character:{id:string;actions:Record<string,unknown>};
 }
@@ -46,9 +50,7 @@ export class IdleActionTimer {
   }
 
   private tick(){
-    const {active,visible,character}=this.latest!;
-    if(active||!visible||this.blocked())return;
-    const ids=['wave','stretch','look'].filter(id=>character.actions[id]);
-    if(ids.length)this.play(ids[Math.floor(Math.random()*ids.length)]);
+    const id=this.blocked()?undefined:idleAction(this.latest!,Math.random());
+    if(id)this.play(id);
   }
 }

@@ -106,14 +106,54 @@ def restore_window(user,hwnd):
         time.sleep(.05)
     return False
 
-def request_foreground(user,hwnd):
-    if user.GetForegroundWindow()!=hwnd:user.SetForegroundWindow(hwnd)
-
 def foreground_matches(user,hwnd,confirmed):
     return user.GetForegroundWindow()==hwnd and user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd) and confirmed() and user.GetForegroundWindow()==hwnd
 
+def bring_forward(user, hwnd):
+    original = user.GetForegroundWindow()
+    if foreground_matches(user, hwnd, lambda: True):
+        return True
+    user.SetForegroundWindow(hwnd)
+    for _ in range(4):
+        if foreground_matches(user, hwnd, lambda: True):
+            return True
+        time.sleep(.04)
+
+    # The Bridge helper does not own the click delivered to the desktop pet.
+    # Join the original foreground queue for the activation call only.
+    if not original or user.GetForegroundWindow() != original:
+        return False
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPDWORD]
+    user.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user.AttachThreadInput.restype = wintypes.BOOL
+    user.BringWindowToTop.argtypes = [wintypes.HWND]
+    user.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user.GetAsyncKeyState.restype = ctypes.c_short
+    if any(user.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4, 16, 17, 18, 91, 92)):
+        return False
+    foreground_thread = user.GetWindowThreadProcessId(original, None)
+    current_thread = ctypes.WinDLL('kernel32').GetCurrentThreadId()
+    if not foreground_thread or foreground_thread == current_thread:
+        return False
+    if not user.AttachThreadInput(current_thread, foreground_thread, True):
+        return False
+    try:
+        if user.GetForegroundWindow() == original:
+            user.BringWindowToTop(hwnd)
+            user.SetForegroundWindow(hwnd)
+    finally:
+        user.AttachThreadInput(current_thread, foreground_thread, False)
+    for _ in range(20):
+        if foreground_matches(user, hwnd, lambda: True):
+            return True
+        if user.GetForegroundWindow() not in (original, hwnd):
+            return False
+        time.sleep(.05)
+    return False
+
 def verify_foreground(user,hwnd,confirmed):
-    request_foreground(user,hwnd)
+    bring_forward(user,hwnd)
     deadline=time.monotonic()+1.5
     while time.monotonic()<deadline:
         if foreground_matches(user,hwnd,confirmed):return True
@@ -495,7 +535,13 @@ def go(root,user,cid,project_id=None,allow_history=False):
 
 def new_conversation(root,user):
     items=list(walk(root))
-    candidates=[c for c in items if c.ControlTypeName=='HyperlinkControl' and c.Name in NEW_CONVERSATION and urlsplit(value(c)).path=='/']
+    document=app_document(root)
+    def native_link(control):
+        # Conversation content can hold a link with the same name. Only the
+        # App's own root address is the native entry.
+        url=app_url(value(control))
+        return url is not None and url.path=='/' and (document is None or url.netloc==document[1].netloc)
+    candidates=[c for c in items if c.ControlTypeName=='HyperlinkControl' and c.Name in NEW_CONVERSATION and native_link(c)]
     if not candidates:candidates=[c for c in items if c.ControlTypeName=='ButtonControl' and c.Name in NEW_CONVERSATION]
     if len(candidates)!=1:raise RuntimeError('找不到唯一的原生新對話入口，未猜選。')
     def blank_composer():

@@ -3,7 +3,7 @@ import type {QuestionView} from './bridge';
 export interface NoticeTarget {cid:string;title?:string;}
 export interface NativeActivityObservation {cid:string;question?:QuestionView;source:'native-summary';observedAt:number;present:boolean;state:'working'|'waiting'|'idle'|'unknown'|'error';mode:string;backgroundTaskCount?:number;terminationReason?:'error'|'canceled';title?:string;noticeTarget?:NoticeTarget;}
 export interface PetEvent { version:1; id:string; cid:string; at:number; event:string; source:'hook'|'public-transcript'|'visible-ui'; public?:string; tool?:string; title?:string; fullyIdle?:boolean; error?:boolean;publicReset?:boolean;turnStarted?:boolean;lateTerminal?:boolean;recovered?:boolean; }
-export interface Conversation { cid:string; state:Activity; at:number; source:string; title:string; answer:string; caption:string; draft:string; unread:boolean; dismissedAt:number; attentionAt?:number;handledAt?:number;lifecycleAt?:number; progressAt?:number; visibleAt?:number; waitClearedAt?:number; nativeObservedAt?:number; nativeBlocked?:boolean;history:Array<{at:number; text:string; source:string}>; }
+export interface Conversation { cid:string; state:Activity; at:number; source:string; title:string; answer:string; caption:string; draft:string; unread:boolean; dismissedAt:number; attentionAt?:number;handledAt?:number;lifecycleAt?:number;lifecycleId?:string; progressAt?:number; visibleAt?:number; waitClearedAt?:number; nativeObservedAt?:number; nativeBlocked?:boolean;history:Array<{at:number; text:string; source:string}>; }
 export interface Settings { visible:boolean; size:number; x?:number; y?:number; notifications:boolean; systemNotifications:boolean; reducedMotion:boolean; clickSquish:boolean; clickParticles:boolean;mini:boolean; font:string; mono:string; fontSize:number; fontOverride:boolean; excluded:string[]; character:string; notificationTypes:Activity[]; sendKey:'enter'|'ctrl-enter'; idleActions:boolean;idleFrequency:number;animationSpeed:number; }
 export interface PetState { schemaVersion:3; conversations:Record<string,Conversation>; settings:Settings; seen:string[]; notices:Notice[]; trackedCid?:string; }
 export interface Notice {id:string;cid:string;at:number;kind:Activity;title:string;caption:string;target?:NoticeTarget;}
@@ -113,14 +113,16 @@ export function reconcileNativeActivity(s:PetState,e:NativeActivityObservation,f
  if(state==='error')c.handledAt=Math.max(c.handledAt??0,c.attentionAt??c.at);
  return true;
 }
+/** The seen list is bounded, so a quiet conversation also remembers its own lifecycle event. */
+export function alreadyApplied(s:PetState,e:PetEvent){return s.seen.includes(e.id)||s.conversations[e.cid]?.lifecycleId===e.id;}
 /** Current in-memory bridge snapshots may restore an already seen lifecycle,
  * without duplicating notifications/history. An empty/new bridge proves nothing. */
 export function reconcileActivity(s:PetState,e:PetEvent,foregroundCid?:string):boolean{
  if(!validEvent(e)||s.settings.excluded.includes(e.cid))return false;
- if(!s.seen.includes(e.id))return apply(s,e,foregroundCid);
+ if(!alreadyApplied(s,e))return apply(s,e,foregroundCid);
  const c=s.conversations[e.cid];if(!c)return false;
  if(e.source==='hook'&&c.state==='unknown'&&e.at>=(c.lifecycleAt??0)&&e.at>(c.waitClearedAt??0)&&!e.recovered){
-  const state=lifecycleState(e);if(!state)return false;if(e.publicReset===true)c.answer='';c.state=state;c.lifecycleAt=e.at;c.source='hook';c.at=Math.max(c.at,e.at);
+  const state=lifecycleState(e);if(!state)return false;if(e.publicReset===true)c.answer='';c.state=state;c.lifecycleAt=e.at;c.lifecycleId=e.id;c.source='hook';c.at=Math.max(c.at,e.at);
   c.caption=e.tool?`工具：${e.tool.slice(0,140)}`:state==='done'?(c.answer?c.answer.replace(/\s+/g,' ').slice(0,180):'工作已完成'):state==='error'?'工作發生錯誤':state==='working'?'背景執行中':'思考中';return true;
  }
  if(e.source==='visible-ui'&&['waiting','error'].includes(e.public??'')&&['working','thinking','waiting','unknown','error'].includes(c.state)&&e.at>(c.lifecycleAt??0)&&e.at>=(c.visibleAt??0)&&e.at>(c.waitClearedAt??0)&&c.state!==e.public){c.state=e.public as Activity;c.source='visible-ui';c.visibleAt=e.at;c.caption=c.state==='waiting'?'原介面顯示需要處理':'原介面顯示錯誤';return true;}
@@ -134,7 +136,7 @@ function addNotice(s:PetState,c:Conversation,at:number,id:string,foregroundCid?:
  c.unread=true;
 }
 export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
-  if(!validEvent(e)||s.seen.includes(e.id)||s.settings.excluded.includes(e.cid))return false;
+  if(!validEvent(e)||alreadyApplied(s,e)||s.settings.excluded.includes(e.cid))return false;
   const old=s.conversations[e.cid];
   if(old&&e.source==='hook'&&e.at<(old.lifecycleAt??old.at)){
    if(e.lateTerminal!==true||e.event!=='Stop'||e.fullyIdle!==true&&e.error!==true)return false;
@@ -158,7 +160,7 @@ export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
   const c=s.conversations[e.cid]??={cid:e.cid,state:'idle',at:0,source:e.source,title:'',answer:'',caption:'',draft:'',unread:false,dismissedAt:0,history:[]};
   const previous=c.state;
   if(e.source==='public-transcript'){c.progressAt=e.at;if(!e.public||e.public===c.answer)return false;c.answer=e.public.slice(0,32000);c.caption=c.answer.replace(/\s+/g,' ').slice(0,180);c.at=Math.max(c.at,e.at);for(const n of s.notices)if(n.cid===c.cid&&n.at===(c.lifecycleAt??0)&&n.kind===c.state)n.caption=c.caption;return true;}
-  if(e.source==='hook'){c.lifecycleAt=e.at;if(e.publicReset===true)c.answer='';}else c.visibleAt=e.at;
+  if(e.source==='hook'){c.lifecycleAt=e.at;c.lifecycleId=e.id;if(e.publicReset===true)c.answer='';}else c.visibleAt=e.at;
   if(e.source==='hook'){
    const next=lifecycleState(e);
    if(e.recovered&&next!=='done'&&next!=='error'){
@@ -179,7 +181,8 @@ export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
   if(previous!==c.state)addNotice(s,c,e.at,e.id,foregroundCid);
   if(e.source==='hook'&&['working','thinking'].includes(c.state)){
    const tracked=s.trackedCid?s.conversations[s.trackedCid]:undefined;
-   if(!tracked||!['working','thinking','waiting'].includes(tracked.state)||s.settings.excluded.includes(tracked.cid))s.trackedCid=c.cid;
+   // A tracked task whose state is only unconfirmed keeps its place.
+   if(!tracked||['done','error','idle'].includes(tracked.state)||s.settings.excluded.includes(tracked.cid))s.trackedCid=c.cid;
   }
   c.history=[...c.history,{at:e.at,text:c.caption,source:e.source}].slice(-40);return true;
 }
@@ -265,8 +268,12 @@ export function errorExpiry(s:PetState,now=Date.now()){
 export function preferred(s:PetState,all=activities(s),now=Date.now()):Conversation|undefined{
  const urgent=all.find(c=>attentionNeeded(c,now)&&unhandled(c));
  if(urgent)return urgent;
- return all.find(c=>c.cid===s.trackedCid&&['working','thinking','unknown'].includes(c.state))??
-  all.find(c=>['working','thinking','unknown'].includes(c.state))??all.find(c=>c.state!=='error');
+ // An unconfirmed target must not hide work that is known to be running.
+ for(const states of [['working','thinking'],['unknown']]){
+  const candidates=all.filter(c=>states.includes(c.state));
+  if(candidates.length)return candidates.find(c=>c.cid===s.trackedCid)??candidates[0];
+ }
+ return all.find(c=>c.state!=='error');
 }
 // Keep this projection local to a synchronous update. Conversation objects are mutable.
 export function activitySummary(s:PetState,now=Date.now()){
@@ -293,14 +300,16 @@ export function validateCharacter(c:Character):void {
   const count=c.apiVersion===2?c.frameSources!.length:c.columns*c.rows;
   for(const [id,a] of Object.entries(c.actions)){if(!/^[a-z][a-z0-9-]{0,40}$/.test(id)||!Array.isArray(a.frames)||!a.frames.length||a.frames.some(n=>!Number.isInteger(n)||n<0||n>=count)||!Number.isFinite(a.fps)||a.fps<1||a.fps>30||typeof a.loop!=='boolean')throw Error('角色動作不合法');if(a.blinkFrame!==undefined&&(!Number.isInteger(a.blinkFrame)||a.blinkFrame<0||a.blinkFrame>=count))throw Error('眨眼影格不合法');if(a.frameDurationsMs!==undefined&&(!Array.isArray(a.frameDurationsMs)||a.frameDurationsMs.length!==a.frames.length||a.frameDurationsMs.some(n=>!Number.isFinite(n)||n<16||n>10000)||a.frameDurationsMs.reduce((sum,n)=>sum+n,0)>60000))throw Error('逐格時間不合法');if(a.durationMs!==undefined&&(!Number.isFinite(a.durationMs)||a.durationMs<100||a.durationMs>10000))throw Error('動作時長不合法');}
 }
+export type ActionRequest={played:true}|{played:false;reason:string};
 export class ActionScheduler {
   activity:Activity='idle';current?:{id:string;until:number;instance:number};private sequence=0;private speed=1;
   constructor(public character:Character,speed=1){this.speed=speed;}
   setSpeed(speed:number,now=Date.now()){if(!Number.isFinite(speed)||speed<.5||speed>1.5)throw Error('動畫速度不合法');if(this.current&&this.current.until>now)this.current.until=now+(this.current.until-now)*this.speed/speed;this.speed=speed;}
   setActivity(state:Activity){this.activity=state;if(state==='waiting'||state==='error')this.current=undefined;}
   listActions(){return Object.keys(this.character.actions);}
-  /** For the idle timer, which has nobody to tell why an action did not play. An undeclared id still throws. */
-  playIdleAction(id:string,now=Date.now()){this.resolve(now);if(Object.hasOwn(this.character.actions,id)&&(this.current||['waiting','error'].includes(this.activity)))return false;this.playAction(id,now);return true;}
-  playAction(id:string,now=Date.now()) {this.resolve(now);if(!Object.hasOwn(this.character.actions,id))throw Error('角色未宣告此動作');const a=this.character.actions[id];if(['waiting','error'].includes(this.activity))throw Error('優先顯示待處理狀態');if(this.current)throw Error('特殊動作播放中');this.current={id,until:now+Math.min(10000,a.durationMs??a.frameDurationsMs?.reduce((sum,n)=>sum+n,0)??a.frames.length/a.fps*1000)/this.speed,instance:++this.sequence};}
+  refusal(now=Date.now()):string|undefined{this.resolve(now);return ['waiting','error'].includes(this.activity)?'優先顯示待處理狀態':this.current?'特殊動作播放中':undefined;}
+  playAction(id:string,now=Date.now()) {const result=this.requestAction(id,now);if(!result.played)throw Error(result.reason);}
+  /** Being refused is ordinary; only an action the character never declared throws. */
+  requestAction(id:string,now=Date.now()):ActionRequest{if(!Object.hasOwn(this.character.actions,id))throw Error('角色未宣告此動作');const reason=this.refusal(now);if(reason)return {played:false,reason};const a=this.character.actions[id];this.current={id,until:now+Math.min(10000,a.durationMs??a.frameDurationsMs?.reduce((sum,n)=>sum+n,0)??a.frames.length/a.fps*1000)/this.speed,instance:++this.sequence};return {played:true};}
   resolve(now=Date.now()){if(this.current&&this.current.until<=now)this.current=undefined;const id=this.current?.id??(this.activity==='unknown'?'idle':this.activity);return this.character.actions[id]?id:this.character.fallback;}
 }

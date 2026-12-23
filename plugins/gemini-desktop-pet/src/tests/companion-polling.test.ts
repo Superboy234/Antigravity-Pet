@@ -377,7 +377,7 @@ test('a seventeenth memory syncs the newest sixteen and keeps native sending ava
   assert.equal(core.view().canSend, true);
 });
 
-test('a later explicit request relearns a forgotten or corrected memory while replays stay blocked', () => {
+test('a later request relearns a forgotten or corrected memory while replays stay blocked', () => {
   const file = path.join(createTestDirectory(), 'memory.json');
   let now = 100;
   const load = () => new MemoryService(fileRepository(file, initialMemory, isMemoryState), digest, undefined, () => now);
@@ -387,10 +387,10 @@ test('a later explicit request relearns a forgotten or corrected memory while re
   consume('我喜歡咖啡', 50);
   memory.forget(memory.state.entries[0].id);
   consume('記住：我喜歡咖啡', 100);
-  consume('我喜歡咖啡', 200);
+  consume('我喜歡咖啡', 100);
   assert.deepEqual(texts(), []);
   memory = load();
-  consume('記住：我喜歡咖啡', 200);
+  consume('我喜歡咖啡', 200);
   assert.deepEqual(texts(), ['我喜歡咖啡']);
   now = 300;
   memory.edit(memory.state.entries[0].id, '我喜歡紅茶');

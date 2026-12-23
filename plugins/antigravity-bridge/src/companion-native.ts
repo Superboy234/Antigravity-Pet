@@ -32,7 +32,8 @@ interface NativeSource {
   prepareCreate?(binding: Binding, text: string): Promise<() => Promise<void>>;
   inputIds?(binding: Binding, trajectoryId: string, steps: number[]): Promise<Map<number, string>>;
 }
-type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number};
+/** The text is complete here, so that it can be compared with a sent message. Only its stored form is shortened. */
+type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number; inputAt?: number};
 type StoppedTurn = {inputStep: number; closedStep: number};
 type RecordedTurn = CompanionTurn & {inputStep: number; replyStep: number};
 type RecordedMessage = {
@@ -72,6 +73,7 @@ function companionNativeText(text: string, trigger?: CompanionTurn['trigger']) {
     ? text.slice(proactivePersonaReference.length) : text;
 }
 
+/** A turn stores at most TEXT_LIMIT characters of each public text. The cut never splits a surrogate pair. */
 function shorten(text: string) {
   if (text.length <= TEXT_LIMIT) return text;
   let end = TEXT_LIMIT - shortenedMarker.length;
@@ -237,7 +239,8 @@ export function localCompanionSource(rpc: RpcClient, projectId: string, transcri
     function checkSendState(state: string) {
       if (mode === 'send' && (state === 'working' || state === 'waiting')) throw Error('companion-turn-unresolved');
     }
-    const [beforeState, cloud] = await Promise.all([activityState(binding.cid), rpc.conversationCloud?.(binding.cid)]);
+    const [beforeState, cloud] = await Promise.all([activityState(binding.cid),
+      rpc.conversationCloud?.(binding.cid).catch(() => {throw Error('companion-native-state-unavailable');})]);
     if (cloud !== false) throw Error('companion-native-scope-mismatch');
     checkSendState(beforeState);
     // A live activity snapshot can describe a busy CID while its transcript is still incomplete.
@@ -418,6 +421,11 @@ export function nativeCompanionForManaged(data: string, rpc: RpcClient, env = pr
   return openNativeCompanion(snapshot, scope, source, persona, memoryRule, approval);
 }
 
+/** Until 0.3.36 the text of a request was stored only up to its first closing line. */
+function storedBeforeFirstClosingLine(text: string) {
+  return text.split(/\r?\n<\/USER_REQUEST>(?=\r?\n|$)/, 1)[0];
+}
+
 /** Only explicit user input and public planner replies enter the projection. */
 export function projectNativeTurns(raw: string, idle: boolean, storedReplies: ReadonlySet<number> = new Set(),
   failedTurns: FailedNativeTurn[] = [], stopped: StoppedTurn[] = []): ProjectedTurn[] {
@@ -426,15 +434,16 @@ export function projectNativeTurns(raw: string, idle: boolean, storedReplies: Re
   if (Buffer.byteLength(raw) > nativeHistoryLimit || !raw.endsWith('\n')) throw invalid();
   const turns: ProjectedTurn[] = [];
   // A retry can follow a fault. A planner row after a sealing system message has no provable owner.
-  let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number;
+  let current: {inputStep: number; inputAt?: number; text: string; replies: string[]; replyStep?: number; at?: number;
     fault?: boolean; sealed?: boolean; unfinished?: boolean} | undefined;
   function finish(closedStep?: number) {
     if (!current) return;
-    const {inputStep, text, replies, replyStep, at, fault, unfinished} = current;
+    const {inputStep, inputAt, text, replies, replyStep, at, fault, unfinished} = current;
     if (unfinished) throw invalid();
     // A turn that was already published must stay in the projection if a fault follows its reply.
     if (replyStep !== undefined && at !== undefined && (!fault || storedReplies.has(replyStep))) {
-      turns.push({inputStep, text, replyStep, reply:shorten(replies.join('\n\n')), at});
+      turns.push({inputStep, text, replyStep, reply:shorten(replies.join('\n\n')), at,
+        ...(inputAt === undefined ? {} : {inputAt})});
     } else if (closedStep !== undefined) stopped.push({inputStep, closedStep});
     current = undefined;
   }
@@ -463,9 +472,11 @@ export function projectNativeTurns(raw: string, idle: boolean, storedReplies: Re
     if (row.type === 'USER_INPUT' || row.type === 'USER_MESSAGE') {
       finish(index);
       if (row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' || typeof row.content !== 'string') throw invalid();
-      const match = /^<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content);
-      if (!match || !match[1].trim()) throw invalid();
-      current = {inputStep: index, text: shorten(match[1]), replies: []};
+      // The request ends at its last closing line, since the user's own text can repeat that line.
+      const text = /^<USER_REQUEST>\r?\n([\s\S]*)\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content)?.[1].replace(/\r$/, '');
+      if (!text?.trim()) throw invalid();
+      const inputAt = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN;
+      current = {inputStep: index, text, replies: [], ...(isIndex(inputAt) ? {inputAt} : {})};
     } else if (row.type === 'PLANNER_RESPONSE' && current) {
       if (row.source !== 'MODEL' || current.sealed || current.unfinished) throw invalid();
       if (row.status !== 'DONE') {
@@ -623,9 +634,10 @@ export class NativeCompanion {
         throw Error('companion-native-store-invalid');
       }
       const notDispatched = 'firstMessageNotDispatched' in row ? row.firstMessageNotDispatched : undefined;
-      if (notDispatched !== undefined && (notDispatched !== true || !row.candidateNativeCid ||
-          !created[row.conversationId] || message !== undefined || projected ||
-          !(row.phase === 'intent' && row.status === 'unknown' || row.phase === 'finished' && row.status === 'failed'))) {
+      if (notDispatched !== undefined && (notDispatched !== true || message !== undefined || projected ||
+          row.candidateNativeCid && !created[row.conversationId] ||
+          !(row.candidateNativeCid && row.phase === 'intent' && row.status === 'unknown' ||
+            row.phase === 'finished' && row.status === 'failed'))) {
         throw Error('companion-native-store-invalid');
       }
       if (row.phase === 'finished' && !notDispatched && failureStep === undefined) {
@@ -727,7 +739,8 @@ export class NativeCompanion {
     if (previous.some((turn, index) => {
       const match = fresh[index];
       return !match || match.inputStep !== turn.inputStep || match.replyStep !== turn.replyStep ||
-        match.at !== turn.at || companionNativeText(match.text,turn.trigger) !== turn.text || match.reply !== turn.reply;
+        match.at !== turn.at || match.reply !== turn.reply || shorten(companionNativeText(match.text,turn.trigger)) !== turn.text &&
+          !(turn.trigger === 'native' && storedBeforeFirstClosingLine(match.text) === turn.text);
     })) throw Error('companion-native-history-changed');
     const incoming = fresh.slice(previous.length);
     const operation = this.pending(binding.id);
@@ -772,7 +785,7 @@ export class NativeCompanion {
     for (const turn of incoming) {
       const confirmed = operation && turn === matched;
       const personaRevision = confirmed ? message?.personaRevision : undefined;
-      previous.push({...turn, text:confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text,
+      previous.push({...turn, text:shorten(confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text),
         id: confirmed ? operation.turnId : randomUUID(), sequence: ++next.revision,
         trigger: confirmed ? message?.trigger ?? 'text' : 'native',
         ...(personaRevision === undefined ? {} : {personaRevision})});
@@ -823,8 +836,9 @@ export class NativeCompanion {
       return;
     }
     let created = this.state.created;
-    if (!operation.firstMessageNotDispatched) {
-      if (!candidateNativeCid || !reservedTitle || created?.[conversationId]) return;
+    // An existing conversation sends only after its message record is stored, so its intent alone was never dispatched.
+    if (candidateNativeCid && !operation.firstMessageNotDispatched) {
+      if (!reservedTitle || created?.[conversationId]) return;
       const binding = {id:conversationId, cid:candidateNativeCid, title:reservedTitle};
       // Inspect requires a local native summary and a route in the bound project.
       try {await this.source.inspect(binding, true);}

@@ -65,8 +65,8 @@ export interface SettingsBridgeHost {
 }
 
 export interface SettingsBridgeHandle {
-  /** dispose also unmounts the injected pane; a plain stop keeps it so a hot reload preserves the open tab. */
-  stop(options?: { dispose?: boolean }): Promise<void>;
+  /** `removePane` also takes the settings tab out of Antigravity, for a host that will not come back. A plain stop keeps it for a hot reload. */
+  stop(options?: { removePane?: boolean }): Promise<void>;
   reinjectAll(): Promise<void>;
 }
 
@@ -163,7 +163,7 @@ const HOST_FINGERPRINT_EXPR = `(() => {
   }
 })()`;
 
-const DISPOSE_PANE_EXPR = `(() => {
+export const DISPOSE_PANE_EXPR = `(() => {
   window.__gpSettingsPending = null;
   try {
     window.__gpSettingsCleanup?.();
@@ -851,6 +851,7 @@ export function startSettingsBridge(
         return;
       }
       if (
+        !stopped &&
         msg.method === 'Runtime.bindingCalled' &&
         msg.params &&
         msg.params.name === BRIDGE_BINDING_NAME &&
@@ -960,18 +961,18 @@ export function startSettingsBridge(
     }
   }
 
-  function stop(options?: { dispose?: boolean }): Promise<void> {
-    stopPromise ??= shutDown(Boolean(options?.dispose));
+  function stop(options?: { removePane?: boolean }): Promise<void> {
+    stopPromise ??= shutDown(Boolean(options?.removePane));
     return stopPromise;
   }
 
-  async function shutDown(disposePane: boolean): Promise<void> {
+  async function shutDown(removePane: boolean): Promise<void> {
     closing = true;
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    const disposals = disposePane ? [...sessions.values()].map((session) => session.dispose()) : [];
+    const disposals = removePane ? [...sessions.values()].map((session) => session.dispose()) : [];
     if (disposals.length > 0) {
       let cap: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([

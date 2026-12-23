@@ -4,7 +4,7 @@ import math
 import time
 import uuid
 
-from common import atomic, data, parse
+from common import atomic, data, parse, read
 from navigate import navigation_result
 
 RECEIPT_RETENTION_SECONDS = 7 * 86400
@@ -17,6 +17,13 @@ class ReceiptPending(OSError):
     def __init__(self, claim, cid, result):
         super().__init__('receipt-pending')
         self.settlement = claim, cid, result
+
+
+# claim_next() runs on the broker's UI thread, so one poll does bounded work:
+# how many newer requests are compared with a pending one, and how many
+# superseded requests are answered before the next poll continues.
+COALESCE_LOOKAHEAD = 64
+COALESCE_BATCH = 16
 
 
 def prune_receipts(now=None):
@@ -82,6 +89,28 @@ def finish(claim, cid, result):
     claim.unlink(missing_ok=True)
 
 
+def checked(req, rid, now):
+    """Target of a well-formed request, and whether it is recent enough to dispatch."""
+    cid = target(req, rid)
+    at = req.get('at')
+    if type(at) not in (int, float) or not math.isfinite(at) or at > now + 5:
+        raise ValueError('invalid-request')
+    return cid, now - at <= REQUEST_LIFETIME_SECONDS
+
+
+def pending_target(file, now):
+    """(target,) of an inbox request that would be dispatched as it stands, else None."""
+    if not request_id(file.stem) or file.is_symlink():
+        return None
+    if (data() / 'results' / file.name).exists() or (data() / 'in-flight' / file.name).exists():
+        return None
+    try:
+        cid, fresh = checked(read(file, None), file.stem, now)
+    except (ValueError, OverflowError):
+        return None
+    return (cid,) if fresh else None
+
+
 def recover_claims(report=None):
     failure = None
     for claim in (data() / 'in-flight').glob('*.json'):
@@ -123,13 +152,25 @@ def read_claim(claim):
 
 def reject(claim, cid, code, report):
     result = navigation_result('failed', code)
+    pending = None
     try:
         finish(claim, cid, result)
     except OSError as error:
-        raise ReceiptPending(claim, cid, result) from error
-    finally:
-        if report:
-            report(result)
+        # Nothing revisits in-flight before the next broker start. Hand the
+        # request back so that a later poll records it. The caller retries one
+        # that cannot go back, or whose receipt only lacks its summary.
+        try:
+            if (data() / 'results' / claim.name).exists():
+                raise error
+            claim.rename(data() / 'inbox' / claim.name)
+        except OSError:
+            pending = ReceiptPending(claim, cid, result)
+            pending.__cause__ = error
+    # A handed back request is reported by the poll that saves its receipt.
+    if report and (pending or (data() / 'results' / claim.name).exists()):
+        report(result)
+    if pending:
+        raise pending
 
 
 def claim_next(now=None, report=None):
@@ -141,7 +182,16 @@ def claim_next(now=None, report=None):
             candidates.append((file.stat().st_mtime_ns, file))
         except FileNotFoundError:
             continue
-    for _, file in sorted(candidates):
+    pending = [file for _, file in sorted(candidates)]
+    targets = {}
+    superseded = 0
+
+    def pending_at(position):
+        if position not in targets:
+            targets[position] = pending_target(pending[position], now)
+        return targets[position]
+
+    for position, file in enumerate(pending):
         if not request_id(file.stem) or file.is_symlink() or (data() / 'results' / file.name).exists():
             file.unlink(missing_ok=True)
             continue
@@ -149,6 +199,19 @@ def claim_next(now=None, report=None):
         claim.parent.mkdir(parents=True, exist_ok=True)
         if claim.exists():
             file.unlink(missing_ok=True)
+            continue
+        # Only the newest pending request for a target is dispatched, in its
+        # own place in the queue. An older duplicate is answered right here.
+        newer = range(position + 1, min(position + 1 + COALESCE_LOOKAHEAD, len(pending)))
+        wanted = pending_at(position) if newer else None
+        if wanted is not None and any(pending_at(other) == wanted for other in newer):
+            try:
+                finish(file, wanted[0], navigation_result('failed', 'superseded'))
+            except OSError:
+                return None
+            superseded += 1
+            if superseded >= COALESCE_BATCH:
+                return None
             continue
         try:
             file.rename(claim)
@@ -159,13 +222,10 @@ def claim_next(now=None, report=None):
         except OSError:
             return reject(claim, None, 'request-unreadable', report)
         try:
-            cid = target(req, claim.stem)
-            at = req.get('at')
-            if type(at) not in (int, float) or not math.isfinite(at) or at > now + 5:
-                raise ValueError('invalid-request')
+            cid, fresh = checked(req, claim.stem, now)
         except (ValueError, OverflowError):
             return reject(claim, None, 'invalid-request', report)
-        if now - at > REQUEST_LIFETIME_SECONDS:
+        if not fresh:
             return reject(claim, cid, 'request-expired', report)
         return claim, cid
     return None

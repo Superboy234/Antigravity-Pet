@@ -116,14 +116,14 @@ test('a dismissed activity returns for a new turn, wait, error or result but not
 test('an idle action that cannot play is refused quietly, an undeclared one still throws',()=>{
  const spec={frames:[0],fps:1,loop:false,durationMs:1000};
  const scheduler=new ActionScheduler({actions:{idle:spec,wave:spec},fallback:'idle'} as any);
- assert.equal(scheduler.playIdleAction('wave',0),true);
+ assert.equal(scheduler.requestAction('wave',0).played,true);
  const {instance}=scheduler.current!;
- assert.equal(scheduler.playIdleAction('wave',500),false);assert.equal(scheduler.current!.instance,instance);
+ assert.equal(scheduler.requestAction('wave',500).played,false);assert.equal(scheduler.current!.instance,instance);
  assert.throws(()=>scheduler.playAction('wave',500),/播放中/);
  scheduler.setActivity('waiting');
- assert.equal(scheduler.playIdleAction('wave',2000),false);assert.equal(scheduler.current,undefined);
+ assert.equal(scheduler.requestAction('wave',2000).played,false);assert.equal(scheduler.current,undefined);
  assert.throws(()=>scheduler.playAction('wave',2000),/待處理/);
- for(const id of ['nope','toString'])assert.throws(()=>scheduler.playIdleAction(id,2000),/未宣告/);
+ for(const id of ['nope','toString'])assert.throws(()=>scheduler.requestAction(id,2000),/未宣告/);
 });
 
 test('per-conversation maps shrink with the conversations',()=>{

@@ -756,6 +756,11 @@ test('startSettingsBridge verifies host fingerprint, injects UI, dispatches bind
       recorded['agy-page'].filter((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument').length,
       2
     );
+
+    // A host that ends for good takes its tab out of the page before it disconnects
+    await handle.stop({ removePane: true });
+    assert.ok(String(recorded['agy-page'].at(-1)?.params?.expression).includes('window.__gpSettingsCleanup?.()'));
+    await waitForCondition(() => closedPages.has('agy-page'));
   } finally {
     await handle.stop();
     for (const sock of sockets.values()) {
@@ -930,14 +935,14 @@ test('a navigated main frame must pass the host probe again before its calls are
   });
 });
 
-test('stop({dispose:true}) unmounts the pane within its cap even if the page never replies; plain stop leaves it', async () => {
+test('stop({removePane:true}) unmounts the pane within its cap even if the page never replies; plain stop leaves it', async () => {
   const isDispose = (m: FakeCall) => m.method === 'Runtime.evaluate' && /^\(\(\) => \{\s*window\.__gpSettingsPending = null/.test(String(m.params?.expression));
   await withFakePage({}, async ({ handle, calls, control }) => {
     await waitForCondition(() => calls.some((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument'));
     await settle(50);
     control.silent = true;
     const startedAt = Date.now();
-    const first = handle.stop({ dispose: true });
+    const first = handle.stop({ removePane: true });
     await Promise.all([first, handle.stop()]);
     assert.ok(Date.now() - startedAt < 450, 'must finish inside the 500 ms forced host exit');
     await waitForCondition(() => calls.some(isDispose));

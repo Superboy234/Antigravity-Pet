@@ -82,7 +82,7 @@ export class ContextStore {
  private entries=new Map<string,Stored>();
  constructor(private rpc:RpcClient,private prepareImage?:(file:string,extension:string)=>Promise<ImageBytes>,
   private prepareVideo?:(bytes:Buffer,extension:string)=>Promise<VideoBytes>){}
- private add(owner:string,kind:ContextItem['kind'],label:string,payload:{scope?:Stored['scope'];media?:Attachment;disabled?:boolean;category?:ContextItem['category'];promptArguments?:ContextItem['promptArguments'];browserCid?:string;query?:CandidateQuery;extension?:string;transfer?:'drop'|'paste'},candidate=false,signal?:AbortSignal):ContextItem{
+ private add(owner:string,kind:ContextItem['kind'],label:string,payload:{scope?:Stored['scope'];media?:Attachment;disabled?:boolean;category?:ContextItem['category'];promptArguments?:ContextItem['promptArguments'];browserCid?:string;query?:CandidateQuery;extension?:string;transfer?:'drop'|'paste'},candidate:Set<string>|false=false,signal?:AbortSignal):ContextItem{
   requireOpen(signal);
   const {scope,media,disabled,category,promptArguments,browserCid,query,extension,transfer}=payload;
   const item={id:randomUUID(),kind,label:label.slice(0,240),...(disabled?{disabled:true}:{}),...(category?{category}:{}),...(promptArguments?{promptArguments}:{})};
@@ -94,18 +94,24 @@ export class ContextStore {
   let bufferedBytes=0;
   this.prune(now);
   for(const entry of this.entries.values()){
-   if(candidateKey&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;if(target)entry.scope=scope;return entry.item;}
+   if(candidate&&entry.owner===owner&&entry.candidateKey===candidateKey){
+    // Rechecks repeat the search that last found the item.
+    entry.at=now;entry.query=query;if(target)entry.scope=scope;
+    candidate.add(entry.item.id);return entry.item;
+   }
    if(media&&entry.media)bufferedBytes+=sizeOf(entry.media);
   }
   if(media&&bufferedBytes+sizeOf(media)>64*MIB)throw Error('media-buffer-limit');
-  if(this.entries.size>=1000)this.evictCandidate(owner);
-  this.entries.set(item.id,{owner,at:now,item,scope,media,candidateKey,browserCid,query,extension,transfer});return item;
+  if(this.entries.size>=1000)this.evictCandidate(owner,candidate||undefined);
+  this.entries.set(item.id,{owner,at:now,item,scope,media,candidateKey,browserCid,query,extension,transfer});
+  if(candidate)candidate.add(item.id);
+  return item;
  }
- /** Search results are replaceable; media, folders and configured prompts are not. */
- private evictCandidate(owner:string){
+ /** Search results are replaceable, except those the current lookup returns; media, folders and configured prompts are not. */
+ private evictCandidate(owner:string,offered?:ReadonlySet<string>){
   let victim:[string,Stored]|undefined;
   for(const row of this.entries){
-   if(!row[1].candidateKey)continue;
+   if(!row[1].candidateKey||offered?.has(row[0]))continue;
    const own=row[1].owner===owner,victimOwn=victim?.[1].owner===owner;
    // Reused candidates refresh their time in place, so Map order is not age.
    if(!victim||own&&!victimOwn||own===victimOwn&&row[1].at<victim[1].at)victim=row;
@@ -148,6 +154,7 @@ export class ContextStore {
   const workspaceUris=route?.workspaceUris??(projectId?(await localProject(this.rpc,projectId)).workspaceUris:[]);
   const verified=(proof:string|undefined)=>proof!==undefined&&options.verifiedOperations?.has(proof)===true;
   let extra:ContextItem[]=[];
+  const offered=new Set<string>();
   if(['operation','browser','mention'].includes(q.kind)){
    const config=q.kind==='mention'?undefined:await cascadeConfig(this.rpc,projectId);
    const browserEnabled=q.kind!=='mention'&&options.browserEnabled===true&&options.verifiedOperations?.has(BROWSER_PROOF)===true
@@ -160,30 +167,31 @@ export class ContextStore {
    const items=allowed.map(({kind,label,...payload})=>this.add(owner,kind,label,{...payload,
     ...(options.desktop231?{query:{...q,projectId}}:{}),
     ...(browserEnabled&&isSystemSlash(payload.scope?.slashCommand?.info?.type)&&payload.scope?.slashCommand.info.name==='browser'?{browserCid:q.cid}:{}),
-   },true,options.signal));
+   },offered,options.signal));
    extra=[...new Map(items.map(item=>[item.id,item])).values()];
    if(q.kind!=='mention'||!mentionQuery.trim()||/^(rules|conversation):/i.test(mentionQuery)||
       (options.desktop230||options.desktop231)&&!verified('context.mention.file')&&!verified('context.mention.folder'))return extra;
   }
   // SearchFiles returns the exact native PathScopeItem, including directory
   // identity. A file reference never modifies selected project membership.
-  const found=new Map<string,any>();
   const searches=await Promise.allSettled(workspaceUris.map(workspaceUri=>this.rpc.call('SearchFiles',{query:mentionQuery,workspaceUri,includeDirectories:true,maxResults:30,...(q.cid?{conversationId:q.cid}:{})})));
-  for(const response of searches){
-   if(response.status!=='fulfilled'||!Array.isArray(response.value?.results))continue;
-   for(const row of response.value.results){
-    const [uri]=localWorkspaceUris([row?.absoluteUri]);
-    if(uri&&!found.has(uri)&&(!(options.desktop230||options.desktop231)||workspaceContains(uri,workspaceUris)))found.set(uri,row);
-   }
-  }
-  for(const [uri,row] of [...found].slice(0,30)){
+  const folders=searches.map(response=>response.status==='fulfilled'&&Array.isArray(response.value?.results)?response.value.results as any[]:[]);
+  const seen=new Set<string>();
+  let remaining=30;
+  // Every folder may fill the list on its own, so take their rows in turn.
+  for(let index=0;remaining&&folders.some(rows=>index<rows.length);index++)for(const rows of folders){
+   const row=rows[index];
+   const [uri]=localWorkspaceUris([row?.absoluteUri]);
+   if(!remaining||!uri||seen.has(uri)||(options.desktop230||options.desktop231)&&!workspaceContains(uri,workspaceUris))continue;
+   seen.add(uri);
    const directory=Number(row.numFiles)>1||uri.endsWith('/');
    if((options.desktop230||options.desktop231)&&!verified(directory?'context.mention.folder':'context.mention.file'))continue;
    if(q.kind==='folder'&&!directory||q.kind==='file'&&directory)continue;
    let name:string;
    try{name=path.basename(decodeURIComponent(new URL(uri).pathname));}catch{continue;}
    extra.push(this.add(owner,q.kind,name||uri,{scope:{[directory?'directory':'file']:row},
-    ...(options.desktop231?{query:{...q,projectId}}:{})},true,options.signal));
+    ...(options.desktop231?{query:{...q,projectId}}:{})},offered,options.signal));
+   remaining--;
   }
   return extra;
  }
@@ -274,7 +282,11 @@ export class ContextStore {
   if(VIDEO_ATTACHMENT_TYPES.has(extension)){
    if(!this.prepareVideo)throw Error('video-attachment-unavailable');
    const video=await this.prepareVideo(bytes,extension);
-   return this.add(owner,'file',name,{media:{...video,displayName,description:name,mediaId},extension,transfer},false,signal);
+   // A sub-second clip comes back padded as WebM. Gate and name the entry by what will be sent.
+   const [sent]=[...VIDEO_ATTACHMENT_TYPES].find(([,mime])=>mime===video.mimeType)??[];
+   if(!sent||!fileExtensions.includes(sent))throw Error('media-type-unverified');
+   const videoName=sent===extension?displayName:artifactDisplayName(path.parse(name).name+'.'+sent);
+   return this.add(owner,'file',name,{media:{...video,displayName:videoName,description:name,mediaId},extension:sent,transfer},false,signal);
   }
   return this.add(owner,'file',name,{media:{mimeType,inlineData:bytes.toString('base64'),displayName,mediaId,
    ...(NEW_ATTACHMENT_FORMATS.has(extension)?{description:name}:{})},extension,transfer},false,signal);

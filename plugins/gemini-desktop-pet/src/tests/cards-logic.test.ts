@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {activitySignature,expandTarget,listVisibleActivities,newWheelGesture,pruneDismissed,replyTarget,stepWheel,withDraft,type ActivityLike} from '../card-logic';
+import {activitySignature,cardStack,dismissedAfter,frontActivity,listVisibleActivities,newWheelGesture,stepWheel,type ActivityLike} from '../card-logic';
 
 const act=(cid:string,extra:Partial<ActivityLike>={}):ActivityLike=>({cid,status:'working',...extra});
 
@@ -8,9 +8,9 @@ test('a dismissal hides an activity only until main stops listing it',()=>{
   const used=act('a',{status:'thinking',tool:'已執行命令',caption:'工具：run_command'});
   const other=act('b');
   let dismissed:Record<string,string>={a:activitySignature(used)};
-  assert.equal(pruneDismissed(dismissed,[used,other]),dismissed);
+  assert.equal(dismissedAfter(dismissed,[used,other]),dismissed);
   assert.deepEqual(listVisibleActivities([used,other],dismissed),[other]);
-  dismissed=pruneDismissed(dismissed,[other]);
+  dismissed=dismissedAfter(dismissed,[other]);
   assert.deepEqual(dismissed,{});
   assert.deepEqual(listVisibleActivities([used,other],dismissed),[used,other]);
 });
@@ -20,27 +20,19 @@ test('questions sort first and bypass dismissal',()=>{
   assert.deepEqual(listVisibleActivities([act('a'),asked],{b:activitySignature(asked)}).map(x=>x.cid),['b','a']);
 });
 
-test('a reply keeps its target unless it is gone or any question is pending',()=>{
+test('a reply keeps its card in front unless it is gone or any question is pending',()=>{
   const a=act('a'),b=act('b');
-  assert.equal(replyTarget([b,a],'a'),a);
-  assert.equal(replyTarget([b],'a'),undefined);
-  assert.equal(replyTarget([b],null),undefined);
+  assert.equal(frontActivity([b,a],'a'),a);
+  assert.equal(frontActivity([b],'a'),b);
+  assert.equal(frontActivity([b,a],null),b);
   const asked=[act('b',{question:{id:'q'}}),a];
-  assert.equal(replyTarget(asked,'a'),undefined);
-  assert.equal(replyTarget(asked,'a',true),a);
-});
-
-test('drafts are kept per conversation and empty drafts are dropped',()=>{
-  const drafts=withDraft(withDraft({},'a','one'),'b','two');
-  assert.deepEqual(drafts,{a:'one',b:'two'});
-  assert.deepEqual(withDraft(drafts,'a',''),{b:'two'});
-  assert.equal(withDraft(drafts,'c',''),drafts);
+  assert.equal(frontActivity(asked,'a'),asked[0]);
 });
 
 test('expanding prefers activities and falls back to notices',()=>{
-  assert.equal(expandTarget(2,3),'activities');
-  assert.equal(expandTarget(1,3),'notices');
-  assert.equal(expandTarget(1,0),undefined);
+  assert.equal(cardStack([act('a'),act('b')],[],3).expand,'stack');
+  assert.equal(cardStack([act('a')],[],3).expand,'notifications');
+  assert.equal(cardStack([act('a')],[],0).expand,'none');
 });
 
 test('wheel gesture expands and collapses at the threshold within its window',()=>{

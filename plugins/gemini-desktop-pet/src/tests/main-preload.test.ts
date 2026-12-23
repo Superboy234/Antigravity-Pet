@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import Module from 'node:module';
 import test,{after} from 'node:test';
+import {transferPlan} from '../file-transfer';
 
 const listeners=new Map<string,(event:any)=>unknown>(),invoked:any[][]=[];
 class Element {closest(){return this;}}
@@ -22,9 +23,9 @@ require('../preload');
 after(()=>{(Module as any)._load=load;for(const name of Object.keys(page))delete (globalThis as any)[name];});
 
 const picture={name:'image.png',type:'image/png',size:3,arrayBuffer:async()=>new ArrayBuffer(3)};
-async function paste(files:unknown[],text:string,capacity:unknown){
+async function paste(files:unknown[],text:string,slots:number|{slots:number;code?:string}){
  const reports:any[]=[];invoked.length=0;
- const stop=pet.onFileTransfer(()=>capacity,(value:unknown)=>reports.push(value));
+ const stop=pet.onFileTransfer((source:any,hasText:boolean)=>transferPlan({source,hasText,slots}),(value:unknown)=>reports.push(value));
  const event=new ClipboardEvent({files,getData:()=>text});
  await listeners.get('paste')!(event);stop();
  return {prevented:event.prevented,reports,transfers:invoked.filter(call=>call[1]==='attach-transfer').length};
@@ -45,6 +46,26 @@ test('no room is explained when the page gives a reason and stays silent for a p
  assert.deepEqual((await paste([picture],'',0)).reports,[]);
  assert.deepEqual((await paste([picture],'',{slots:0,code:'media-limit'})).reports,[{busy:false,items:[],code:'media-limit'}]);
  assert.equal((await paste([picture],'',{slots:1})).transfers,1);
+ // Text next to a picture is pasted as text, so there is nothing to explain.
+ assert.deepEqual(await paste([picture],'A1',{slots:0,code:'media-limit'}),{prevented:false,reports:[],transfers:0});
+ // Copied files bring their names as text and are still files.
+ assert.deepEqual((await paste([{...picture,localPath:'C:\\a.png'}],'C:\\a.png',{slots:0,code:'media-limit'})).reports,[{busy:false,items:[],code:'media-limit'}]);
+});
+
+test('a drop never opens in the window, and one with no room says why',async()=>{
+ const drop=async(name:string,slots:number|{slots:number;code?:string})=>{
+  const reports:any[]=[],stop=pet.onFileTransfer((source:any,hasText:boolean)=>transferPlan({source,hasText,slots}),(value:unknown)=>reports.push(value));
+  const dataTransfer={files:[picture],types:['Files'],getData:()=>'',dropEffect:''};
+  const event=Object.assign(new DragEvent(),{isTrusted:true,prevented:false,target:new Element(),dataTransfer,preventDefault(){this.prevented=true;}});
+  await listeners.get(name)!(event);stop();
+  return {prevented:event.prevented,reports,effect:dataTransfer.dropEffect};
+ };
+ const refused={slots:0,code:'media-limit'};
+ assert.deepEqual(await drop('drop',refused),{prevented:true,reports:[{busy:false,items:[],code:'media-limit'}],effect:''});
+ assert.deepEqual(await drop('drop',0),{prevented:true,reports:[],effect:''});
+ assert.equal((await drop('dragover',refused)).effect,'copy');
+ assert.equal((await drop('dragover',0)).effect,'none');
+ assert.equal((await drop('dragover',2)).effect,'copy');
 });
 
 test('the page cannot request an attachment by path',async()=>{

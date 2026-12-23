@@ -1,4 +1,4 @@
-import React,{memo,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
+import React,{memo,useCallback,useEffect,useLayoutEffect,useReducer,useRef,useState} from 'react';
 import {noticeDestination,noticeTitle,type Notice,type PetState} from './core';
 import {Icon} from './icons';
 
@@ -16,24 +16,49 @@ const SWIPE_EXIT_MS=220;
 
 const NO_SWIPE_SELECTOR='textarea,input,select,code,.activity-options,.activity-actions,.activity-dismiss-float,.cmd-copy-btn,.follow,.dismiss-notice,.notice-clear-all,.notice-collapse-btn,[data-no-swipe]';
 
+export interface SwipeState {
+  offset:number;
+  swiping:boolean;
+  exiting:boolean;
+}
+
+export type SwipeEvent=
+  |{type:'start'}
+  |{type:'move';offset:number}
+  |{type:'settle'}
+  |{type:'exit';width:number}
+  |{type:'dismissed'}
+  |{type:'target'};
+
+export const SWIPE_REST:SwipeState={offset:0,swiping:false,exiting:false};
+
+// Every change of the swipe state goes through here. `exit` hides the element
+// while it slides out, so each way out of a swipe has to lead back to rest.
+export function swipeTransition(state:SwipeState,event:SwipeEvent):SwipeState{
+  const next:SwipeState=event.type==='start'?{...state,swiping:true}
+    :event.type==='move'?{...state,offset:event.offset}
+    :event.type==='settle'?{...state,offset:0,swiping:false}
+    :event.type==='exit'?{offset:event.width+28,swiping:false,exiting:true}
+    :SWIPE_REST;
+  return next.offset===state.offset&&next.swiping===state.swiping&&next.exiting===state.exiting?state:next;
+}
+
 export interface SwipeDismissOptions {
   enabled:boolean;
   reduced?:boolean;
+  // Identity of the swiped element when one hook instance outlives it.
   resetKey?:string;
-  onDismiss:()=>void;
+  // A returned promise keeps the element hidden until it settles.
+  onDismiss:()=>void|PromiseLike<unknown>;
 }
 
 export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:SwipeDismissOptions){
-  const [offset,setOffset]=useState(0);
-  const [swiping,setSwiping]=useState(false);
-  const [exiting,setExiting]=useState(false);
+  const [{offset,swiping,exiting},dispatch]=useReducer(swipeTransition,SWIPE_REST);
   const [key,setKey]=useState(resetKey);
   // Reset during render: the next card must never be committed, measured or animated from the old exit offset.
   if(key!==resetKey){
     setKey(resetKey);
-    setOffset(0);
-    setSwiping(false);
-    setExiting(false);
+    dispatch({type:'target'});
   }
   const keyRef=useRef(resetKey);
   keyRef.current=resetKey;
@@ -51,19 +76,21 @@ export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:Swipe
     velocity:number;
   }|undefined>(undefined);
   const suppressClick=useRef(false);
-  const pendingExit=useRef<{timer:number;key?:string;dismiss:()=>void}|undefined>(undefined);
+  const pendingExit=useRef<{timer:number;key?:string;dismiss:SwipeDismissOptions['onDismiss']}|undefined>(undefined);
 
   const flushExit=useCallback(()=>{
     const pending=pendingExit.current;
     if(!pending)return;
     pendingExit.current=undefined;
     clearTimeout(pending.timer);
-    pending.dismiss();
-    // A shared slot must not stay invisible when main keeps listing its item; a row without a key would flash back.
-    if(pending.key!==undefined&&pending.key===keyRef.current){
-      setOffset(0);
-      setExiting(false);
-    }
+    const result=pending.dismiss() as PromiseLike<unknown>|undefined;
+    // Whatever main still lists after the dismissal must not stay invisible, unless another swipe has begun since.
+    const delivered=()=>{
+      if(pending.key===keyRef.current&&!pendingExit.current)dispatch({type:'dismissed'});
+    };
+    if(typeof result?.then==='function')void result.then(delivered,delivered);
+    // Without a key or a promise nothing tells when the row is gone, so it would flash back.
+    else if(pending.key!==undefined)delivered();
   },[]);
 
   // A committed swipe still dismisses its own item when the row unmounts during the exit.
@@ -76,9 +103,7 @@ export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:Swipe
   useEffect(()=>{
     if(!enabled){
       drag.current=undefined;
-      setSwiping(false);
-      setOffset(0);
-      setExiting(false);
+      dispatch({type:'target'});
     }
   },[enabled]);
 
@@ -90,27 +115,25 @@ export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:Swipe
       try{element.releasePointerCapture(pointerId);}catch{}
     }
     if(!current.active){
-      setSwiping(false);
+      dispatch({type:'settle'});
       return;
     }
     const dx=current.lastX-current.startX;
     const width=Math.max(120,current.width);
     const shouldDismiss=commit&&(dx>=width*SWIPE_RATIO||(dx>=SWIPE_FLICK_OFFSET_PX&&current.velocity>=SWIPE_FLICK_VELOCITY));
-    setSwiping(false);
     suppressClick.current=true;
     window.setTimeout(()=>{suppressClick.current=false;},0);
     if(shouldDismiss){
       if(reduced){
-        setOffset(0);
+        dispatch({type:'settle'});
         onDismissRef.current();
         return;
       }
       flushExit();
-      setExiting(true);
-      setOffset(width+28);
+      dispatch({type:'exit',width});
       pendingExit.current={key:keyRef.current,dismiss:onDismissRef.current,timer:window.setTimeout(flushExit,SWIPE_EXIT_MS)};
     }else{
-      setOffset(0);
+      dispatch({type:'settle'});
     }
   },[reduced,flushExit]);
 
@@ -143,7 +166,7 @@ export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:Swipe
         if(Math.abs(dx)<SWIPE_START_PX||Math.abs(dx)<=Math.abs(dy)*1.2)return;
         current.active=true;
         try{e.currentTarget.setPointerCapture(e.pointerId);}catch{}
-        setSwiping(true);
+        dispatch({type:'start'});
       }
       const now=e.timeStamp||performance.now();
       const dt=now-current.lastTime;
@@ -156,7 +179,7 @@ export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:Swipe
         current.lastX=e.clientX;
       }
       const visualOffset=dx>=0?dx:SWIPE_MAX_LEFT_OVERFLOW*Math.tanh(dx/SWIPE_MAX_LEFT_OVERFLOW);
-      setOffset(visualOffset);
+      dispatch({type:'move',offset:visualOffset});
     },
     onPointerUp:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,true),
     onPointerCancel:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,false),
@@ -190,7 +213,7 @@ interface NoticeRowProps {
   opening:boolean;
   busy:boolean;
   reduced:boolean;
-  onAction:(op:string,payload?:unknown)=>void;
+  onAction:(op:string,payload?:unknown)=>Promise<unknown>;
   onSyncGlass?:()=>void;
 }
 
@@ -273,9 +296,8 @@ export function NoticeList({
   const {notices}=state;
   const onErrorRef=useRef(onError);
   onErrorRef.current=onError;
-  const action=useCallback((op:string,p?:unknown)=>{
-    void window.pet.invoke(op,p).catch(error=>onErrorRef.current(error));
-  },[]);
+  const action=useCallback((op:string,p?:unknown):Promise<unknown>=>
+    window.pet.invoke(op,p).catch(error=>onErrorRef.current(error)),[]);
 
   if(!notices.length)return null;
   const ordered=notices.slice().reverse();

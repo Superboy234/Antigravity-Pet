@@ -1,4 +1,6 @@
 import {contextBridge,ipcRenderer,webUtils} from 'electron';
+// Types only: a sandboxed preload cannot load sibling modules at run time.
+import type {TransferPlan} from './file-transfer';
 const allowed=new Set(['state','layout','proximity','dragging','drag-cancel','outside','visibility']);
 // Sent before the first frame that uses them. A frame with an unknown revision was meant for another document.
 let shared:{revision:number;constants:object}|undefined;
@@ -7,10 +9,7 @@ function complete(frame:unknown,revision?:number){
  if(revision===undefined)return frame;
  return shared?.revision===revision?{...shared.constants,...frame as object}:undefined;
 }
-/** The page may explain why nothing fits; a plain number stays silent. */
-type Capacity=number|{slots:number;code?:string};
-const room=(value:Capacity)=>typeof value==='number'?{slots:value,code:undefined}:value;
-function onFileTransfer(capacity:(source:'drop'|'paste')=>Capacity,report:(value:unknown)=>void){
+function onFileTransfer(plan:(source:'drop'|'paste',hasText:boolean)=>TransferPlan,report:(value:unknown)=>void){
  let busy=false,disposed=false;
  const inComposer=(event:Event)=>event.target instanceof Element&&!!event.target.closest('.mini-input');
  const receive=async(event:ClipboardEvent|DragEvent)=>{
@@ -20,12 +19,14 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>Capacity,report:(value
   const data=event instanceof ClipboardEvent?event.clipboardData:event.dataTransfer;
   const files=Array.from(data?.files??[]);
   if(!files.length)return;
-  // Office copies a picture of the selection next to its text. The text is what was meant.
-  if(source==='paste'&&data?.getData('text/plain').trim()&&!files.some(file=>webUtils.getPathForFile(file)))return;
+  // Copied files may bring their own names as text. They are still files.
+  const text=!!data?.getData('text/plain').trim()&&!files.some(file=>webUtils.getPathForFile(file));
+  const planned=plan(source,text);
+  if(!planned.intercept){if(planned.code)report({busy:false,items:[],code:planned.code});return;}
   event.preventDefault();
   if(busy)return;
-  const available=room(capacity(source)),slots=Math.max(0,Math.min(5,available.slots));
-  if(!slots){if(available.code)report({busy:false,items:[],code:available.code});return;}
+  const slots=Math.max(0,Math.min(5,planned.slots));
+  if(!slots){if(planned.code)report({busy:false,items:[],code:planned.code});return;}
   busy=true;
   report({busy:true});
   const items=[];
@@ -52,7 +53,7 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>Capacity,report:(value
   if(event.isTrusted&&inComposer(event)&&event.dataTransfer?.types.includes('Files')){
    event.preventDefault();
    // A refusal with a reason still accepts the drop, so that receive() can show it.
-   const {slots,code}=room(capacity('drop'));
+   const {slots,code}=plan('drop',false);
    event.dataTransfer.dropEffect=slots>0||code?'copy':'none';
   }
  };

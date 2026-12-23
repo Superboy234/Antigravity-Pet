@@ -34,6 +34,8 @@ interface ChildStart {
  ok:boolean;
  pid:number|null;
  cancelled?:boolean;
+ /** Only for an updated build: it got ready and was then closed. */
+ quit?:boolean;
  code?:number|null;
  signal?:NodeJS.Signals|null;
 }
@@ -68,8 +70,8 @@ interface SettingsBridgeHost {
 }
 
 interface SettingsBridgeHandle {
- /** dispose also removes the settings pane from the IDE; a plain stop keeps it for the next bridge. */
- stop(options?:{dispose?:boolean}):Promise<void>;
+ /** removePane also takes the settings pane out of the IDE; a plain stop keeps it for the next bridge. */
+ stop(options?:{removePane?:boolean}):Promise<void>;
  reinjectAll():Promise<void>;
 }
 
@@ -92,8 +94,8 @@ interface SettingsBridgeModule {
  startSettingsBridge(host:SettingsBridgeHost):SettingsBridgeHandle;
 }
 
-/** A cold start on a busy machine is slow, and running out of time rolls back a healthy update. */
-const READY_TIMEOUT_MS=20000;
+/** A cold start on a busy machine is slow, and running out of time rolls back a healthy update. The settings tab waits 90 s for the whole update. */
+const UPDATE_READY_MS=45000;
 const SOURCE_DIR_CONFIRM_MS=60000;
 const root=path.resolve(__dirname,'..');
 const install=read<any>(path.join(DATA,'v2-install.json'),{});
@@ -230,10 +232,11 @@ function shuttingDown():boolean{
  return ending;
 }
 
+/** The host ends for good, so nobody is left to answer the settings tab: take it out of Antigravity too. */
 function closeBridge():Promise<void>|undefined{
  const active=bridgeHandle;
  bridgeHandle=undefined;
- if(active)bridgeClosing=active.stop({dispose:true}).catch(()=>{});
+ if(active)bridgeClosing=active.stop({removePane:true}).catch(()=>{});
  return bridgeClosing;
 }
 
@@ -298,7 +301,16 @@ async function retireChild(proc:ChildProcess|undefined):Promise<void>{
  await delay(250);
 }
 
-/** requireReady is for a freshly updated build: a process that is merely alive may be showing a startup error dialog. */
+/** The updated child got ready and quit again before it was seen: a person closed it, which says nothing against the new version. */
+function quitWhenReady(pid:number|undefined):boolean{
+ const runtime=read<any>(path.join(DATA,'runtime.json'),{});
+ return runtime?.pid===null&&runtime.stopped>=childStartedAt&&(runtime.stoppedPid===undefined||runtime.stoppedPid===pid)&&recordedExitCode(runtime)===0;
+}
+
+/**
+ * The pet writes runtime.json at the end of its start. requireReady is for a freshly updated build, where nothing less
+ * counts: a process that is merely alive may be showing a startup error dialog, and only this check triggers the rollback.
+ */
 async function spawnAndVerifyChild(requireReady=false):Promise<ChildStart>{
  if(shuttingDown())return {ok:false,pid:null,cancelled:true};
  const proc=spawnChild();
@@ -308,11 +320,12 @@ async function spawnAndVerifyChild(requireReady=false):Promise<ChildStart>{
  const onErr=()=>{spawnErr=true;};
  proc.once('exit',onExit);
  proc.once('error',onErr);
- const deadline=Date.now()+(requireReady?READY_TIMEOUT_MS:3000);
+ const deadline=Date.now()+(requireReady?UPDATE_READY_MS:3000);
  try{
   while(Date.now()<deadline){
    if(shuttingDown())return {ok:false,pid:null,cancelled:true};
    if(spawnErr)return {ok:false,pid:null,code:1};
+   if(requireReady&&quitWhenReady(proc.pid))return {ok:false,pid:null,quit:true};
    if(earlyExit)return {ok:false,pid:null,code:earlyExit.code,signal:earlyExit.signal};
    const elapsed=Date.now()-childStartedAt;
    if(elapsed>=1200&&proc.pid){
@@ -327,6 +340,7 @@ async function spawnAndVerifyChild(requireReady=false):Promise<ChildStart>{
    }
    await delay(80);
   }
+  if(shuttingDown())return {ok:false,pid:null,cancelled:true};
   if(!requireReady&&!earlyExit&&!spawnErr&&isChildAlive(proc)&&proc.pid){
    return {ok:true,pid:proc.pid};
   }
@@ -395,6 +409,7 @@ async function startOrReloadBridge():Promise<void>{
   try{await previous.stop();}catch{}
   if(ending)return;
  }
+ if(ending)return;
  const mod=loadModuleFresh<SettingsBridgeModule>('cdp-settings-bridge.js');
  if(!mod||typeof mod.startSettingsBridge!=='function')return;
  try{
@@ -440,7 +455,7 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
  restarting=true;
  // delay() does not hold the process, and stop() ends the monitor: without this a shutdown could end the host before a rollback.
  const holdProcess=setInterval(()=>{},1000);
- let changedFiles:string[]|undefined,restoredFiles:string[]|undefined;
+ let changedFiles:string[]|undefined,restoredFiles:string[]|undefined,userQuit=false;
  try{
   await retireChild(child);
   if(shuttingDown())return {ok:false,error:'桌寵主管正在關閉'};
@@ -468,6 +483,7 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   const updated=mode==='update'&&!!changedFiles?.length;
   const started=await respawnChild(updated);
   if(started.cancelled)return {ok:false,error:updated?'桌寵主管正在關閉；新版檔案已安裝，但尚未確認能正常啟動':'桌寵主管正在關閉'};
+  if(started.quit){userQuit=true;return {ok:false,error:'桌寵在更新完成後已結束'};}
   if(!started.ok){
    if(updated){
     rollingBack=true;
@@ -511,7 +527,9 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   installedStatus=undefined;
   clearInterval(holdProcess);
   rollingBack=false;
-  if(!ending&&!isChildAlive())void recoverChild();
+  // The delay lets the caller read its answer before the host leaves, as after any other quit.
+  if(userQuit){restarting=false;setTimeout(()=>stop(),400);}
+  else if(!ending&&!isChildAlive())void recoverChild();
   else{
    restarting=false;
    // The exit event was ignored while restarting.
@@ -617,11 +635,16 @@ const settingsHost:SettingsBridgeHost={
   if(!isChildAlive())return {ok:false,error:'桌寵目前未啟動，請先點擊「熱重啟桌寵」'};
   if(typeof op!=='string'||!op.trim())return {ok:false,error:'無效的指令名稱'};
   const id=randomUUID();
-  try{emit({id,op:op.trim(),payload:payload??{},at:Date.now()});}
+  // Known by name, so that a slow answer can be told apart from a request nobody took.
+  const requestPath=path.join(DATA,'inbox',`${id}.json`);
+  try{atomic(requestPath,{id,op:op.trim(),payload:payload??{},at:Date.now()});}
   catch(error){return {ok:false,error:`寫入指令失敗：${(error as Error).message}`};}
-  const outcome=await waitForResult(id,op==='export-diagnostics'?30000:4000);
+  const timeoutMs=op==='export-diagnostics'?30000:4000;
+  const outcome=await waitForResult(id,timeoutMs);
   if(outcome)return {ok:Boolean(outcome.ok),result:outcome.result,error:typeof outcome.error==='string'?outcome.error:undefined};
-  return {ok:false,error:'等待桌寵回應逾時（4 秒）'};
+  // The pet took the request and answers once the user is done with its save dialog, however long that takes.
+  if(op==='export-diagnostics'&&isChildAlive()&&!fs.existsSync(requestPath))return {ok:true};
+  return {ok:false,error:`等待桌寵回應逾時（${timeoutMs/1000} 秒）`};
  },
  async setSourceDir(sourceDir:string){
   const updater=getHotUpdater();

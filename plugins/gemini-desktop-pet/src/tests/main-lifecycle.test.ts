@@ -203,6 +203,15 @@ test('a dismissed waiting card stays away when a reconnect replays what it alrea
  await live(hook(42,'Stop',at+5,{fullyIdle:true}));
 });
 
+test('a dismissed running card stays away when its last event is replayed after the seen list rolled over',async()=>{
+ const shown=async()=>(await frame(card)).activities.some((a:any)=>a.cid===cid(43)),at=Date.now();
+ const start=hook(43,'PreInvocation',at,{turnStarted:true});
+ await live(start);await call(card,'dismiss-activity',{cid:cid(43)});assert.equal(await shown(),false);
+ await live(...Array.from({length:2100},(_,i)=>hook(44,'PostToolUse',at+1+i)));
+ status(false);status(true);reconcile([start]);assert.equal(await shown(),false);
+ await live(hook(43,'Stop',at+5,{fullyIdle:true}),hook(44,'Stop',at+3000,{fullyIdle:true}));
+});
+
 test('a partial character outline is replaced once, and a complete one is final',async()=>{
  const {id}=(await frame(overlay)).character;
  const report=async(width:number,complete?:boolean)=>{
@@ -218,7 +227,7 @@ test('a blocked idle action resolves without playing, an unknown one rejects',as
  await live(hook(41,'PostToolUse',Date.now(),{error:true}));
  const before=await frame(overlay),id=Object.keys(before.character.actions)[0];
  assert.equal(before.action,'error');
- assert.equal(await call(overlay,'action',{id}),undefined);
+ assert.equal((await call(overlay,'action',{id})).played,false);
  assert.equal((await frame(overlay)).actionInstance,0);
  await assert.rejects(call(overlay,'action',{id:'nope'}),/未宣告/);
  await call(card,'dismiss-activity',{cid:cid(41)});
@@ -242,10 +251,15 @@ test('a failed inline reply never reaches another composer and is not reported a
  sending.release();let result=await sending.result;
  assert.equal(result.ok,false);assert.ok(!result.fallbackMini);assert.match(result.error,/保留在卡片/);
  let shown=await frame(b);assert.equal(shown.miniTarget,cid(21));assert.equal(shown.miniDraft,undefined);
- // A hidden draft for the same conversation would swallow the text as well.
+ // Its own hidden composer takes the text next to the draft it already has.
  await call(b,'mini-close',{keepDraft:true});
  sending=failing(card,21);sending.release();result=await sending.result;
- assert.ok(!result.fallbackMini);assert.equal(b.visible,false);
+ assert.equal(result.fallbackMini,true);assert.equal(b.visible,true);
+ shown=await frame(b);assert.equal(shown.miniTarget,cid(21));assert.equal(shown.miniDraft,'reply for 21');
+ await call(b,'mini-close',{keepDraft:true});
+ // The composer takes the same words only once, so a repeat stays on the card.
+ sending=failing(card,21);sending.release();result=await sending.result;
+ assert.ok(!result.fallbackMini);assert.match(result.error,/保留在卡片/);assert.equal(b.visible,false);
  // Nothing in the way: a separate composer takes it, once it is really there.
  sending=failing(card,20);sending.release();
  await until(()=>minis().length===2);

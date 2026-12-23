@@ -53,7 +53,7 @@ const input=(tree:any)=>withClass(tree,'activity-reply-input');
 test('a swipe dismisses the swiped item once and frees the next card at once',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const log:string[]=[];
-  const props=(cid:string)=>({enabled:true,resetKey:cid,onDismiss:()=>log.push(cid)});
+  const props=(cid:string)=>({enabled:true,resetKey:cid,onDismiss:()=>{log.push(cid);}});
   const hook=mount(useSwipeDismiss,props('A'));
   swipe(()=>hook.flush().handlers);
   assert.equal(hook.flush().exiting,true);
@@ -160,7 +160,7 @@ test('an inline draft survives blur, reordering and a question, and is dropped o
   view.unmount();
 });
 
-test('an unknown send result is shown after the reply form closed, without another send',async()=>{
+test('an unknown send result is shown on its card after the reply form closed, without another send',async()=>{
   let resolve:(value:any)=>void=()=>{};
   reply=()=>new Promise(done=>{resolve=done;});
   const view=card(frame([item('A'),item('B')]));
@@ -172,8 +172,10 @@ test('an unknown send result is shown after the reply form closed, without anoth
   view.flush();
   resolve({ok:false,error:'傳送結果待確認'});
   await settle();
-  view.flush();
-  assert.deepEqual(view.errors,['傳送結果待確認']);
+  const alerts=walk(front(view.flush())).filter(n=>n.type?.name==='ReplyError').map(n=>n.props.text);
+  assert.deepEqual(alerts,['傳送結果待確認']);
+  assert.equal(input(view.flush()),undefined,'the form must stay closed');
+  assert.deepEqual(view.errors,[]);
   assert.equal(calls.filter(c=>c.op==='inline-reply').length,1);
   view.unmount();
 });
@@ -198,6 +200,19 @@ test('a confirmed send leaves a reply opened for another conversation alone',asy
   click(view.send(frame([item('A')])),'追問回覆');
   assert.equal(input(view.flush()).props.value,'','the sent draft must be gone');
   view.unmount();
+});
+
+test('a notice whose dismissal fails becomes visible again',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let settled:()=>void=()=>{};
+  const row=mount(useSwipeDismiss,{enabled:true,onDismiss:()=>new Promise<void>(done=>{settled=done;})});
+  swipe(()=>row.flush().handlers);
+  t.mock.timers.tick(300);
+  assert.equal(row.flush().exiting,true);
+  settled();
+  await settle();
+  assert.deepEqual([row.flush().exiting,row.flush().offset],[false,0]);
+  row.unmount();
 });
 
 test('notice rows receive value-equal props across cloned broadcasts',()=>{

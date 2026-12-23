@@ -1,6 +1,6 @@
 import {request} from './bridge';
 import {UUID} from './core';
-export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景');}
+export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景（'+r.code+'）');}
 
 // One 2.5 s sampling period plus delivery. Longer would hide notices after the user has already switched away.
 const observationLifetimeMs=3500;

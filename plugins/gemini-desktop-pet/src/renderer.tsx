@@ -6,9 +6,9 @@ import {PetArcControls,PetView,characterMask,type PetDockStatus} from './pet-vie
 import {CardView} from './card-view';
 import {MiniView,type TransferState} from './mini-view';
 import type {FileTransferSource} from './bridge';
+import type {TransferPlan} from './file-transfer';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
-import type {TransferRoom} from './panel-logic';
 import type {Character} from './core';
 import {silhouetteRows,unmeasuredMask,type CharacterMask} from './character-render';
 import {animationsHidden,IdleActionTimer,useErrorBanner} from './renderer-lifecycle';
@@ -19,7 +19,7 @@ declare global {
     pet:{
       invoke:(op:string,p?:any)=>Promise<any>;
       on:(name:string,cb:(p:any)=>void)=>()=>void;
-      onFileTransfer:(capacity:(source:FileTransferSource)=>TransferRoom,report:(value:TransferState)=>void)=>()=>void;
+      onFileTransfer:(plan:(source:FileTransferSource,hasText:boolean)=>TransferPlan,report:(value:TransferState)=>void)=>()=>void;
     };
   }
 }
@@ -123,7 +123,6 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   const area:Rect=d.area;
   const {toolbar}=d.placement;
   const toolbarSide=(d.placement as {toolbarSide?:'above'|'below'}|undefined)?.toolbarSide;
-  const count=data.activeCount??0;
   const menuOpen=Boolean(data.menuOpen??data.contextMenu);
   const notificationsOpen=Boolean(data.notificationsOpen??data.noticeExpanded);
   const compactBar=Boolean(data.state.settings.mini??data.compactBar);
@@ -350,7 +349,8 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   useEffect(()=>idleActions.update({
     enabled:Boolean(data.state.settings.idleActions)&&!reduced,
     seconds:data.state.settings.idleFrequency,
-    active:count,
+    active:data.activeCount??0,
+    blocked:Boolean(data.actionBlocked),
     visible:Boolean(data.state.settings.visible),
     character:data.character,
   }));

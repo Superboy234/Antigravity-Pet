@@ -90,7 +90,8 @@ export class BridgeService {
   return [...ATTACHMENT_TYPES.keys()].filter(extension=>{
    if(IMAGE_ATTACHMENT_TYPES.has(extension)&&!images)return false;
    if(VIDEO_ATTACHMENT_TYPES.has(extension)&&this.platform?.videosAvailable?.()!==true)return false;
-   if(this.desktopScopedProfile)return this.verified.has('context.file.'+extension);
+   // Scoped proofs name the JPEG format "jpg"; a .jpeg file is the same format.
+   if(this.desktopScopedProfile)return this.verified.has('context.file.'+(extension==='jpeg'?'jpg':extension));
    if(extension==='txt')return true;
    const format=extension==='jpg'?'jpeg':extension;
    return this.appHash===DESKTOP_229_HASH&&(this.verified.has('context.file.'+format)||this.validation&&!NEW_ATTACHMENT_FORMATS.has(format));

@@ -82,6 +82,7 @@ class BrokerLoop(unittest.TestCase):
         self.spin(lambda: self.result(rid))
         self.idle(widget)
         self.assertEqual(len(self.calls), 1)
+        self.assertFalse(widget.isVisible())
 
     def test_fallback_timer_claims_without_a_notification(self):
         widget = self.broker()
@@ -100,11 +101,14 @@ class BrokerLoop(unittest.TestCase):
                 with patch('broker.finish', side_effect=PermissionError()):
                     self.spin(lambda: widget.settling)
                     widget.tick()
+                    self.assertFalse(widget.isVisible())
                 self.assertIsNone(self.result(rid))
                 self.spin(lambda: self.result(rid) and not widget.settling)
                 widget.notice.report.assert_called_once_with(self.answer['error'])
                 self.assertEqual(self.result(rid)['status'], status)
                 self.assertEqual(len(self.calls), 1)
+                self.assertTrue(widget.isVisible())
+                widget.hide()
                 self.stop(widget)
 
     def test_expired_request_is_reported_and_its_receipt_retried(self):
@@ -157,7 +161,8 @@ class BrokerLoop(unittest.TestCase):
             widget.tick()
             leave.assert_called_once_with(0)
             self.assertTrue(widget.shutdown())
-        self.assertTrue((data() / 'in-flight' / (rid + '.json')).exists())
+        # The unsaved rejection was handed back, so the next broker records it.
+        self.assertTrue((data() / 'inbox' / (rid + '.json')).exists())
         self.assertEqual(self.calls, [])
 
     def test_shutdown_leaves_a_stuck_navigation_for_recovery(self):
@@ -235,6 +240,14 @@ class BrokerLoop(unittest.TestCase):
         self.assertEqual(app.exec(), 0)
         guard.stop()
         self.assertTrue(parent.gone())
+        # A launcher that is already gone at startup ends the event loop as well.
+        with patch('ctypes.get_last_error', return_value=87):
+            absent = Parent(app, 0xFFFFFFFC)
+        self.assertTrue(absent.gone())
+        absent.watch()
+        guard.start(8000)
+        self.assertEqual(app.exec(), 0)
+        guard.stop()
 
 
 if __name__ == '__main__':

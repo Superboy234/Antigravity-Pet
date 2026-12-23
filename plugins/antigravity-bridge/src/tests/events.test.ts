@@ -1,6 +1,7 @@
 import {createTestDirectory} from './scratch';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {EventHub,hookEvent,spool,publicAnswerFromLog,publicTurnFromLog} from '../events';
+import {pruneTemporary} from '../storage';
 import fs from 'node:fs';import path from 'node:path';
 const cid='00000000-0000-4000-8000-000000000003';
 test('Stop includes available public answer, and late public flush does not create another completion',()=>{
@@ -71,12 +72,52 @@ test('large hook backlogs drain without a filesystem watcher or retrying invalid
  try{hub.start();watch.mock.restore();const deadline=Date.now()+3000;while(fs.readdirSync(dir).some(n=>/^event-/.test(n))){if(Date.now()>deadline)throw Error('backlog-not-drained');await new Promise(r=>setTimeout(r,10));}assert.equal(accepted.size,450);assert.equal(fs.existsSync(path.join(dir,'ignore_me.json')),true);assert.equal(fs.existsSync(path.join(dir,'malformed.json')),false);assert.equal(hub.health.sources.inbox.ok,true);assert.equal(hub.health.sources['inbox-watch'].code,'polling-fallback');}finally{hub.close();}
 });
 
+test('a hook backlog is examined once per file, not once per file and round, and keeps its arrival order',t=>{
+ const data=createTestDirectory(),dir=path.join(data,'inbox'),hub=new EventHub(data,()=>({})),count=1000;fs.mkdirSync(dir);
+ // File names sort in the opposite order of arrival.
+ const spoolAt=(n:number)=>{
+  const file=path.join(dir,'event-'+String(9999-n)+'.json');
+  fs.writeFileSync(file,JSON.stringify({version:1,id:'event-'+n,cid,at:1000+n,event:'PostToolUse',source:'hook'}));
+  fs.utimesSync(file,1000+n,1000+n);
+ };
+ for(let n=0;n<count;n++)spoolAt(n);
+ const accepted:string[]=[];hub.on('event',e=>{if(e.kind==='activity')accepted.push(e.value.id);});
+ const stat=fs.statSync as (...args:any[])=>any;let examined=0;
+ t.mock.method(fs,'statSync',(file:fs.PathLike,...rest:any[])=>{if(path.dirname(String(file))===dir)examined++;return stat(file,...rest);});
+ try{
+  (hub as any).drain();assert.equal(accepted.length,200);
+  spoolAt(count);
+  for(let round=0;round<10&&fs.readdirSync(dir).length;round++)(hub as any).drain();
+  assert.deepEqual(accepted,Array.from({length:count+1},(_,n)=>'event-'+n));
+  assert.equal(examined,count+1);
+ }finally{hub.close();}
+});
+
+test('starting removes temporary files that killed hooks left in the inbox, but not one being written',()=>{
+ const data=createTestDirectory(),dir=path.join(data,'inbox'),hub=new EventHub(data,()=>({}));fs.mkdirSync(dir);
+ const abandoned='event-1.json.00000000-0000-4000-8000-000000000001.tmp',writing='event-2.json.00000000-0000-4000-8000-000000000002.tmp',foreign='notes.tmp';
+ for(const name of [abandoned,writing,foreign])fs.writeFileSync(path.join(dir,name),'{');
+ const old=Date.now()/1000-2*3600;for(const name of [abandoned,foreign])fs.utimesSync(path.join(dir,name),old,old);
+ pruneTemporary([dir]);assert.deepEqual(fs.readdirSync(dir).sort(),[writing,foreign]);
+});
+
 test('bounded snapshots report an initial gap and include latest lifecycle without public content',()=>{
  const hub=new EventHub(createTestDirectory(),()=>({}));
  hub.accept({version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'});
  for(let n=0;n<30;n++)hub.accept({version:1,id:'progress-'+n,cid,at:1100+n,event:'PublicProgress',source:'public-transcript',public:'PUBLIC-ANSWER-'.repeat(2400)});
  const snap=hub.snapshot();assert.equal(snap.gap,true);assert.ok(Buffer.byteLength(JSON.stringify(snap))<1048576);assert.equal(snap.current[0].id,'start');assert.ok(!JSON.stringify(snap.current).includes('PUBLIC-ANSWER'));
  assert.equal(hub.snapshot(snap.sequence,snap.instanceId).gap,false);assert.equal(hub.snapshot(snap.sequence,'previous-instance').gap,true);hub.close();
+});
+
+test('current snapshot state is clipped to its byte budget, newest conversation first, and says so',()=>{
+ const hub=new EventHub(createTestDirectory(),()=>({})),fill=(n:number)=>'\u0001'.repeat(n);
+ const accept=(n:number)=>hub.accept({version:1,id:'tool-'+n+'-'+fill(88),cid:'00000000-0000-4000-8000-'+String(n).padStart(12,'0'),at:1000+n,event:'PostToolUse',source:'hook',tool:fill(160),title:fill(100)});
+ accept(0);assert.equal(hub.snapshot().currentTruncated,false);
+ for(let n=1;n<256;n++)accept(n);
+ const snap=hub.snapshot(),kept=snap.current.length;
+ assert.deepEqual({truncated:snap.currentTruncated,withinBudget:Buffer.byteLength(JSON.stringify(snap.current))<=512*1024},{truncated:true,withinBudget:true});
+ assert.ok(kept>0&&kept<256);
+ assert.deepEqual(snap.current.map(e=>e.id.slice(0,e.id.lastIndexOf('-'))),Array.from({length:kept},(_,i)=>'tool-'+(255-i)));hub.close();
 });
 
 test('current snapshots preserve confirmed waiting but never resurrect it after a terminal hook',()=>{
@@ -123,6 +164,52 @@ test('failed checkpoint write leaves the inbox and current state intact',()=>{
   fs.rmdirSync(checkpoint);(hub as any).drain();
   assert.equal(hub.health.sources.inbox.ok,true);assert.equal(hub.snapshot().current[0].id,'stop');
  }finally{hub.close();}
+});
+
+test('a checkpoint with unusable content is set aside so the hook inbox keeps draining',()=>{
+ const stop={version:1,id:'stop',cid,at:1000,event:'Stop',source:'hook',fullyIdle:true} as const;
+ const unusable=['{broken',JSON.stringify({version:2,pruned:false,events:[]}),
+  JSON.stringify({version:1,pruned:false,events:[],current:Array(257).fill(null)}),' '.repeat(4*1024*1024+1)];
+ for(const content of unusable){
+  const data=createTestDirectory(),checkpoint=path.join(data,'activity-checkpoint.json'),inbox=path.join(data,'inbox');
+  fs.writeFileSync(checkpoint,content);spool(data,stop);
+  const hub=new EventHub(data,()=>({}));
+  try{
+   hub.start();
+   const {ok,code}=hub.health.sources.inbox;
+   assert.deepEqual({ok,code,pending:fs.readdirSync(inbox)},{ok:true,code:'ready',pending:[]});
+   const snapshot=hub.snapshot();
+   assert.equal(snapshot.current[0].id,'stop');assert.equal(snapshot.gap,true);
+   assert.ok(fs.readFileSync(checkpoint+'.bad','utf8')===content);
+   const saved=JSON.parse(fs.readFileSync(checkpoint,'utf8'));
+   assert.equal(saved.pruned,true);assert.deepEqual(saved.events.map((e:any)=>e.id),['stop']);
+   const log=path.join(data,'diagnostics');
+   assert.ok(fs.readdirSync(log).some(name=>fs.readFileSync(path.join(log,name),'utf8').includes('"code":"checkpoint-reset"')));
+  }finally{hub.close();}
+ }
+});
+
+test('a checkpoint that cannot be read yet keeps the inbox pending and is not set aside',t=>{
+ const data=createTestDirectory(),checkpoint=path.join(data,'activity-checkpoint.json');
+ const start={version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'} as const;
+ spool(data,start);const original=new EventHub(data,()=>({}));original.start();original.close();
+ const saved=fs.readFileSync(checkpoint,'utf8'),read=fs.readFileSync as (...args:any[])=>any;
+ spool(data,{...start,id:'stop',at:2000,event:'Stop',fullyIdle:true});
+ const locked=t.mock.method(fs,'readFileSync',(file:fs.PathOrFileDescriptor,...rest:any[])=>{
+  if(file===checkpoint)throw Object.assign(Error('fixture-checkpoint-locked'),{code:'EBUSY'});
+  return read(file,...rest);
+ });
+ const hub=new EventHub(data,()=>({}));
+ try{
+  hub.start();
+  assert.equal(hub.health.sources.inbox.ok,false);
+  assert.ok(fs.existsSync(path.join(data,'inbox','stop.json')));
+  locked.mock.restore();
+  assert.equal(fs.existsSync(checkpoint+'.bad'),false);assert.equal(fs.readFileSync(checkpoint,'utf8'),saved);
+  (hub as any).drain();
+  assert.equal(hub.health.sources.inbox.ok,true);
+  assert.deepEqual(hub.snapshot().events.filter(e=>e.kind==='activity').map(e=>(e.value as any).id),['start','stop']);
+ }finally{locked.mock.restore();hub.close();}
 });
 
 test('late terminal Hook stays in history without replacing the current invocation',()=>{

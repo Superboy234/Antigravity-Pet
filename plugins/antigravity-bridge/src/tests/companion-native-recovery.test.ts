@@ -178,11 +178,12 @@ test('long text is shortened to the contract limit without splitting a character
   const project = (text: string, answer = '回覆') => projectNativeTurns(log(input(text), reply(answer)), true)[0];
   assert.equal(project('問', 'a'.repeat(TEXT_LIMIT)).reply, 'a'.repeat(TEXT_LIMIT));
   for (const long of ['a'.repeat(TEXT_LIMIT + 1), '😀'.repeat(TEXT_LIMIT), 'a' + '😀'.repeat(TEXT_LIMIT)]) {
-    for (const shortened of [project('問', long).reply, project(long).text]) {
-      assert.ok(shortened.length <= TEXT_LIMIT && shortened.length >= TEXT_LIMIT - 1);
-      assert.doesNotThrow(() => encodeURIComponent(shortened));
-      assert.match(shortened, /（內容過長，以下省略）$/);
-    }
+    const shortened = project('問', long).reply;
+    assert.ok(shortened.length <= TEXT_LIMIT && shortened.length >= TEXT_LIMIT - 1);
+    assert.doesNotThrow(() => encodeURIComponent(shortened));
+    assert.match(shortened, /（內容過長，以下省略）$/);
+    // Receipts compare the complete input, so only its stored form is shortened.
+    assert.equal(project(long).text, long);
   }
 });
 
@@ -275,7 +276,7 @@ test('an existing chat stores its message identity with the intent, so a failed 
     [['intent', sent()[0].body.clientMessageId], ['accepted', sent()[0].body.clientMessageId]]);
 });
 
-test('an older intent without a message identity stays unknown and keeps its chat locked', async () => {
+test('an older intent without a message identity was never sent, so its lookup settles it and unlocks its chat', async () => {
   const {file, chats:[chat], open, ask, sent} = fixture(1);
   await act(open()).events();
   const id = randomUUID();
@@ -283,10 +284,12 @@ test('an older intent without a message identity stays unknown and keeps its cha
   store.operations[id] = {operationId:id, conversationId:chat.id, turnId:randomUUID(), digest:'a'.repeat(64), phase:'intent', status:'unknown'};
   fs.writeFileSync(file, JSON.stringify(store));
   const {receipt, submit} = act(open());
-  const value = (await receipt(id)).value;
-  assert.ok(isReceipt(value) && value.status === 'unknown');
   assert.equal((await submit(randomUUID(), ask(chat))).code, 'companion-turn-unresolved');
   assert.equal(sent().length, 0);
+  const value = (await receipt(id)).value;
+  assert.ok(isReceipt(value) && value.phase === 'finished' && value.status === 'failed');
+  assert.ok(isReceipt((await submit(randomUUID(), ask(chat))).value));
+  assert.equal(sent().length, 1);
 });
 
 test('a submit rejected late is final in this process and stays unknown after a restart', async () => {

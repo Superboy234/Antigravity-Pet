@@ -25,8 +25,11 @@ function portableLayout(home, local) {
   const config = path.join(home, '.gemini/config');
   const dataRoot = path.join(home, '.gemini/antigravity/sidecar_data');
   const runtime = path.join(local, 'GeminiPet');
+  // The setup folder holds the upgrade lock, so it must stay outside `runtime`:
+  // the process guard counts any python/node/electron process whose command line
+  // mentions the runtime root, and the lock helper is started with the lock path.
   return {
-    config, dataRoot, runtime, backups: path.join(runtime, 'setup'),
+    config, dataRoot, runtime, backups: path.join(local, 'GeminiPet-setup'),
     data: Object.fromEntries(NAMES.map((name, index) => [name, path.join(dataRoot, SIDECARS[index], 'data')])),
   };
 }
@@ -80,8 +83,15 @@ function configurePlugin(name, folder, target, runtimes) {
 
 function desktopProof(root, host) {
   const approvals = read(path.join(root, 'setup', 'capabilities.json'));
-  const desktop = {executable:host.desktopExecutableFingerprint(), asar:host.desktopFingerprint(),
-    languageServer:host.desktopLanguageServerFingerprint()};
+  let desktop;
+  try {
+    desktop = {executable:host.desktopExecutableFingerprint(), asar:host.desktopFingerprint(),
+      languageServer:host.desktopLanguageServerFingerprint()};
+  } catch (error) {
+    // A desktop build without one of the fingerprinted files is an unverified version.
+    if (error?.code !== 'ENOENT') throw error;
+    return undefined;
+  }
   return Object.keys(desktop).every(key => desktop[key] === approvals.companion.desktop[key]) ? approvals : undefined;
 }
 
@@ -237,4 +247,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => {console.error(error.message); process.exitCode=1;});
-module.exports = {install, portableLayout, verifyBundle};
+module.exports = {install, portableLayout, verifyBundle, desktopProof};
