@@ -12,7 +12,7 @@ function isRunning(pid:number){
  try{process.kill(pid,0);return true;}catch{return false;}
 }
 
-async function waitUntil(predicate:()=>boolean,message:string,timeout=15000){
+async function waitUntil(predicate:()=>boolean,message:string,timeout=30000){
  const deadline=Date.now()+timeout;
  while(Date.now()<deadline){
   if(predicate())return;
@@ -41,6 +41,19 @@ function fakeMain(version:string){
  `;
 }
 
+/** Loaded into the host: while fail-starts.txt holds a count, starting the pet fails at once, however busy the machine is. */
+const failingStarts=`
+ const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),spawn=cp.spawn;
+ const data=process.env.GEMINI_PET_DATA,file=path.join(data,'fail-starts.txt');
+ cp.spawn=(exe,...rest)=>{
+  let left=0;try{left=Number(fs.readFileSync(file,'utf8'));}catch{}
+  if(!(left>0))return spawn(exe,...rest);
+  fs.writeFileSync(file,String(left-1));
+  fs.appendFileSync(path.join(data,'starts.txt'),'failed\\n');
+  return spawn(path.join(data,'missing.exe'),...rest);
+ };
+`;
+
 /** Runs the compiled host.js with a fake Electron below a manager process of our own, so that ending the manager makes the host stop. */
 async function startManagedHost(){
  const pluginDir=createTestDirectory();
@@ -54,12 +67,14 @@ async function startManagedHost(){
   fs.writeFileSync(path.join(dir,'dist/main.js'),fakeMain(version));
   for(const file of ['dist/renderer.js','dist/preload.js','ui/style.css','ui/antigravity-settings-pane.js'])fs.writeFileSync(path.join(dir,file),`/* ${version} */`);
  }
+ const preload=path.join(dataDir,'failing-starts.cjs');
+ fs.writeFileSync(preload,failingStarts);
  const lines=(name:string)=>{try{return fs.readFileSync(path.join(dataDir,name),'utf8').trim().split('\n');}catch{return [];}};
  const manager=spawn(process.execPath,['-e',`
-  const child=require('node:child_process').spawn(process.execPath,[process.argv[1]],{detached:true,windowsHide:true,stdio:'ignore'});
+  const child=require('node:child_process').spawn(process.execPath,['--require',process.argv[2],process.argv[1]],{detached:true,windowsHide:true,stdio:'ignore'});
   child.once('spawn',()=>process.send(child.pid));
   child.once('exit',()=>process.exit());
- `,path.join(pluginDir,'dist/host.js')],{
+ `,path.join(pluginDir,'dist/host.js'),preload],{
   windowsHide:true,
   stdio:['ignore','ignore','ignore','ipc'],
   env:{...process.env,ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:1',GEMINI_PET_DATA:dataDir,GEMINI_PET_ELECTRON:process.execPath,GEMINI_PET_TEST:'1',GEMINI_PET_CDP_PORT_FILE:''},
@@ -68,12 +83,21 @@ async function startManagedHost(){
  return {
   pluginDir,
   sourceDir,
+  dataDir,
   hostPid,
   starts:()=>lines('starts.txt').map(line=>line.split(' ')[0]),
   quits:()=>lines('quits.txt'),
   request(action:string,payload:object={}){
    fs.writeFileSync(path.join(dataDir,'host-control','request.json'),JSON.stringify({id:'request',action,payload,at:Date.now()}));
   },
+  async result(){
+   const file=path.join(dataDir,'host-control-results','request.json');
+   await waitUntil(()=>fs.existsSync(file),'the host did not answer the request');
+   const value=JSON.parse(fs.readFileSync(file,'utf8'));
+   fs.unlinkSync(file);
+   return value;
+  },
+  failNextStarts(count:number){fs.writeFileSync(path.join(dataDir,'fail-starts.txt'),String(count));},
   endManager(){manager.kill();},
   async close(){
    if(manager.exitCode===null&&manager.signalCode===null)manager.kill();
@@ -82,7 +106,7 @@ async function startManagedHost(){
  };
 }
 
-const windowsOnly={skip:process.platform!=='win32',timeout:45000};
+const windowsOnly={skip:process.platform!=='win32',timeout:90000};
 
 test('a hot update is abandoned when the host has to stop while the old pet is still quitting',windowsOnly,async()=>{
  const host=await startManagedHost();
@@ -109,5 +133,43 @@ test('a hot update is not rolled back because the host has to stop while the new
   assert.deepEqual(host.starts(),['v1','v2'],'another pet was started while the host was shutting down');
   assert.deepEqual(host.quits(),['v1','v2']);
   assert.equal(computeBuildHash(host.pluginDir),computeBuildHash(host.sourceDir),'the update was rolled back');
+ }finally{await host.close();}
+});
+
+test('a hot update that changed no files is never rolled back when the pet fails to start',windowsOnly,async()=>{
+ const host=await startManagedHost();
+ try{
+  const v1=computeBuildHash(host.pluginDir);
+  const v2=computeBuildHash(host.sourceDir);
+  const backupHash=()=>JSON.parse(fs.readFileSync(path.join(host.dataDir,'hot-backups','prev','manifest.json'),'utf8')).buildHash;
+  await waitUntil(()=>host.starts().length===1,'the pet did not start');
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  assert.equal((await host.result()).ok,true);
+  assert.equal(computeBuildHash(host.pluginDir),v2);
+  // The host accepts a living process after 2.2 s; on a busy machine it may not have run its first line yet.
+  await waitUntil(()=>host.starts().length===2,'the updated pet did not start');
+
+  // Same source again, and the restarted pet fails once: the backup holds v1, which this update did not replace.
+  host.failNextStarts(1);
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  const retried=await host.result();
+  assert.equal(computeBuildHash(host.pluginDir),v2,'an update that changed nothing installed the older backup');
+  await waitUntil(()=>host.starts().length===4,'the pet was not started a second time');
+  assert.deepEqual(host.starts(),['v1','v2','failed','v2']);
+  assert.equal(retried.ok,true,retried.error);
+  assert.deepEqual(retried.changedFiles,[]);
+  assert.equal(retried.rolledBack,undefined);
+
+  // It keeps failing: reported like a failed restart, with files and backup untouched.
+  host.failNextStarts(2);
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  const failed=await host.result();
+  assert.equal(failed.ok,false);
+  assert.equal(failed.rolledBack,undefined);
+  assert.equal(failed.childPid,null);
+  assert.match(failed.error,/^桌寵啟動失敗/);
+  assert.deepEqual(host.starts(),['v1','v2','failed','v2','failed','failed']);
+  assert.equal(computeBuildHash(host.pluginDir),v2);
+  assert.equal(backupHash(),v1);
  }finally{await host.close();}
 });

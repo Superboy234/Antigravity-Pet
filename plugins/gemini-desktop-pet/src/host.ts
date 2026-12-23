@@ -372,11 +372,20 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   }
 
   bootId=nextBootId();
-  const started=await spawnAndVerifyChild();
+  let started=await spawnAndVerifyChild();
+  // An update that changed no files made no backup: the one on disk is an older version, not what ran before.
+  // So there is nothing to roll back; start the same build once more instead.
+  const nothingChanged=mode==='update'&&!changedFiles?.length;
+  if(!started.ok&&nothingChanged&&!ending){
+   await delay(250);
+   if(ending)return {ok:false,error:'桌寵主管正在關閉'};
+   bootId=nextBootId();
+   started=await spawnAndVerifyChild();
+  }
   if(!started.ok){
    // Interrupted by stop(), which already asked the new child to quit. That is no evidence against the new version.
    if(ending)return {ok:false,error:'桌寵主管正在關閉'};
-   if(mode==='update'){
+   if(mode==='update'&&!nothingChanged){
     await delay(250);
     const rb=updater.rollbackFromBackup(root,DATA);
     if(ending)return {ok:false,rolledBack:rb.ok,error:'桌寵主管正在關閉'};
