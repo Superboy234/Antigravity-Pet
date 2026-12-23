@@ -258,7 +258,11 @@ export class ContextStore {
   if(VIDEO_ATTACHMENT_TYPES.has(extension)){
    if(!this.prepareVideo)throw Error('video-attachment-unavailable');
    const video=await this.prepareVideo(bytes,extension);
-   return this.add(owner,'file',name,{media:{...video,displayName,description:name,mediaId},extension,transfer},false,signal);
+   // A sub-second clip comes back padded as WebM. Gate and name the entry by what will be sent.
+   const [sent]=[...VIDEO_ATTACHMENT_TYPES].find(([,mime])=>mime===video.mimeType)??[];
+   if(!sent||!fileExtensions.includes(sent))throw Error('media-type-unverified');
+   const videoName=sent===extension?displayName:artifactDisplayName(path.parse(name).name+'.'+sent);
+   return this.add(owner,'file',name,{media:{...video,displayName:videoName,description:name,mediaId},extension:sent,transfer},false,signal);
   }
   return this.add(owner,'file',name,{media:{mimeType,inlineData:bytes.toString('base64'),displayName,mediaId,
    ...(NEW_ATTACHMENT_FORMATS.has(extension)?{description:name}:{})},extension,transfer},false,signal);
