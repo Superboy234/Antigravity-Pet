@@ -74,6 +74,24 @@ function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
   return true;
 }
 
+export type ExpandTarget='notifications'|'stack'|'none';
+
+// The collapsed card stack: how many unique items it holds and what expanding
+// it opens. Broadcasts to a collapsed card window carry only noticeCount; the
+// notices themselves arrive once the panel is open, so only those can be
+// matched against the activity cards by conversation.
+export function cardStack(activities:ActivityItem[],noticeCids:string[],noticeCount:number):{total:number;expand:ExpandTarget}{
+  const seen=new Set(activities.map(item=>item.cid));
+  let total=activities.length;
+  for(const cid of noticeCids){
+    if(!seen.has(cid)){
+      seen.add(cid);
+      total++;
+    }
+  }
+  return {total,expand:noticeCount>0?'notifications':activities.length>1?'stack':'none'};
+}
+
 // Swipe attributes of the front activity card. A permission card cannot be
 // swiped away, so swipe state must never hide it or drop its glass rect.
 export function frontCardSwipeAttrs(swipe:{swiping:boolean;exiting:boolean},isPermission:boolean){
@@ -246,17 +264,9 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const isLoading=Boolean(activity&&!isPermission&&['thinking','working'].includes(activity.status));
 
   // Count total unique stacked items (active tasks + unread notices not already in visibleActivities).
-  const totalStackCount=useMemo(()=>{
-    const seen=new Set(visibleActivities.map(item=>item.cid));
-    let count=visibleActivities.length;
-    for(const notice of notices){
-      if(!seen.has(notice.cid)){
-        seen.add(notice.cid);
-        count++;
-      }
-    }
-    return count;
-  },[visibleActivities,notices]);
+  const stack=useMemo(()=>cardStack(visibleActivities,notices.map((notice:any)=>notice.cid),noticeCount),
+    [visibleActivities,notices,noticeCount]);
+  const totalStackCount=stack.total;
 
   // Collapse local activity stack automatically if <= 1 activity or switching to menu/mini/notices.
   useEffect(()=>{
@@ -486,12 +496,12 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   },[onError]);
 
   const handleExpandStack=useCallback(()=>{
-    if(notices.length>0){
+    if(stack.expand==='notifications'){
       void run('toggle-notifications',{open:true}).catch(onError);
-    }else if(visibleActivities.length>1){
+    }else if(stack.expand==='stack'){
       setStackExpanded(true);
     }
-  },[notices.length,visibleActivities.length,onError]);
+  },[stack.expand,onError]);
 
   // Codex wheel gesture: accumulate >=32px within 180ms to expand/collapse the stack.
   const handleWheel=(e:React.WheelEvent<HTMLDivElement>)=>{
