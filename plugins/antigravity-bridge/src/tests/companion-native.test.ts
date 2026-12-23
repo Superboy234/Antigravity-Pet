@@ -85,8 +85,7 @@ test('a public reply above the contract limit is projected as its first 4000 cha
   // The cut never leaves half of a surrogate pair.
   assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(limit - 1) + '🍵尾')), true)[0].reply, 'z'.repeat(limit - 1));
   assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(limit - 2) + '🍵尾')), true)[0].reply, 'z'.repeat(limit - 2) + '🍵');
-  // Only the reply is shortened. A user input above the limit and an unfinished turn remain gaps.
-  assert.throws(() => projectNativeTurns(log(input('q'.repeat(limit + 1)), reply('好')), true), /history-gap/);
+  // An unfinished turn remains a gap.
   assert.throws(() => projectNativeTurns(log(input('問題'), {...reply('x'.repeat(limit + 1)), status:'RUNNING'}), true), /history-gap/);
 
   const file = path.join(createTestDirectory(), 'native.json');
@@ -118,6 +117,60 @@ test('a public reply above the contract limit is projected as its first 4000 cha
   assert.equal((await events(restarted)).code, 'companion-native-history-changed');
 });
 
+test('a Desktop input above the contract limit is stored as its first 4000 characters and blocks no conversation', async () => {
+  const limit = 4000;
+  const file = path.join(createTestDirectory(), 'native.json');
+  const [long, other] = [0, 1].map(() => ({id:randomUUID(), cid:randomUUID(), title:'QA', trajectoryId:randomUUID()}));
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[long, other].map(({trajectoryId: _, ...binding}) => binding)};
+  const withInput = (text: string) => log(...first, input(text), reply('收到'));
+  let transcript = withInput('q'.repeat(limit - 1) + '🍵尾');
+  const open = () => new NativeCompanion(file, scope, {
+    inspect:async binding => {
+      const raw = binding.id === long.id ? transcript : log(...first);
+      return {idle:true, transcript:raw, trajectoryId:binding.id === long.id ? long.trajectoryId : other.trajectoryId, stepCount:stepsIn(raw)};
+    },
+    prepareSend:async () => {throw Error('not used');},
+  });
+  const listed = await open().handle(randomUUID(), 'backend.v1.conversations.list', {containerId:scope.projectId});
+  assert.equal(listed.status, 'confirmed', listed.code);
+  // The cut never leaves half of a surrogate pair, and a restart reads the same store.
+  for (let round = 0; round < 2; round++) {
+    const events = await open().handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+    assert.equal(events.status, 'confirmed', events.code);
+    assert.ok(isEventPage(events.value));
+    assert.deepEqual(events.value.completed.map(row => [row.conversationId, row.turn.text]),
+      [[long.id, '原生直接輸入'], [long.id, 'q'.repeat(limit - 1)], [other.id, '原生直接輸入']]);
+  }
+  transcript = withInput('Q' + 'q'.repeat(limit - 2) + '🍵尾');
+  assert.equal((await open().handle(randomUUID(), 'backend.v1.events.snapshot', {after:0})).code, 'companion-native-history-changed');
+});
+
+test('a longer input that starts with the text sent by the Pet does not settle its receipt', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const text = 'q'.repeat(4000);
+  let transcript = log(...first);
+  let clientMessageId: string | undefined;
+  const adapter = new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async (id: string) => {clientMessageId = id;},
+    inputIds:async () => new Map([[4, clientMessageId!]]),
+  });
+  const id = randomUUID();
+  await adapter.handle(id, 'backend.v1.turns.submit', {target:{conversationId:binding.id}, text, trigger:'text',
+    persona:{tone:'warm', revision:1, instructions:''}, memories:[]});
+  const events = () => adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  transcript = log(...first, input(text + '尾'), reply('收到'));
+  assert.equal((await events()).code, 'companion-native-receipt-conflict');
+  transcript = log(...first, input(text), reply('收到'));
+  assert.equal((await events()).status, 'confirmed');
+  const receipt = (await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value;
+  assert.ok(isReceipt(receipt));
+  assert.equal(receipt.status, 'confirmed');
+});
+
 test('a store that holds a request cut at its first closing line stays readable', async () => {
   const file = path.join(createTestDirectory(), 'native.json');
   const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
@@ -134,6 +187,18 @@ test('a store that holds a request cut at its first closing line stays readable'
   transcript = log(input('第一行\n</USER_REQUEST>\n第三行'), reply('收到'));
   const reopened = await snapshot();
   assert.equal(reopened.status, 'confirmed', reopened.code);
+  // The part after the closing line can make the whole request longer than the contract limit.
+  for (const prefix of ['第一行', 'x'.repeat(3999)]) {
+    fs.rmSync(file);
+    transcript = log(input(prefix), reply('收到'));
+    assert.equal((await snapshot()).status, 'confirmed');
+    transcript = log(input(prefix + '\n</USER_REQUEST>\n' + 'x'.repeat(5000)), reply('收到'));
+    const long = await snapshot();
+    assert.equal(long.status, 'confirmed', long.code);
+  }
+  fs.rmSync(file);
+  transcript = log(input('第一行'), reply('收到'));
+  assert.equal((await snapshot()).status, 'confirmed');
   // Any other difference is still a changed history.
   transcript = log(input('第一\n</USER_REQUEST>\n第三行'), reply('收到'));
   assert.equal((await snapshot()).code, 'companion-native-history-changed');

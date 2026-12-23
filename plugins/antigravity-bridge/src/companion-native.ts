@@ -32,6 +32,7 @@ interface NativeSource {
   prepareCreate?(binding: Binding, text: string): Promise<() => Promise<void>>;
   inputIds?(binding: Binding, trajectoryId: string, steps: number[]): Promise<Map<number, string>>;
 }
+/** The text is complete here, so that it can be compared with a sent message. Only its stored form is shortened. */
 type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number};
 type RecordedTurn = CompanionTurn & {inputStep: number; replyStep: number};
 type RecordedMessage = {
@@ -60,6 +61,11 @@ const nativeHistoryLimit = 4 * 1024 * 1024;
 const bindingLimit = 32;
 const transcriptLines = (raw: string) => raw ? raw.trimEnd().split('\n') : [];
 const proactivePersonaReference = `@[${PROACTIVE_PERSONA_CONTEXT_LABEL}]`;
+
+/** A turn carries at most TEXT_LIMIT characters of each public text. The cut never splits a surrogate pair. */
+function withinLimit(text: string) {
+  return text.length > TEXT_LIMIT ? text.slice(0, /[\uD800-\uDBFF]/.test(text[TEXT_LIMIT-1]) ? TEXT_LIMIT-1 : TEXT_LIMIT) : text;
+}
 
 function companionNativeText(text: string, trigger?: CompanionTurn['trigger']) {
   return trigger === 'proactive' && text.startsWith(proactivePersonaReference)
@@ -409,11 +415,8 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
   let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number} | undefined;
   function finish() {
     if (!current) return;
-    // A turn carries at most TEXT_LIMIT characters of its public reply. The cut never splits a surrogate pair.
-    const joined = current.replies.join('\n\n');
-    const reply = joined.length > TEXT_LIMIT ?
-      joined.slice(0, /[\uD800-\uDBFF]/.test(joined[TEXT_LIMIT-1]) ? TEXT_LIMIT-1 : TEXT_LIMIT) : joined;
-    if (current.replyStep === undefined || current.at === undefined || !isText(reply) || !reply.trim()) throw invalid();
+    const reply = withinLimit(current.replies.join('\n\n'));
+    if (current.replyStep === undefined || current.at === undefined || !reply.trim()) throw invalid();
     turns.push({inputStep: current.inputStep, text: current.text, replyStep: current.replyStep, reply, at: current.at});
     current = undefined;
   }
@@ -447,7 +450,7 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
       if (row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' || typeof row.content !== 'string') throw invalid();
       // The request ends at its last closing line, since the user's own text can repeat that line.
       const text = /^<USER_REQUEST>\r?\n([\s\S]*)\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content)?.[1].replace(/\r$/, '');
-      if (text === undefined || !isText(text) || !text.trim()) throw invalid();
+      if (!text?.trim()) throw invalid();
       current = {inputStep: index, text, replies: []};
     } else if (row.type === 'PLANNER_RESPONSE' && current) {
       if (row.source !== 'MODEL') throw invalid();
@@ -676,7 +679,7 @@ export class NativeCompanion {
       if (previous.some((turn, index) => {
         const match = fresh[index];
         return !match || match.inputStep !== turn.inputStep || match.replyStep !== turn.replyStep ||
-          match.at !== turn.at || match.reply !== turn.reply || companionNativeText(match.text,turn.trigger) !== turn.text &&
+          match.at !== turn.at || match.reply !== turn.reply || withinLimit(companionNativeText(match.text,turn.trigger)) !== turn.text &&
             !(turn.trigger === 'native' && storedBeforeFirstClosingLine(match.text) === turn.text);
       })) throw Error('companion-native-history-changed');
       const incoming = fresh.slice(previous.length);
@@ -709,7 +712,7 @@ export class NativeCompanion {
       for (const turn of incoming) {
         const confirmed = operation && turn === matched;
         const personaRevision = confirmed ? message?.personaRevision : undefined;
-        previous.push({...turn, text:confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text,
+        previous.push({...turn, text:withinLimit(confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text),
           id: confirmed ? operation.turnId : randomUUID(), sequence: ++next.revision,
           trigger: confirmed ? message?.trigger ?? 'text' : 'native',
           ...(personaRevision === undefined ? {} : {personaRevision})});
