@@ -470,7 +470,8 @@ const settingsHost:SettingsBridgeHost={
   if(typeof op!=='string'||!op.trim())return {ok:false,error:'無效的指令名稱'};
   const id=randomUUID();
   const resultPath=path.join(DATA,'command-results',`${id}.json`);
-  try{emit({id,op:op.trim(),payload:payload??{},at:Date.now()});}
+  const requestPath=path.join(DATA,'inbox',`${id}.json`);
+  try{atomic(requestPath,{id,op:op.trim(),payload:payload??{},at:Date.now()});}
   catch(error){return {ok:false,error:`寫入指令失敗：${(error as Error).message}`};}
   const timeoutMs=op==='export-diagnostics'?30000:4000;
   const deadline=Date.now()+timeoutMs;
@@ -484,7 +485,9 @@ const settingsHost:SettingsBridgeHost={
    }
    await delay(30);
   }
-  return {ok:false,error:'等待桌寵回應逾時（4 秒）'};
+  // The pet took the request and answers once the user is done with its save dialog, however long that takes.
+  if(op==='export-diagnostics'&&isChildAlive()&&!fs.existsSync(requestPath))return {ok:true};
+  return {ok:false,error:`等待桌寵回應逾時（${timeoutMs/1000} 秒）`};
  },
  async setSourceDir(sourceDir:string){
   const updater=getHotUpdater();

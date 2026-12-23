@@ -200,3 +200,36 @@ test('the settings tab leaves Antigravity when the pet is quit, but not when it 
   assert.deepEqual(bridge(),['start','stop false','start','stop true']);
  }finally{await host.close();}
 });
+
+/** Sends one command, lets the host's clock run past every time limit once the pet had its chance, and records the answer. */
+const commandingBridge=(op:string,taken:boolean)=>`
+ const fs=require('node:fs'),path=require('node:path'),data=process.env.GEMINI_PET_DATA,inbox=path.join(data,'inbox');
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ exports.startSettingsBridge=host=>{
+  (async()=>{
+   while(!fs.existsSync(path.join(data,'starts.txt')))await wait(25);
+   const reply=host.sendCommand(${JSON.stringify(op)});
+   // The pet removes a request from its inbox before it acts on it.
+   if(${taken})for(const name of fs.readdirSync(inbox))fs.unlinkSync(path.join(inbox,name));
+   const now=Date.now;Date.now=()=>now()+31000;
+   const answer=await reply;
+   Date.now=now;
+   fs.writeFileSync(path.join(data,'answer.tmp'),JSON.stringify(answer));
+   fs.renameSync(path.join(data,'answer.tmp'),path.join(data,'answer.json'));
+  })();
+  return {reinjectAll:async()=>{},stop:async()=>{}};
+ };
+`;
+
+for(const [name,op,taken,expected] of [
+ ['a diagnostics export whose save dialog is still open is not reported as failed','export-diagnostics',true,{ok:true}],
+ ['a diagnostics export that the pet never took names the time it waited','export-diagnostics',false,{ok:false,error:'等待桌寵回應逾時（30 秒）'}],
+ ['another command without an answer still fails','open-mini',true,{ok:false,error:'等待桌寵回應逾時（4 秒）'}],
+] as const)test(name,windowsOnly,async()=>{
+ const host=await startManagedHost(commandingBridge(op,taken));
+ try{
+  const file=path.join(host.dataDir,'answer.json');
+  await waitUntil(()=>fs.existsSync(file),'the command was not answered');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),expected);
+ }finally{await host.close();}
+});
