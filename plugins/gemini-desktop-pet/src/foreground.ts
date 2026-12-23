@@ -1,6 +1,6 @@
 import {request} from './bridge';
 import {UUID} from './core';
-export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景');}
+export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景（'+r.code+'）');}
 
 const observationLifetimeMs=3000;
 export class ForegroundTracker {

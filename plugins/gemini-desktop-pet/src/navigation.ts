@@ -1,6 +1,6 @@
 import {request} from './bridge';
 import {UUID} from './core';
-export async function navigate(cid?:string){const r=await request<{observedAt:number}>('navigation.open',{cid});if(r.status!=='confirmed')throw Error('尚未確認導航目的地');return r.value?.observedAt;}
+export async function navigate(cid?:string){const r=await request<{observedAt:number}>('navigation.open',{cid});if(r.status!=='confirmed')throw Error('尚未確認導航目的地（'+r.code+'）');return r.value?.observedAt;}
 
 export function windowsNoticeXml(cid:string,title:string,body:string){
  if(!UUID.test(cid))return;

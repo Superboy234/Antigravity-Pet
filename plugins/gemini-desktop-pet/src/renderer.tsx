@@ -10,6 +10,7 @@ import type {TransferPlan} from './file-transfer';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
 import type {Character} from './core';
+import {errorText} from './error-text';
 import {idleAction,idleTimerKey} from './idle-action';
 import {overlayRow,scaleRect,type Rect} from './geometry';
 
@@ -438,7 +439,7 @@ function App(){
   },[loaded,font,fontSize]);
 
   if(!data)return null;
-  const onError=(e:any)=>setError(e?.message??'操作失敗');
+  const onError=(e:any)=>setError(errorText(e));
   const clear=()=>setError('');
 
   return <>
