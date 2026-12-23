@@ -13,8 +13,9 @@ export function characterAssetPath(catalog:ReadonlyMap<string,CharacterPack>,url
  return catalog.get(id)?.imagePaths[Number(atlas[1])];
 }
 function imageFile(base:string,image:string){
- const file=fs.realpathSync(path.resolve(base,image));
- const relative=path.relative(fs.realpathSync(base),file);
+ // The asset server only serves a path equal to its native realpath, which also fixes letter case.
+ const file=fs.realpathSync.native(path.resolve(base,image));
+ const relative=path.relative(fs.realpathSync.native(base),file);
  const stat=fs.statSync(file);
  if(relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()||stat.size>20*1024*1024)
   throw Error('角色資產超出目錄或過大');
@@ -60,6 +61,6 @@ export function importCharacter(file:string):CharacterPack{
   fs.rmSync(stage,{recursive:true,force:true});
   throw error;
  }
- const imagePaths=images.map(image=>path.join(dest,image));
+ const imagePaths=images.map(image=>imageFile(dest,image));
  return {manifest,imagePath:imagePaths[0],imagePaths};
 }
