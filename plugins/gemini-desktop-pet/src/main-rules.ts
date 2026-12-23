@@ -14,3 +14,9 @@ export function addedNotice(notices:Notice[],prior:string|undefined):Notice|unde
  const last=notices.at(-1);
  return last?.id===prior?undefined:last;
 }
+
+/** Whether a failed card reply may continue in the quick chat. An open composer,
+ * hidden or not, keeps its draft, so it must already belong to that conversation. */
+export function replyMayUseComposer(composer:{target?:string}|undefined,cid:string|undefined):boolean{
+ return !composer||composer.target===cid;
+}

@@ -17,7 +17,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,migrate,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch} from './io';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
-import {addedNotice,requestedConversation} from './main-rules';
+import {addedNotice,replyMayUseComposer,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -883,6 +883,13 @@ function openMini(requested?:unknown,fallbackDraft?:string){
  const receipt=miniReceipt();
  if(receipt)void checkReceipt(receipt.operationId)?.catch(()=>setHealth('chat-receipts',false,'write-failed'));
 }
+function continueReplyInMini(cid:string|undefined,text:string,error:string){
+ // Without fallbackMini the card keeps the reply in its own input.
+ if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget}:undefined,cid))
+  return {ok:false,error:'無法送出追問；迷你聊天還留著其他對話的草稿，請先送出或清除後再試'};
+ openMini(cid,text);
+ return {ok:false,error,fallbackMini:true};
+}
 function openSettings(){
  dismissContextMenu();
  if(settingsWin&&!settingsWin.isDestroyed()){
@@ -1262,8 +1269,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       const unconfirmed=!!latest&&!latest.dismissed&&['pending','unknown'].includes(latest.status);
       if(!cid||!bridgeTransport||!cap.send||inFlight.has(cid)||unconfirmed){
         const reason=!cid?'尚未對應可回覆對話，已為你開啟迷你聊天':!bridgeTransport||!cap.send?'背景送訊暫不可用，已為你開啟迷你聊天':inFlight.has(cid)?'目前正在傳送上一則訊息':'上一則傳送待確認，請在迷你聊天核對';
-        openMini(cid,text);
-        return {ok:false,error:reason,fallbackMini:true};
+        return continueReplyInMini(cid,text,reason);
       }
       const receipt=receipts.begin(cid);
       inFlight.add(cid);broadcast();
@@ -1276,11 +1282,9 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         catch{setHealth('chat-receipts',false,'write-failed');return {ok:false,error:'傳送結果待確認，請開啟原對話查看'};}
         if(result.status==='confirmed'){void nativeObserver?.refresh();return {ok:true};}
         if(result.status==='unknown')return {ok:false,error:'傳送結果待確認，請開啟原對話查看'};
-        openMini(cid,text);
-        return {ok:false,error:'傳送失敗，已為你開啟迷你聊天保留草稿',fallbackMini:true};
+        return continueReplyInMini(cid,text,'傳送失敗，已為你開啟迷你聊天保留草稿');
       }catch{
-        openMini(cid,text);
-        return {ok:false,error:'傳送失敗，已為你開啟迷你聊天保留草稿',fallbackMini:true};
+        return continueReplyInMini(cid,text,'傳送失敗，已為你開啟迷你聊天保留草稿');
       }finally{
         inFlight.delete(cid);broadcast();
       }

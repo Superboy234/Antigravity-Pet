@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {apply,initial,markUnconfirmed,reconcileActivity,type PetEvent} from '../core';
-import {addedNotice,requestedConversation} from '../main-rules';
+import {addedNotice,replyMayUseComposer,requestedConversation} from '../main-rules';
 
 const cid='00000000-0000-4000-8000-000000000001';
 
@@ -31,4 +31,14 @@ test('reconnecting announces a new notice once and never a restored one', () => 
 
 test('an update without any notice announces nothing', () => {
  assert.equal(addedNotice([],undefined),undefined);
+});
+
+test('a failed card reply never points another conversation\'s draft at its own conversation', () => {
+ const other='00000000-0000-4000-8000-000000000002';
+ assert.equal(replyMayUseComposer(undefined,cid),true);
+ assert.equal(replyMayUseComposer(undefined,undefined),true);
+ assert.equal(replyMayUseComposer({target:cid},cid),true);
+ assert.equal(replyMayUseComposer({target:other},cid),false);
+ assert.equal(replyMayUseComposer({target:undefined},cid),false);
+ assert.equal(replyMayUseComposer({target:other},undefined),false);
 });
