@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {noReplies,replyReducer,type ReplyAction} from '../card-view';
+import {frontActivity,noReplies,replyReducer,type ActivityItem,type ReplyAction} from '../card-view';
 
 const play = (...actions:ReplyAction[]) => actions.reduce(replyReducer,noReplies);
 const shown = (state:ReturnType<typeof play>) => state.cid===null?undefined:state.drafts[state.cid];
@@ -37,4 +37,14 @@ test('closing a reply box discards only its own draft, and a late result does no
   const closed = replyReducer(state,{type:'close',cid:'b'});
   assert.equal(closed.cid,null);
   assert.deepEqual(closed.drafts,{});
+});
+
+test('the conversation being replied to stays in front unless a question is pending', () => {
+  const a:ActivityItem = {cid:'a',status:'done',title:'a'}, b:ActivityItem = {cid:'b',status:'working',title:'b'};
+  assert.equal(frontActivity([b,a],'a'),a);
+  assert.equal(frontActivity([b,a],null),b);
+  assert.equal(frontActivity([b],'a'),b);
+  assert.equal(frontActivity([],'a'),undefined);
+  const asking:ActivityItem = {...b,status:'waiting',question:{cid:'b',id:'q',question:'Run?',options:[]}};
+  assert.equal(frontActivity([asking,a],'a'),asking);
 });

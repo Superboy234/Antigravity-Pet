@@ -74,6 +74,14 @@ function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
   return true;
 }
 
+// The activity on the front card. The conversation being replied to stays in
+// front so that a new order does not take its text box away mid-word; only a
+// question or permission request, which always comes first, takes over.
+export function frontActivity(activities:ActivityItem[],replyCid:string|null):ActivityItem|undefined{
+  if(activities[0]?.question)return activities[0];
+  return activities.find(item=>item.cid===replyCid)??activities[0];
+}
+
 export type ExpandTarget='notifications'|'stack'|'none';
 
 // The collapsed card stack: how many unique items it holds and what expanding
@@ -317,7 +325,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     return [...urgent,...regular];
   },[data.miniOpen,menuOpen,rawActivities,dismissed]);
 
-  const activity=visibleActivities[0];
+  const activity=frontActivity(visibleActivities,replyCid);
   const question=activity?.question;
   const isPermission=Boolean(question);
   const isLoading=Boolean(activity&&!isPermission&&['thinking','working'].includes(activity.status));
@@ -440,7 +448,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       cancelAnimationFrame(frame);
       window.removeEventListener('focus',focusInput);
     };
-  },[replyOpen]);
+  },[replyOpen,replyCid,activity?.cid]);
 
   // Clear temporary permission feedback after 4.5s.
   useEffect(()=>{
