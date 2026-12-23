@@ -163,16 +163,16 @@ export class ContextStore {
   }
   // SearchFiles returns the exact native PathScopeItem, including directory
   // identity. A file reference never modifies selected project membership.
-  const found=new Map<string,any>();
   const searches=await Promise.allSettled(workspaceUris.map(workspaceUri=>this.rpc.call('SearchFiles',{query:mentionQuery,workspaceUri,includeDirectories:true,maxResults:30,...(q.cid?{conversationId:q.cid}:{})})));
-  for(const response of searches){
-   if(response.status!=='fulfilled'||!Array.isArray(response.value?.results))continue;
-   for(const row of response.value.results){
-    const [uri]=localWorkspaceUris([row?.absoluteUri]);
-    if(uri&&!found.has(uri)&&(!(options.desktop230||options.desktop231)||workspaceContains(uri,workspaceUris)))found.set(uri,row);
-   }
-  }
-  for(const [uri,row] of [...found].slice(0,30)){
+  const folders=searches.map(response=>response.status==='fulfilled'&&Array.isArray(response.value?.results)?response.value.results as any[]:[]);
+  const seen=new Set<string>();
+  let remaining=30;
+  // Every folder may fill the list on its own, so take their rows in turn.
+  for(let index=0;remaining&&folders.some(rows=>index<rows.length);index++)for(const rows of folders){
+   const row=rows[index];
+   const [uri]=localWorkspaceUris([row?.absoluteUri]);
+   if(!remaining||!uri||seen.has(uri)||(options.desktop230||options.desktop231)&&!workspaceContains(uri,workspaceUris))continue;
+   seen.add(uri);
    const directory=Number(row.numFiles)>1||uri.endsWith('/');
    if((options.desktop230||options.desktop231)&&!verified(directory?'context.mention.folder':'context.mention.file'))continue;
    if(q.kind==='folder'&&!directory||q.kind==='file'&&directory)continue;
@@ -180,6 +180,7 @@ export class ContextStore {
    try{name=path.basename(decodeURIComponent(new URL(uri).pathname));}catch{continue;}
    extra.push(this.add(owner,q.kind,name||uri,{scope:{[directory?'directory':'file']:row},
     ...(options.desktop231?{query:{...q,projectId}}:{})},offered,options.signal));
+   remaining--;
   }
   return extra;
  }

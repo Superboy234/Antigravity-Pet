@@ -108,3 +108,21 @@ test('a conversation found again by another search is checked with that search w
  const [found]=await find('conversation:foo');
  assert.equal(await send(found.id),'ok');
 });
+
+test('file search offers every project folder and only counts rows that can be offered',async()=>{
+ const a='file:///C:/fixture-a',b='file:///C:/fixture-b',cid=randomUUID();
+ let inB:any[]=[{absoluteUri:b+'/target.txt',numFiles:1}];
+ const store=new ContextStore({configured:true,async call(method:string,body:any){
+  if(method==='GetConversationMetadata')return {metadata:{projectId:randomUUID(),workspaceUris:[a,b]}} as any;
+  if(method!=='SearchFiles')return {} as any;
+  return {results:body.workspaceUri===b?inB:Array.from({length:30},(_,i)=>({absoluteUri:`${a}/target-${i}.txt`,numFiles:1}))} as any;
+ }});
+ const labels=async(options={})=>(await store.candidates('pet',{kind:'mention',query:'target',cid},options)).map(item=>item.label);
+ const files=await labels();
+ assert.equal(files.length,30);
+ assert.ok(files.includes('target.txt'),'the second folder is missing');
+ assert.deepEqual(files.filter(label=>label!=='target.txt'),Array.from({length:29},(_,i)=>`target-${i}.txt`));
+
+ inB=[{absoluteUri:b+'/target',numFiles:2}];
+ assert.deepEqual(await labels({desktop231:true,verifiedOperations:new Set(['context.mention.folder'])}),['target']);
+});
