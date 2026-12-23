@@ -43,8 +43,8 @@ test('a draft follows the conversation that its own first message created', () =
 
 const X = '00000000-0000-4000-8000-000000000001', Y = '00000000-0000-4000-8000-000000000002';
 
-/** Mounts the real quick chat. `update` is a broadcast; `leave` clicks elsewhere and returns the close request. */
-async function mountMini(target?:string) {
+/** Mounts the real quick chat. `update` is a broadcast; `leave` clicks elsewhere and returns the close request. `sent` answers a send. */
+async function mountMini(target?:string,sent:() => unknown=() => ({ok:true})) {
   let data:any = {miniOpen:true,miniTarget:target,bridgeGeneration:1,health:{bridge:{ok:true}},
     layout:{area:{x:0,y:0,width:1000,height:800},scaleFactor:1},
     capabilities:{send:true,createWithoutProject:true,projectRouter:{},nativePlus:{}},
@@ -52,6 +52,7 @@ async function mountMini(target?:string) {
   let closed:unknown;
   const view = await mountWindow((operation,value) => {
     if(operation==='mini-close')closed = value;
+    if(operation==='send')return sent();
     return {ok:true};
   });
   const update = (change:object) => {
@@ -93,5 +94,28 @@ test('failed card replies join their own conversation, even with the same words 
   assert.equal(view.text(),'for X\ncontinue');
   await view.update({miniTarget:Y,miniDraft:undefined});
   assert.equal(view.text(),'continue');
+  await view.unmount();
+});
+
+test('two unconfirmed sends each clear their own draft once they are confirmed', async () => {
+  const receipt = (id:string,cid:string,status:string) => ({operationId:id,target:cid,cid,status});
+  let id = 'send-x';
+  const view = await mountMini(X,() => ({status:'unknown',id}));
+  await view.write('for X');
+  await view.press('傳送訊息');
+  await view.update({receipt:receipt('send-x',X,'unknown'),miniUnknown:true});
+  assert.equal(view.text(),'for X');
+  id = 'send-y';
+  await view.update({miniTarget:Y,receipt:undefined,miniUnknown:false});
+  await view.write('for Y');
+  await view.press('傳送訊息');
+  await view.update({receipt:receipt('send-y',Y,'unknown'),miniUnknown:true});
+  // The first one was confirmed meanwhile. Its text must not be there to be sent again.
+  await view.update({miniTarget:X,receipt:receipt('send-x',X,'confirmed'),miniUnknown:false});
+  assert.equal(view.text(),'');
+  await view.update({miniTarget:Y,receipt:receipt('send-y',Y,'unknown'),miniUnknown:true});
+  assert.equal(view.text(),'for Y');
+  await view.update({receipt:receipt('send-y',Y,'confirmed'),miniUnknown:false});
+  assert.equal(view.text(),'');
   await view.unmount();
 });

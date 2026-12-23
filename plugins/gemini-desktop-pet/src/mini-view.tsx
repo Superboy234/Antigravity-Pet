@@ -115,7 +115,7 @@ export function MiniView({data}:{data:any}){
  const pending=useRef(false);
  const composing=useRef(false);
  const trigger=useRef<{start:number;end:number}|null>(null);
- const unconfirmedDraft=useRef<{id:string;text:string;attached:string[]}|undefined>(undefined);
+ const unconfirmedDrafts=useRef(new Map<string,{text:string;attached:string[]}>());
  const generation=useRef(data.bridgeGeneration);
  const appliedMiniDraft=useRef<string|undefined>(typeof data.miniDraft==='string'&&data.miniDraft?data.miniDraft:undefined);
  const receipt=data.receipt as ChatReceipt|undefined;
@@ -371,9 +371,9 @@ export function MiniView({data}:{data:any}){
  },[data.bridgeGeneration]);
 
  useEffect(()=>{
-  const draft=unconfirmedDraft.current;
-  if(!draft||receipt?.operationId!==draft.id||receipt.status==='pending'||receipt.status==='unknown'&&!receipt.dismissed)return;
-  unconfirmedDraft.current=undefined;
+  const draft=receipt&&unconfirmedDrafts.current.get(receipt.operationId);
+  if(!draft||receipt.status==='pending'||receipt.status==='unknown'&&!receipt.dismissed)return;
+  unconfirmedDrafts.current.delete(receipt.operationId);
   if(receipt.status!=='confirmed')return;
   setText(value=>value===draft.text?'':value);
   setItems(old=>old.filter(item=>!draft.attached.includes(item.id)));
@@ -469,7 +469,7 @@ export function MiniView({data}:{data:any}){
     setText(value=>value===sent?'':value);setItems(old=>old.filter(item=>!attached.includes(item.id)));
     setProject(null);setMessage('已送達 Antigravity');
    }else if(result.status==='unknown'){
-    unconfirmedDraft.current={id:result.id,text:sent,attached};
+    unconfirmedDrafts.current.set(result.id,{text:sent,attached});
     setMessage('');
    }
    else if(result.code==='mcp-prompt-changed')setMessage('MCP 提示已變更，請移除後重新選取');
