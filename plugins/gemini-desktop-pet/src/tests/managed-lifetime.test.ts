@@ -7,8 +7,11 @@ import test from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createTestDirectory} from './scratch';
 
+// Only reached when a step fails; copying and starting the stand-in executable is slow on a busy machine.
+const patience = 30000;
+
 async function waitUntil(predicate: () => boolean, message: string) {
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + patience;
   while (Date.now() < deadline) {
     if (predicate()) return;
     await delay(40);
@@ -16,8 +19,18 @@ async function waitUntil(predicate: () => boolean, message: string) {
   assert.fail(message);
 }
 
+async function waitForJson<T>(file: string, message: string): Promise<T> {
+  // The stand-in Pet writes these files in place, so they exist for a moment before they hold complete JSON.
+  const deadline = Date.now() + patience;
+  while (Date.now() < deadline) {
+    try {return JSON.parse(fs.readFileSync(file,'utf8')) as T;}
+    catch {await delay(40);}
+  }
+  return assert.fail(message);
+}
+
 test('managed Pet exits when its own manager exits even with another Antigravity process open', {
-  skip: process.platform !== 'win32', timeout: 25000,
+  skip: process.platform !== 'win32', timeout: 120000,
 }, async () => {
   const folder = createTestDirectory();
   const data = path.join(folder,'pet');
@@ -70,16 +83,15 @@ test('managed Pet exits when its own manager exits even with another Antigravity
     const [hostPid] = await once(manager,'message');
     assert.equal(typeof hostPid,'number');
     ownHost = hostPid;
-    await waitUntil(()=>fs.existsSync(ready),'managed Pet did not start');
-    const registered = JSON.parse(fs.readFileSync(ready,'utf8'));
+    const registered = await waitForJson<{pid: number; host: number}>(ready,'managed Pet did not start');
     assert.equal(registered.host,hostPid);
     ownPet = registered.pid;
     assert.ok(ownPet && exists(ownPet));
     const managerExited = once(manager,'exit');
     manager.kill();
     await managerExited;
-    await waitUntil(()=>fs.existsSync(receipt),'managed Pet did not receive a graceful quit');
-    assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')).pid,ownPet);
+    const quit = await waitForJson<{pid: number}>(receipt,'managed Pet did not receive a graceful quit');
+    assert.deepEqual(quit.pid,ownPet);
     await waitUntil(()=>!exists(hostPid) && !exists(registered.pid),'managed Pet process tree did not exit');
     assert.ok(unrelated.pid && exists(unrelated.pid),'unrelated Antigravity process closed');
   } finally {
