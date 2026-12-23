@@ -160,7 +160,14 @@ export class EventHub extends EventEmitter {
    }
    this.historyPruned||=checkpoint.pruned;
   }catch(error){
-   if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+   if((error as NodeJS.ErrnoException).code!=='ENOENT'){
+    // Content that can never load is set aside and reported as lost history,
+    // so the inbox keeps draining. An I/O failure is retried on the next pass.
+    if(!(error instanceof SyntaxError)&&!['oversized-checkpoint','invalid-checkpoint'].includes((error as Error).message))throw error;
+    fs.renameSync(this.checkpoint,this.checkpoint+'.corrupt');
+    this.historyPruned=true;
+    try{diagnostic(this.data,'inbox','checkpoint-reset');}catch{/* Logging cannot interrupt source recovery. */}
+   }
   }
   this.loaded=true;
  }

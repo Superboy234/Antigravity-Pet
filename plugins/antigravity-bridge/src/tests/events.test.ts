@@ -136,6 +136,52 @@ test('failed checkpoint write leaves the inbox and current state intact',()=>{
  }finally{hub.close();}
 });
 
+test('a checkpoint with unusable content is set aside so the hook inbox keeps draining',()=>{
+ const stop={version:1,id:'stop',cid,at:1000,event:'Stop',source:'hook',fullyIdle:true} as const;
+ const unusable=['{broken',JSON.stringify({version:2,pruned:false,events:[]}),
+  JSON.stringify({version:1,pruned:false,events:[],current:Array(257).fill(null)}),' '.repeat(4*1024*1024+1)];
+ for(const content of unusable){
+  const data=createTestDirectory(),checkpoint=path.join(data,'activity-checkpoint.json'),inbox=path.join(data,'inbox');
+  fs.writeFileSync(checkpoint,content);spool(data,stop);
+  const hub=new EventHub(data,()=>({}));
+  try{
+   hub.start();
+   const {ok,code}=hub.health.sources.inbox;
+   assert.deepEqual({ok,code,pending:fs.readdirSync(inbox)},{ok:true,code:'ready',pending:[]});
+   const snapshot=hub.snapshot();
+   assert.equal(snapshot.current[0].id,'stop');assert.equal(snapshot.gap,true);
+   assert.ok(fs.readFileSync(checkpoint+'.corrupt','utf8')===content);
+   const saved=JSON.parse(fs.readFileSync(checkpoint,'utf8'));
+   assert.equal(saved.pruned,true);assert.deepEqual(saved.events.map((e:any)=>e.id),['stop']);
+   const log=path.join(data,'diagnostics');
+   assert.ok(fs.readdirSync(log).some(name=>fs.readFileSync(path.join(log,name),'utf8').includes('"code":"checkpoint-reset"')));
+  }finally{hub.close();}
+ }
+});
+
+test('a checkpoint that cannot be read yet keeps the inbox pending and is not set aside',t=>{
+ const data=createTestDirectory(),checkpoint=path.join(data,'activity-checkpoint.json');
+ const start={version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'} as const;
+ spool(data,start);const original=new EventHub(data,()=>({}));original.start();original.close();
+ const saved=fs.readFileSync(checkpoint,'utf8'),read=fs.readFileSync as (...args:any[])=>any;
+ spool(data,{...start,id:'stop',at:2000,event:'Stop',fullyIdle:true});
+ const locked=t.mock.method(fs,'readFileSync',(file:fs.PathOrFileDescriptor,...rest:any[])=>{
+  if(file===checkpoint)throw Object.assign(Error('fixture-checkpoint-locked'),{code:'EBUSY'});
+  return read(file,...rest);
+ });
+ const hub=new EventHub(data,()=>({}));
+ try{
+  hub.start();
+  assert.equal(hub.health.sources.inbox.ok,false);
+  assert.ok(fs.existsSync(path.join(data,'inbox','stop.json')));
+  locked.mock.restore();
+  assert.equal(fs.existsSync(checkpoint+'.corrupt'),false);assert.equal(fs.readFileSync(checkpoint,'utf8'),saved);
+  (hub as any).drain();
+  assert.equal(hub.health.sources.inbox.ok,true);
+  assert.deepEqual(hub.snapshot().events.filter(e=>e.kind==='activity').map(e=>(e.value as any).id),['start','stop']);
+ }finally{locked.mock.restore();hub.close();}
+});
+
 test('late terminal Hook stays in history without replacing the current invocation',()=>{
  const data=createTestDirectory(),hub=new EventHub(data,()=>({}));hub.start();
  const start={version:1,id:'run',cid,at:2000,event:'PreInvocation',source:'hook'} as const;
