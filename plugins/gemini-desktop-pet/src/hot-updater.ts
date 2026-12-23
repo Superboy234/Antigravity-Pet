@@ -232,36 +232,43 @@ function createBackup(pluginDir:string,dataDir:string,installedMap:Map<string,st
  const backupsRoot=path.join(dataDir,'hot-backups');
  fs.mkdirSync(backupsRoot,{recursive:true});
  const stage=path.join(backupsRoot,`stage-${randomUUID()}`);
- const stageFiles=path.join(stage,'files');
- fs.mkdirSync(stageFiles,{recursive:true});
- const files=[...installedMap.keys()].filter(isManagedRelativePath).sort();
- const hashes:Record<string,string>={};
- for(const rel of files){
-  const src=path.join(pluginDir,rel);
-  const dest=path.join(stageFiles,rel);
-  fs.mkdirSync(path.dirname(dest),{recursive:true});
-  fs.copyFileSync(src,dest);
-  hashes[rel]=installedMap.get(rel)!;
- }
- const manifest:BackupManifest={
-  version:readPluginVersion(pluginDir),
-  buildHash:hashFromMap(installedMap),
-  backedUpAt:Date.now(),
-  files,
-  hashes,
- };
- atomic(path.join(stage,'manifest.json'),manifest);
  const target=backupDirPath(dataDir);
  const old=path.join(backupsRoot,`old-${randomUUID()}`);
- if(fs.existsSync(target))fs.renameSync(target,old);
  try{
+  const stageFiles=path.join(stage,'files');
+  fs.mkdirSync(stageFiles,{recursive:true});
+  const files=[...installedMap.keys()].filter(isManagedRelativePath).sort();
+  const hashes:Record<string,string>={};
+  for(const rel of files){
+   const src=path.join(pluginDir,rel);
+   const dest=path.join(stageFiles,rel);
+   fs.mkdirSync(path.dirname(dest),{recursive:true});
+   fs.copyFileSync(src,dest);
+   hashes[rel]=installedMap.get(rel)!;
+  }
+  const manifest:BackupManifest={
+   version:readPluginVersion(pluginDir),
+   buildHash:hashFromMap(installedMap),
+   backedUpAt:Date.now(),
+   files,
+   hashes,
+  };
+  atomic(path.join(stage,'manifest.json'),manifest);
+  if(fs.existsSync(target))fs.renameSync(target,old);
   fs.renameSync(stage,target);
  }catch(error){
+  // Whichever step failed, put the previous backup back and do not leave the half-built stage behind.
   if(fs.existsSync(old)&&!fs.existsSync(target)){try{fs.renameSync(old,target);}catch{}}
   try{fs.rmSync(stage,{recursive:true,force:true});}catch{}
   throw error;
  }
- if(fs.existsSync(old)){try{fs.rmSync(old,{recursive:true,force:true});}catch{}}
+ // With a complete backup in place, the replaced one and anything an earlier failed attempt left here is garbage.
+ try{
+  for(const name of fs.readdirSync(backupsRoot)){
+   if(!/^(?:stage|old)-[0-9a-f-]{36}$/.test(name))continue;
+   try{fs.rmSync(path.join(backupsRoot,name),{recursive:true,force:true});}catch{}
+  }
+ }catch{}
  return target;
 }
 
@@ -332,7 +339,11 @@ export function rollbackFromBackup(pluginDir:string,dataDir:string):HotRollbackR
   const keep=new Set(manifest.files.map(normalizeRelPath));
   for(const rel of manifest.files){
    const norm=normalizeRelPath(rel);
-   atomicCopyFile(path.join(dir,'files',norm),path.join(pluginDir,norm));
+   const saved=path.join(dir,'files',norm);
+   // A file that is already identical is left alone: replacing it gains nothing and fails while it is in
+   // use (the dcomp helper .exe), which would abort the restore with the rest of the files still new.
+   if(currentMap.get(norm)===sha256File(saved))continue;
+   atomicCopyFile(saved,path.join(pluginDir,norm));
   }
   const keepByLower=new Map([...keep].map(rel=>[rel.toLowerCase(),rel] as const));
   for(const rel of currentMap.keys()){

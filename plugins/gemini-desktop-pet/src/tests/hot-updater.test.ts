@@ -252,6 +252,75 @@ test('rollbackFromBackup keeps a restored file whose name only differs in case f
  assert.equal(rb.restoredHash,v1Hash);
 });
 
+test('rollbackFromBackup does not rewrite files that already match the backup',t=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ // The DirectComposition helper is the same binary in both versions and can still be running during a rollback.
+ writeTree(installed,{...makeBasePluginFiles('v1'),'platform/win/dcomp-underlay.exe':'same-helper-binary'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'platform/win/dcomp-underlay.exe':'same-helper-binary'});
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+
+ const rename=fs.renameSync;
+ t.mock.method(fs,'renameSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  if(String(to).replace(/\\/g,'/').endsWith('platform/win/dcomp-underlay.exe')){
+   throw Object.assign(new Error('EPERM: operation not permitted, rename'),{code:'EPERM'});
+  }
+  return rename(from,to);
+ });
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true,rb.error??'rollback failed');
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(computeBuildHash(installed),v1Hash);
+ assert.equal(fs.readFileSync(path.join(installed,'ui/style.css'),'utf8'),'/* style v1 */');
+});
+
+test('a failed backup removes its staging directory and keeps the previous backup',t=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const backups=path.join(dataDir,'hot-backups');
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ const v2Hash=computeBuildHash(installed);
+ writeTree(source,makeBasePluginFiles('v3'));
+
+ const copy=fs.copyFileSync;
+ const locked=t.mock.method(fs,'copyFileSync',(from:fs.PathLike,to:fs.PathLike,mode?:number)=>{
+  if(String(to).startsWith(backups)&&String(from).replace(/\\/g,'/').endsWith('dist/renderer.js')){
+   throw Object.assign(new Error('EBUSY: resource busy or locked, copyfile'),{code:'EBUSY'});
+  }
+  return copy(from,to,mode);
+ });
+ const failed=syncFromSource(installed,source,dataDir);
+ locked.mock.restore();
+ assert.equal(failed.ok,false);
+ assert.match(failed.error??'',/^建立回退備份失敗/);
+ assert.equal(computeBuildHash(installed),v2Hash);
+ assert.deepEqual(fs.readdirSync(backups),['prev']);
+ assert.equal(JSON.parse(fs.readFileSync(path.join(backups,'prev','manifest.json'),'utf8')).buildHash,v1Hash);
+});
+
+test('a completed backup clears what earlier failed attempts left in hot-backups',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const backups=path.join(dataDir,'hot-backups');
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ writeTree(backups,{
+  'stage-0b0e6c0e-6a55-4b54-9f43-0d1c5a5d7f01/files/dist/main.js':'// half-copied',
+  'old-7c1d2a34-5b6f-4e8a-9a10-2f3b4c5d6e7f/manifest.json':'{}',
+  'notes.txt':'not ours',
+ });
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ assert.deepEqual(fs.readdirSync(backups).sort(),['notes.txt','prev']);
+ assert.equal(hasRollbackBackup(dataDir),true);
+});
+
 test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
  assert.equal(DEFAULT_SOURCE_DIR,path.join(os.homedir(),'Documents','Projects','Gemini Pet','plugins','gemini-desktop-pet'));
  const dataDir=createTestDirectory();
