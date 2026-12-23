@@ -100,7 +100,9 @@ test('a command with invisible or look-alike space characters is not offered for
  Object.assign(permission,{persistSuggestionType:1,suggestedPersistPattern:'git status'});
  const options=()=>pendingPermission(raw,cid)?.view.options.map(option=>option.id);
  const hidden=['\u00a0','\u2003','\u3000','\u2028','\u2029','\u200b','\u200d','\u2060','\ufeff','\u00ad','\u202e',
-  '\u2800','\u3164','\u115f','\u1160','\uffa0'];
+  '\u2800','\u3164','\u115f','\u1160','\uffa0',
+  // Combining marks that never render: joiners, variation selectors and their Mongolian and Khmer relatives.
+  '\u034f','\ufe00','\ufe0f','\u180b','\u180d','\u180f','\u17b4','\u17b5','\u{e0100}','\u{e01ef}'];
  const offered=hidden.filter(char=>{
   permission.resource.target='git status'+char.repeat(20)+'; other command';
   return options()!==undefined;
