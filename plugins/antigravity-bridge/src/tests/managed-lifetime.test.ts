@@ -13,14 +13,22 @@ import type {Capabilities, EventSnapshot} from '../protocol';
 import type {CompanionDescription} from '../companion-contract';
 import {read} from '../storage';
 
+// Like Antigravity with the sidecar's restart_policy "on-failure": a child that fails to start is started again.
 const managerScript = `
  const {spawn} = require('node:child_process');
- const child = spawn(process.execPath, [process.argv[1]], {detached:true, stdio:'ignore', windowsHide:true});
- child.once('spawn', () => process.send(child.pid));
- child.once('exit', code => process.exit(code ?? 1));
+ function start() {
+  const child = spawn(process.execPath, [process.argv[1]], {detached:true, stdio:'ignore', windowsHide:true});
+  child.once('spawn', () => process.send({pid:child.pid}));
+  child.once('exit', code => {
+   if (code === 0) process.exit(0);
+   process.send({pid:child.pid, failed:String(code)});
+   setTimeout(start, 250);
+  });
+ }
+ start();
 `;
 
-async function waitUntil<T>(probe: () => T | Promise<T>, message: string): Promise<NonNullable<T>> {
+async function waitUntil<T>(probe: () => T | Promise<T>, message: string, details = () => ''): Promise<NonNullable<T>> {
  // Only reached when a step fails; generous so a busy machine does not turn a slow start into a failure.
  const deadline = Date.now() + 30000;
  do {
@@ -28,7 +36,7 @@ async function waitUntil<T>(probe: () => T | Promise<T>, message: string): Promi
   if (result) return result;
   await delay(50);
  } while (Date.now() < deadline);
- throw Error(message);
+ throw Error(message + details());
 }
 
 test('Windows managed replacement binds only after the orphan releases its pipe', {
@@ -71,9 +79,15 @@ test('Windows managed replacement binds only after the orphan releases its pipe'
    stdio:['ignore','ignore','ignore','ipc'],windowsHide:true,
   });
   managers.push(manager);
-  const [pid] = await once(manager,'message');
-  assert.equal(typeof pid,'number');
-  return {manager,pid,probes:()=>probes};
+  let pid = 0;
+  const failures:string[] = [];
+  manager.on('message',(message:{pid:number; failed?:string}) => {
+   if (message.failed) failures.push(message.pid + ' exit ' + message.failed);
+   else pid = message.pid;
+  });
+  await once(manager,'message');
+  assert.ok(pid > 0);
+  return {manager,get pid(){return pid;},failures,probes:()=>probes};
  }
  try {
   const previous = await startManager(false,'mock');
@@ -103,7 +117,8 @@ test('Windows managed replacement binds only after the orphan releases its pipe'
   const ended = once(previous.manager,'exit');
   previous.manager.kill();
   await ended;
-  await waitUntil(() => runtime().pid === next.pid,'replacement did not take ownership');
+  await waitUntil(() => runtime().pid === next.pid,'replacement did not take ownership',
+   () => ' ' + JSON.stringify({previous:previous.pid,next:next.pid,failures:next.failures,runtime:runtime()}));
   assert.notEqual(access(),token);
   const diagnostics = path.join(data,'diagnostics');
   assert.ok(fs.readdirSync(diagnostics).some(name => fs.readFileSync(path.join(diagnostics,name),'utf8').includes('managed-parent-exited')));
