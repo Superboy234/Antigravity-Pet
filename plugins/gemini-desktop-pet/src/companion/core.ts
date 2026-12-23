@@ -150,9 +150,11 @@ export class CompanionCore {
   private canSendAutomatic() {
     return this.backend?.kind === 'mock' || companionCan(this.backend, 'automaticTurns');
   }
+  private nativePersona() {
+    return this.backend?.kind === 'antigravity' && this.backend.capabilities.persona.supported;
+  }
   private canSend(slot: Slot) {
-    const nativePersona = this.backend?.kind === 'antigravity' && this.backend.capabilities.persona.supported;
-    return !this.removing.has(slot.id) && (!nativePersona || this.personaWritten?.revision === this.settings.revision) &&
+    return !this.removing.has(slot.id) && (!this.nativePersona() || this.personaWritten?.revision === this.settings.revision) &&
       (this.backend?.kind !== 'antigravity' || !this.hasPendingMemoryRule) &&
       companionCan(this.backend, 'send') && companionCan(this.backend, 'receipt') && (slot.conversationId ?
       this.conversationsCurrent && this.conversations.some(row => row.id === slot.conversationId) :
@@ -587,7 +589,9 @@ export class CompanionCore {
         throw error;
       } finally { this.queued.delete(id); }
     }
-    const {tone, instructions, revision} = this.settings;
+    const {tone, revision} = this.settings;
+    // Native instructions only take effect through the workspace rule. Without one, the Bridge refuses them.
+    const instructions = this.nativePersona() || this.backend?.kind !== 'antigravity' ? this.settings.instructions : '';
     const operationId = this.id();
     let memories: string[] = [];
     const memoryRuleRevision = this.memoryRuleCurrent() ? this.memoryRuleWritten?.revision : undefined;

@@ -198,6 +198,35 @@ test('native persona status restores sending after restart and drops confirmatio
   assert.equal(statusCalls, 4);
 });
 
+test('saved instructions stay local when the native connection has no persona rule to carry them', async () => {
+  const local = await backend().describe();
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const persona = {supported:false, health:'unavailable', verification:'unverified'} as const;
+  for (const native of [true, false]) {
+    const observed: TurnInput['persona'][] = [];
+    const {core} = fixture(backend({
+      describe:async () => native ? {...local, kind:'antigravity', capabilities:{...local.capabilities,
+        persona, create:live, send:live, receipt:live}} : {...local, capabilities:{...local.capabilities, persona}},
+      containers:async () => [{id:containerId, kind:native ? 'antigravity' : 'mock', label:'QA'}],
+      submit:async (operationId, input) => {
+        observed.push(input.persona);
+        // The Bridge refuses instructions that it has no workspace rule for.
+        if (native && input.persona.instructions) throw new BackendError('companion-invalid-input');
+        return {operationId, conversationId:randomUUID(), turnId:randomUUID(), phase:'finished', status:'confirmed'};
+      },
+    }));
+    await core.refresh();
+    core.configure({instructions:'叫我小雪'});
+    const slot = core.newChat();
+    core.draft(slot, '早安');
+    assert.equal(core.view().canSend, true);
+    await core.send(slot);
+    assert.deepEqual(observed, [{tone:'warm', instructions:native ? '' : '叫我小雪', revision:2}]);
+    assert.equal(core.view().sendRejection, undefined);
+    assert.equal(core.view().draft, '');
+    assert.equal(core.settings.instructions, '叫我小雪');
+  }
+});
 test('native memory is only sent when the backend specifically supports verified memory context', async () => {
   const description = await backend().describe();
   const live = {supported:true, health:'ready', verification:'live-validated'} as const;

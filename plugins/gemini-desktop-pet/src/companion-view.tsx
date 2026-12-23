@@ -123,7 +123,7 @@ function Preferences({data, run, native}: {data: Snapshot; run: Run; native: boo
           ? (instructionsDirty
             ? '角色指引已變更，儲存時將一併寫入原生工作區規則。'
             : '角色指引儲存在本機，點擊即可同步寫入原生工作區規則。')
-          : (personaFeedback || '角色指引儲存在本機（目前原生連線不支援自動寫入工作區規則）。'))
+          : (personaFeedback || '角色指引儲存在本機。目前的原生連線不支援寫入工作區規則，傳送訊息時不會套用。'))
       : (personaFeedback || '離線試用使用固定回覆，角色指引會儲存在本機。');
   return <div className="companion-options">
     <label><input type="checkbox" checked={settings.enabled} onChange={e => set({enabled: e.target.checked})}/> 陪伴互動</label>
