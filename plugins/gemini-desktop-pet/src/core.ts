@@ -3,7 +3,7 @@ import type {QuestionView} from './bridge';
 export interface NoticeTarget {cid:string;title?:string;}
 export interface NativeActivityObservation {cid:string;question?:QuestionView;source:'native-summary';observedAt:number;present:boolean;state:'working'|'waiting'|'idle'|'unknown'|'error';mode:string;backgroundTaskCount?:number;terminationReason?:'error'|'canceled';title?:string;noticeTarget?:NoticeTarget;}
 export interface PetEvent { version:1; id:string; cid:string; at:number; event:string; source:'hook'|'public-transcript'|'visible-ui'; public?:string; tool?:string; title?:string; fullyIdle?:boolean; error?:boolean;publicReset?:boolean;turnStarted?:boolean;lateTerminal?:boolean;recovered?:boolean; }
-export interface Conversation { cid:string; state:Activity; at:number; source:string; title:string; answer:string; caption:string; draft:string; unread:boolean; dismissedAt:number; attentionAt?:number;handledAt?:number;lifecycleAt?:number; progressAt?:number; visibleAt?:number; waitClearedAt?:number; nativeObservedAt?:number; nativeBlocked?:boolean;history:Array<{at:number; text:string; source:string}>; }
+export interface Conversation { cid:string; state:Activity; at:number; source:string; title:string; answer:string; caption:string; draft:string; unread:boolean; dismissedAt:number; attentionAt?:number;handledAt?:number;lifecycleAt?:number;lifecycleId?:string; progressAt?:number; visibleAt?:number; waitClearedAt?:number; nativeObservedAt?:number; nativeBlocked?:boolean;history:Array<{at:number; text:string; source:string}>; }
 export interface Settings { visible:boolean; size:number; x?:number; y?:number; notifications:boolean; systemNotifications:boolean; reducedMotion:boolean; clickSquish:boolean; clickParticles:boolean;mini:boolean; font:string; mono:string; fontSize:number; fontOverride:boolean; excluded:string[]; character:string; notificationTypes:Activity[]; sendKey:'enter'|'ctrl-enter'; idleActions:boolean;idleFrequency:number;animationSpeed:number; }
 export interface PetState { schemaVersion:3; conversations:Record<string,Conversation>; settings:Settings; seen:string[]; notices:Notice[]; trackedCid?:string; }
 export interface Notice {id:string;cid:string;at:number;kind:Activity;title:string;caption:string;target?:NoticeTarget;}
@@ -113,14 +113,16 @@ export function reconcileNativeActivity(s:PetState,e:NativeActivityObservation,f
  if(state==='error')c.handledAt=Math.max(c.handledAt??0,c.attentionAt??c.at);
  return true;
 }
+/** The seen list is bounded, so a quiet conversation also remembers its own lifecycle event. */
+function alreadyApplied(s:PetState,e:PetEvent){return s.seen.includes(e.id)||s.conversations[e.cid]?.lifecycleId===e.id;}
 /** Current in-memory bridge snapshots may restore an already seen lifecycle,
  * without duplicating notifications/history. An empty/new bridge proves nothing. */
 export function reconcileActivity(s:PetState,e:PetEvent,foregroundCid?:string):boolean{
  if(!validEvent(e)||s.settings.excluded.includes(e.cid))return false;
- if(!s.seen.includes(e.id))return apply(s,e,foregroundCid);
+ if(!alreadyApplied(s,e))return apply(s,e,foregroundCid);
  const c=s.conversations[e.cid];if(!c)return false;
  if(e.source==='hook'&&c.state==='unknown'&&e.at>=(c.lifecycleAt??0)&&e.at>(c.waitClearedAt??0)&&!e.recovered){
-  const state=lifecycleState(e);if(!state)return false;if(e.publicReset===true)c.answer='';c.state=state;c.lifecycleAt=e.at;c.source='hook';c.at=Math.max(c.at,e.at);
+  const state=lifecycleState(e);if(!state)return false;if(e.publicReset===true)c.answer='';c.state=state;c.lifecycleAt=e.at;c.lifecycleId=e.id;c.source='hook';c.at=Math.max(c.at,e.at);
   c.caption=e.tool?`工具：${e.tool.slice(0,140)}`:state==='done'?(c.answer?c.answer.replace(/\s+/g,' ').slice(0,180):'工作已完成'):state==='error'?'工作發生錯誤':state==='working'?'背景執行中':'思考中';return true;
  }
  if(e.source==='visible-ui'&&['waiting','error'].includes(e.public??'')&&['working','thinking','waiting','unknown','error'].includes(c.state)&&e.at>(c.lifecycleAt??0)&&e.at>=(c.visibleAt??0)&&e.at>(c.waitClearedAt??0)&&c.state!==e.public){c.state=e.public as Activity;c.source='visible-ui';c.visibleAt=e.at;c.caption=c.state==='waiting'?'原介面顯示需要處理':'原介面顯示錯誤';return true;}
@@ -134,7 +136,7 @@ function addNotice(s:PetState,c:Conversation,at:number,id:string,foregroundCid?:
  c.unread=true;
 }
 export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
-  if(!validEvent(e)||s.seen.includes(e.id)||s.settings.excluded.includes(e.cid))return false;
+  if(!validEvent(e)||alreadyApplied(s,e)||s.settings.excluded.includes(e.cid))return false;
   const old=s.conversations[e.cid];
   if(old&&e.source==='hook'&&e.at<(old.lifecycleAt??old.at)){
    if(e.lateTerminal!==true||e.event!=='Stop'||e.fullyIdle!==true&&e.error!==true)return false;
@@ -158,7 +160,7 @@ export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
   const c=s.conversations[e.cid]??={cid:e.cid,state:'idle',at:0,source:e.source,title:'',answer:'',caption:'',draft:'',unread:false,dismissedAt:0,history:[]};
   const previous=c.state;
   if(e.source==='public-transcript'){c.progressAt=e.at;if(!e.public||e.public===c.answer)return false;c.answer=e.public.slice(0,32000);c.caption=c.answer.replace(/\s+/g,' ').slice(0,180);c.at=Math.max(c.at,e.at);for(const n of s.notices)if(n.cid===c.cid&&n.at===(c.lifecycleAt??0)&&n.kind===c.state)n.caption=c.caption;return true;}
-  if(e.source==='hook'){c.lifecycleAt=e.at;if(e.publicReset===true)c.answer='';}else c.visibleAt=e.at;
+  if(e.source==='hook'){c.lifecycleAt=e.at;c.lifecycleId=e.id;if(e.publicReset===true)c.answer='';}else c.visibleAt=e.at;
   if(e.source==='hook'){
    const next=lifecycleState(e);
    if(e.recovered&&next!=='done'&&next!=='error'){

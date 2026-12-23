@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {initial,apply,activities,activitySummary,markUnconfirmed,migrate,preferred,ActionScheduler,validateCharacter,Character,PetEvent} from '../core';import {transform} from '../hook';
+import test from 'node:test';import assert from 'node:assert/strict';import {initial,acknowledge,apply,activities,activitySummary,markUnconfirmed,migrate,notificationIds,preferred,reconcileActivity,ActionScheduler,validateCharacter,Character,PetEvent} from '../core';import {transform} from '../hook';
 const cid='57e2d580-df43-4eda-b90f-a05b06594033';let seq=0;
 function event(extra:Partial<PetEvent>={}):PetEvent{return {version:1,id:String(++seq),cid,at:Date.now()+seq,event:'PreInvocation',source:'hook',...extra};}
 const character:Character={apiVersion:1,id:'test',name:'Test',image:'assets/test.png',columns:2,rows:2,cellWidth:100,cellHeight:100,anchor:[.5,1],hitbox:[0,0,1,1],fallback:'idle',actions:{idle:{frames:[0,1],fps:5,loop:true},wave:{frames:[2,3],fps:5,loop:false},waiting:{frames:[0],fps:5,loop:true}}};
@@ -72,4 +72,21 @@ test('a finished tracked target hands over to the next working conversation',()=
  apply(s,event({cid:second,event:'PostToolUse'}));
  apply(s,event({cid:third}));
  assert.equal(preferred(s)?.cid,second);
+});
+test('a replayed lifecycle is not a new event after its id left the bounded history',()=>{
+ const second='9c65da71-b4c2-4ef0-961a-b5a3c853a725',s=initial(),wait=event({event:'PreToolUse',tool:'request_user_input'});
+ apply(s,wait);acknowledge(s,cid,notificationIds(s,cid));
+ for(let i=0;i<2000;i++)apply(s,event({cid:second,event:'PostToolUse'}));
+ assert.equal(s.seen.includes(wait.id),false);
+ for(const state of [s,migrate(structuredClone(s))]){
+  markUnconfirmed(state);
+  assert.equal(reconcileActivity(state,wait),true);
+  assert.equal(state.conversations[cid].state,'waiting');
+  assert.deepEqual(notificationIds(state,cid),[]);
+  assert.equal(state.conversations[cid].history.length,1);
+  assert.equal(apply(state,wait),false);
+  // Another event can carry the same timestamp and is still new.
+  assert.equal(apply(state,event({at:wait.at,event:'PostToolUse'})),true);
+  assert.equal(state.conversations[cid].state,'thinking');
+ }
 });
