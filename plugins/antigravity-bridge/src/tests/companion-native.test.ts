@@ -444,6 +444,47 @@ test('a Desktop turn starting during sampling cannot publish an unfinished reply
   assert.equal((await events()).status,'confirmed');
 });
 
+test('a failed cloud check reports the same unavailable state as a failed activity check and sends nothing', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const projectId = randomUUID(), trajectoryId = randomUUID();
+  const workspace = 'file:///C:/isolated/companion';
+  const transcript = log(...first);
+  let failing: 'activity' | 'cloud' | undefined;
+  let sends = 0;
+  const source = localCompanionSource({configured:true,
+    activitySnapshot: async ([cid]) => {
+      if (failing === 'activity') throw Error('native-snapshot-unavailable');
+      return [{cid, observedAt:1, source:'native-summary', present:true, state:'idle', mode:'inactive'}];
+    },
+    conversationCloud: async () => {
+      if (failing === 'cloud') throw Error('native-snapshot-unavailable');
+      return false;
+    },
+    async call(method) {
+      switch (method) {
+        case 'ReadProject': return {project:{id:projectId, backendType:1, projectResources:{resources:[{folderUri:workspace}]}}};
+        case 'GetConversationMetadata': return {metadata:{projectId, workspaceUris:[workspace]}, trajectoryId, numSteps:stepsIn(transcript)};
+        case 'GetUserSettings': return {userSettings:{lastSelectedCascadeModel:246}};
+        case 'GetUserStatus': return availableModels;
+        case 'SendUserCascadeMessage': sends++; return {};
+        default: assert.fail(method);
+      }
+    }} as RpcClient, projectId, () => transcript, workspace);
+  const adapter = new NativeCompanion(file, {projectId, label:'碎碎念 QA', conversations:[binding]}, source);
+  const ask = {target:{conversationId:binding.id}, text:'QA', trigger:'text', memories:[], persona:{tone:'warm', revision:1, instructions:''}};
+  for (failing of ['activity', 'cloud'] as const) {
+    const id = randomUUID();
+    const response = await adapter.handle(id, 'backend.v1.turns.submit', ask);
+    assert.deepEqual([failing, response.status, response.code], [failing, 'failed', 'companion-native-state-unavailable']);
+    assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value, undefined);
+  }
+  assert.equal(sends, 0);
+  failing = undefined;
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).status, 'confirmed');
+  assert.equal(sends, 1);
+});
+
 test('native synchronization waits for a stable step count and retains the previous snapshot across restart', async () => {
   const file = path.join(createTestDirectory(), 'native.json');
   const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};

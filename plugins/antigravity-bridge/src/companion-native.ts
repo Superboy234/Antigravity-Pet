@@ -213,7 +213,8 @@ export function localCompanionSource(rpc: RpcClient, projectId: string, transcri
     function checkSendState(state: string) {
       if (mode === 'send' && (state === 'working' || state === 'waiting')) throw Error('companion-turn-unresolved');
     }
-    const [beforeState, cloud] = await Promise.all([activityState(binding.cid), rpc.conversationCloud?.(binding.cid)]);
+    const [beforeState, cloud] = await Promise.all([activityState(binding.cid),
+      rpc.conversationCloud?.(binding.cid).catch(() => {throw Error('companion-native-state-unavailable');})]);
     if (cloud !== false) throw Error('companion-native-scope-mismatch');
     checkSendState(beforeState);
     // A live activity snapshot can describe a busy CID while its transcript is still incomplete.
