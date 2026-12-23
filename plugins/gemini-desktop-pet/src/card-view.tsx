@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useLayoutEffect,useMemo,useReducer,useRef,useState} from 'react';
 import type {QuestionView} from './bridge';
 import {Icon} from './icons';
 import {NoticeList,StatusIcon,useSwipeDismiss} from './notice-list';
@@ -122,6 +122,47 @@ export function frontCardSwipeAttrs(swipe:{swiping:boolean;exiting:boolean},isPe
   };
 }
 
+export interface ReplyDraft {
+  text:string;
+  error:string;
+  sending:boolean;
+}
+
+export interface ReplyState {
+  cid:string|null;
+  drafts:Record<string,ReplyDraft>;
+}
+
+export type ReplyAction=
+  |{type:'open'|'close'|'send'|'sent';cid:string}
+  |{type:'edit';cid:string;text:string}
+  |{type:'failed';cid:string;error:string};
+
+export const noReplies:ReplyState={cid:null,drafts:{}};
+const emptyReply:ReplyDraft={text:'',error:'',sending:false};
+
+// Inline replies, one draft per conversation. `cid` is the conversation whose
+// reply box is open. A draft and its send result never leave their conversation:
+// what the box shows is always what was written for the conversation it sends to.
+export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
+  const {cid}=action;
+  const draft=state.drafts[cid];
+  const put=(next:ReplyDraft):ReplyState=>({...state,drafts:{...state.drafts,[cid]:next}});
+  switch(action.type){
+    case 'open':return {...state,cid};
+    case 'edit':return put({text:action.text,error:'',sending:false});
+    case 'send':return put({...(draft??emptyReply),error:'',sending:true});
+    case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false}):state;
+    case 'sent':
+      if(!draft?.sending)return state;
+      // falls through
+    case 'close':{
+      const {[cid]:_,...drafts}=state.drafts;
+      return {cid:state.cid===cid?null:state.cid,drafts};
+    }
+  }
+}
+
 interface CardLayoutState {
   visible:boolean;
   width:number;
@@ -242,10 +283,9 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   const [permissionFeedback,setPermissionFeedback]=useState<{id:string;cid:string;text:string}>();
   const [copiedCmd,setCopiedCmd]=useState(false);
-  const [replyCid,setReplyCid]=useState<string|null>(null);
-  const [replyText,setReplyText]=useState('');
-  const [replySending,setReplySending]=useState(false);
-  const [replyError,setReplyError]=useState('');
+  const [replies,dispatchReply]=useReducer(replyReducer,noReplies);
+  const replyCid=replies.cid;
+  const replyError=(replyCid&&replies.drafts[replyCid]?.error)||'';
   const [dismissed,setDismissed]=useState<Record<string,string>>({});
   const [stackExpanded,setStackExpanded]=useState(false);
 
@@ -305,10 +345,8 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   // Close inline reply if the target activity disappears or switches to menu/permission/mini.
   useEffect(()=>{
-    if(!replyCid||menuOpen||data.miniOpen||!visibleActivities.some(item=>item.cid===replyCid&&!item.question)){
-      setReplyCid(null);
-      setReplyText('');
-      setReplyError('');
+    if(replyCid&&(menuOpen||data.miniOpen||!visibleActivities.some(item=>item.cid===replyCid&&!item.question))){
+      dispatchReply({type:'close',cid:replyCid});
     }
   },[replyCid,menuOpen,data.miniOpen,visibleActivities]);
 
@@ -352,12 +390,11 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       if(menuOpen){
         if(performance.now()-menuOpenedAt.current<250)return;
         void run('menu-close').catch(onError);
-      }else if(replyOpen){
-        setReplyCid(null);
-        setReplyError('');
+      }else if(replyOpen&&replyCid){
+        dispatchReply({type:'close',cid:replyCid});
       }
     });
-  },[menuOpen,replyOpen,onError]);
+  },[menuOpen,replyOpen,replyCid,onError]);
 
   // Menu keyboard navigation (ArrowUp/ArrowDown/Home/End/Escape).
   useEffect(()=>{
@@ -425,8 +462,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     if(item.question)return;
     const sig=activitySignature(item);
     setDismissed(prev=>({...prev,[item.cid]:sig}));
-    setReplyCid(current=>current===item.cid?null:current);
-    setReplyError('');
+    dispatchReply({type:'close',cid:item.cid});
     void run('dismiss-activity',{cid:item.cid}).catch(()=>{});
   },[]);
 
@@ -474,36 +510,21 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     }
   };
 
-  const handleCloseReply=useCallback(()=>{
-    setReplyCid(null);
-    setReplyError('');
-    setReplyText('');
-  },[]);
+  const handleCloseReply=useCallback((cid:string)=>dispatchReply({type:'close',cid}),[]);
 
-  const handleOpenReply=useCallback((cid:string)=>{
-    setReplyError('');
-    setReplyCid(cid);
-  },[]);
+  const handleOpenReply=useCallback((cid:string)=>dispatchReply({type:'open',cid}),[]);
 
-  const handleSubmitReply=async(targetCid:string)=>{
-    if(!targetCid||replySending)return;
-    const text=replyText.trim();
-    if(!text)return;
-    setReplySending(true);
-    setReplyError('');
+  const handleSubmitReply=async(cid:string)=>{
+    const draft=replies.drafts[cid];
+    const text=draft?.text.trim();
+    if(!text||draft.sending)return;
+    dispatchReply({type:'send',cid});
     try{
-      const result=await run('inline-reply',{conversationId:targetCid,text});
-      if(result?.ok||result?.fallbackMini){
-        setReplyText('');
-        setReplyCid(null);
-        setReplyError('');
-      }else{
-        setReplyError(typeof result?.error==='string'&&result.error?result.error:'無法送出追問');
-      }
+      const result=await run('inline-reply',{conversationId:cid,text});
+      if(result?.ok||result?.fallbackMini)dispatchReply({type:'sent',cid});
+      else dispatchReply({type:'failed',cid,error:typeof result?.error==='string'&&result.error?result.error:'無法送出追問'});
     }catch(err:any){
-      setReplyError(err?.message||'無法送出追問');
-    }finally{
-      setReplySending(false);
+      dispatchReply({type:'failed',cid,error:err?.message||'無法送出追問'});
     }
   };
 
@@ -750,7 +771,9 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const backLayers=(showFrontActivity&&!showNotices&&!replyOpen)?Math.min(2,Math.max(0,totalStackCount-1)):0;
   const frontCanExpand=backLayers>0&&!isPermission&&!replyOpen;
 
-  const renderInlineReply=(targetCid:string)=><>
+  const renderInlineReply=(targetCid:string)=>{
+    const {text,error:sendError,sending}=replies.drafts[targetCid]??emptyReply;
+    return <>
     <form
       className="activity-inline-reply"
       onSubmit={e=>{e.preventDefault();void handleSubmitReply(targetCid);}}>
@@ -760,16 +783,16 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         className="activity-reply-input"
         placeholder="輸入追問，Enter 送出…"
         aria-label="追問輸入"
-        value={replyText}
-        disabled={replySending}
+        value={text}
+        disabled={sending}
         onCompositionStart={()=>{composing.current=true;}}
         onCompositionEnd={()=>{composing.current=false;}}
-        onChange={e=>{setReplyText(e.target.value);if(replyError)setReplyError('');}}
+        onChange={e=>dispatchReply({type:'edit',cid:targetCid,text:e.target.value})}
         onKeyDown={e=>{
           if(e.key==='Escape'){
             e.preventDefault();
             e.stopPropagation();
-            handleCloseReply();
+            handleCloseReply(targetCid);
             return;
           }
           if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.metaKey&&!e.ctrlKey&&
@@ -784,12 +807,13 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         aria-label="送出追問"
         data-tip="送出"
         data-tip-pos="left"
-        disabled={replySending||!replyText.trim()}>
+        disabled={sending||!text.trim()}>
         <Icon name="send" size={14}/>
       </button>
     </form>
-    {replyError&&<p className="activity-reply-error" role="alert">{replyError}</p>}
-  </>;
+    {sendError&&<p className="activity-reply-error" role="alert">{sendError}</p>}
+    </>;
+  };
 
   const mode=menuOpen?'menu':(showNotices||isExpandedActivityStack)?'notices':activity?'activity':'empty';
 
@@ -885,7 +909,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
                 data-tip-pos="left"
                 aria-expanded={replyCid===activity.cid}
                 onClick={()=>{
-                  if(replyCid===activity.cid)handleCloseReply();
+                  if(replyCid===activity.cid)handleCloseReply(activity.cid);
                   else handleOpenReply(activity.cid);
                 }}>
                 <Icon name="reply" size={14}/>
@@ -972,7 +996,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
             reduced={reduced}
             replyOpen={replyCid===item.cid}
             onOpenReply={handleOpenReply}
-            onCloseReply={handleCloseReply}
+            onCloseReply={()=>handleCloseReply(item.cid)}
             onDismiss={handleDismissItem}
             onNavigate={handleNavigateActivity}
             onSyncGlass={scheduleGlassSync}
