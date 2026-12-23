@@ -1,11 +1,19 @@
 // Decisions of the main process that need no Electron, kept here so they can be tested.
-import {UUID,type Notice} from './core';
+import {noticeDestination,UUID,type Notice} from './core';
 
 /** The conversation a quick chat is asked to open; nothing given means a new chat. */
 export function requestedConversation(value:unknown):string|undefined{
  if(!value)return;
  if(typeof value!=='string'||!UUID.test(value))throw Error('Invalid conversation');
  return value;
+}
+
+/** The conversation an activity card opens. A child conversation opens its parent,
+ * like its notice does; the last native snapshot knows it before any notice exists. */
+export function activityDestination(notices:Notice[],cid:string,observed:string|undefined):string{
+ if(observed&&UUID.test(observed))return observed;
+ const notice=notices.filter(n=>n.cid===cid&&n.target).at(-1);
+ return notice?noticeDestination(notice):cid;
 }
 
 /** The conversation a hidden quick chat turns to when it is opened again. Plain

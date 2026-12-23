@@ -17,7 +17,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,migrate,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch} from './io';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
-import {addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
+import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -36,6 +36,7 @@ let trayIcon:Electron.NativeImage|undefined;
 let avatarDataUri='';
 const lastGlassRects=new Map<'win'|'card'|'mini',{rects:GlassRectInput[];sigma:number}>();
 const dismissedActivityTurns=new Map<string,number>();
+const activityTargets=new Map<string,string>();
 let glassPreset:GlassPresetChoice=DEFAULT_GLASS_PRESET;
 let glassTransparency=DEFAULT_GLASS_TRANSPARENCY;
 let uiStateTimer:NodeJS.Timeout|undefined;
@@ -1365,7 +1366,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      const card=list.find(c=>c.cid===p?.cid)??list[resolveActivityIndex(list)];
      if(!card||p?.cid!==card.cid)return;
      openingActivityCid=card.cid;broadcast();
-     try{await navigate(card.cid);}finally{openingActivityCid=undefined;broadcast();}
+     try{await navigate(activityDestination(state.notices,card.cid,activityTargets.get(card.cid)));}finally{openingActivityCid=undefined;broadcast();}
      return;
     }
     if(op==='answer-activity'){
@@ -1605,6 +1606,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     for(const cid of requested)pending.delete(cid);
     for(const e of items){
      const c=state.conversations[e.cid];
+     if(e.present&&e.noticeTarget)activityTargets.set(e.cid,e.noticeTarget.cid);
      if(c&&!state.settings.excluded.includes(e.cid)&&e.observedAt>=Math.max(c.lifecycleAt??0,c.visibleAt??0,c.nativeObservedAt??0)){
       if(e.question&&e.question.cid===e.cid&&attemptedQuestions.get(e.cid)!==e.question.id)pending.set(e.cid,e.question);
       if(!['working','thinking'].includes(e.state))detailsChanged=completedTools.delete(e.cid)||detailsChanged;

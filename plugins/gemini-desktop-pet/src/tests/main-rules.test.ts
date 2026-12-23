@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {apply,initial,markUnconfirmed,reconcileActivity,type PetEvent} from '../core';
-import {addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from '../main-rules';
+import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from '../main-rules';
 
 const cid='00000000-0000-4000-8000-000000000001';
 
@@ -50,4 +50,15 @@ test('a new chat never opens on the conversation of a hidden draft', () => {
  assert.equal(composerTarget(cid,{cid:other},false),other);
  assert.equal(composerTarget(cid,{fresh:true},true),cid);
  assert.equal(composerTarget(cid,{cid:other},true),cid);
+});
+
+test('the card of a child conversation opens the same conversation as its notice', () => {
+ const parent='00000000-0000-4000-8000-000000000002',s=initial();
+ assert.equal(activityDestination(s.notices,cid,undefined),cid);
+ assert.equal(activityDestination(s.notices,cid,parent),parent);
+ apply(s,{version:1,cid,id:'done',at:1000,event:'Stop',source:'hook',fullyIdle:true});
+ assert.equal(activityDestination(s.notices,cid,undefined),cid);
+ s.notices[0].target={cid:parent};
+ assert.equal(activityDestination(s.notices,cid,undefined),parent);
+ assert.equal(activityDestination(s.notices,parent,undefined),parent);
 });
