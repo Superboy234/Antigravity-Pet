@@ -204,6 +204,19 @@ function atomicCopyFile(src:string,dest:string){
  }
 }
 
+// On a case-insensitive file system a wanted file whose name differs only in case from a stale one is
+// the very same directory entry, so deleting the stale name would delete the file that was just written.
+function isCaseAlias(rootDir:string,rel:string,wanted:string|undefined):boolean{
+ if(wanted===undefined)return false;
+ try{
+  const a=fs.statSync(path.join(rootDir,rel),{bigint:true});
+  const b=fs.statSync(path.join(rootDir,wanted),{bigint:true});
+  return a.dev===b.dev&&a.ino===b.ino;
+ }catch{
+  return false;
+ }
+}
+
 function backupDirPath(dataDir:string){
  return path.join(dataDir,'hot-backups','prev');
 }
@@ -278,9 +291,10 @@ export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string)
    if(installedMap.get(rel)===sourceMap.get(rel))continue;
    atomicCopyFile(path.join(check.sourceDir,rel),path.join(pluginDir,rel));
   }
+  const sourceByLower=new Map([...sourceMap.keys()].map(rel=>[rel.toLowerCase(),rel] as const));
   for(const rel of installedMap.keys()){
    if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
-   if(!sourceMap.has(rel)){
+   if(!sourceMap.has(rel)&&!isCaseAlias(pluginDir,rel,sourceByLower.get(rel.toLowerCase()))){
     try{fs.unlinkSync(path.join(pluginDir,rel));}catch{}
    }
   }
@@ -320,9 +334,10 @@ export function rollbackFromBackup(pluginDir:string,dataDir:string):HotRollbackR
    const norm=normalizeRelPath(rel);
    atomicCopyFile(path.join(dir,'files',norm),path.join(pluginDir,norm));
   }
+  const keepByLower=new Map([...keep].map(rel=>[rel.toLowerCase(),rel] as const));
   for(const rel of currentMap.keys()){
    if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
-   if(!keep.has(rel)){
+   if(!keep.has(rel)&&!isCaseAlias(pluginDir,rel,keepByLower.get(rel.toLowerCase()))){
     try{fs.unlinkSync(path.join(pluginDir,rel));}catch{}
    }
   }

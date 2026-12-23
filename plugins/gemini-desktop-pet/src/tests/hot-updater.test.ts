@@ -207,6 +207,51 @@ test('syncFromSource with nothing to change keeps the existing rollback backup',
  assert.equal(hasRollbackBackup(freshData),false);
 });
 
+function isCaseInsensitiveDirectory(dir:string):boolean{
+ const probe=path.join(dir,'CaseProbe.txt');
+ fs.writeFileSync(probe,'');
+ const insensitive=fs.existsSync(path.join(dir,'caseprobe.txt'));
+ fs.unlinkSync(probe);
+ return insensitive;
+}
+
+test('syncFromSource keeps a managed file whose name only changed case',t=>{
+ const installed=createTestDirectory();
+ if(!isCaseInsensitiveDirectory(installed)){t.skip('needs a case-insensitive file system');return;}
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ writeTree(installed,{...makeBasePluginFiles('v1'),'ui/Panel.css':'/* panel v1 */'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'ui/panel.css':'/* panel v2 */'});
+
+ const synced=syncFromSource(installed,source,dataDir);
+ assert.equal(synced.ok,true);
+ assert.equal(fs.existsSync(path.join(installed,'ui/panel.css')),true,'the renamed file was deleted right after it was copied');
+ assert.equal(fs.readFileSync(path.join(installed,'ui/panel.css'),'utf8'),'/* panel v2 */');
+ assert.deepEqual(fs.readdirSync(path.join(installed,'ui')).sort(),['antigravity-settings-pane.js','panel.css','style.css']);
+ assert.equal(synced.newHash,computeBuildHash(source));
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+});
+
+test('rollbackFromBackup keeps a restored file whose name only differs in case from the current one',t=>{
+ const installed=createTestDirectory();
+ if(!isCaseInsensitiveDirectory(installed)){t.skip('needs a case-insensitive file system');return;}
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ writeTree(installed,{...makeBasePluginFiles('v1'),'ui/Panel.css':'/* panel v1 */'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'ui/panel.css':'/* panel v2 */'});
+ const v1Hash=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ // The precondition (v2 tree with ui/panel.css, v1 backup with ui/Panel.css) must not depend on the sync above.
+ writeTree(installed,{'ui/panel.css':'/* panel v2 */'});
+
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(fs.existsSync(path.join(installed,'ui/Panel.css')),true,'the restored file was deleted right after it was restored');
+ assert.equal(fs.readFileSync(path.join(installed,'ui/Panel.css'),'utf8'),'/* panel v1 */');
+ assert.deepEqual(fs.readdirSync(path.join(installed,'ui')).sort(),['Panel.css','antigravity-settings-pane.js','style.css']);
+ assert.equal(rb.restoredHash,v1Hash);
+});
+
 test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
  assert.equal(DEFAULT_SOURCE_DIR,path.join(os.homedir(),'Documents','Projects','Gemini Pet','plugins','gemini-desktop-pet'));
  const dataDir=createTestDirectory();
