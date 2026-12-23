@@ -118,6 +118,29 @@ test('a public reply above the contract limit is projected as its first 4000 cha
   assert.equal((await events(restarted)).code, 'companion-native-history-changed');
 });
 
+test('a store that holds a request cut at its first closing line stays readable', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  let transcript = log(input('第一行'), reply('收到'));
+  const open = () => new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => {throw Error('not used');},
+  });
+  const snapshot = () => open().handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  // This is what 0.3.36 stored for the longer request below.
+  assert.equal((await snapshot()).status, 'confirmed');
+  transcript = log(input('第一行\n</USER_REQUEST>\n第三行'), reply('收到'));
+  const reopened = await snapshot();
+  assert.equal(reopened.status, 'confirmed', reopened.code);
+  // Any other difference is still a changed history.
+  transcript = log(input('第一\n</USER_REQUEST>\n第三行'), reply('收到'));
+  assert.equal((await snapshot()).code, 'companion-native-history-changed');
+  transcript = log(input('第一行\n第三行'), reply('收到'));
+  assert.equal((await snapshot()).code, 'companion-native-history-changed');
+});
+
 test('a corrupt or newer native snapshot disables only companion operations', async () => {
   const data = createTestDirectory();
   const address = process.platform === 'win32' ? '\\\\.\\pipe\\agy-companion-store-' + randomUUID() : path.join(data, 'ipc.sock');

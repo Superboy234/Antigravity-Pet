@@ -395,6 +395,11 @@ export function nativeCompanionForManaged(data: string, rpc: RpcClient, env = pr
   return openNativeCompanion(snapshot, scope, source, persona, memoryRule, approval);
 }
 
+/** Until 0.3.36 the text of a request was stored only up to its first closing line. */
+function storedBeforeFirstClosingLine(text: string) {
+  return text.split(/\r?\n<\/USER_REQUEST>(?=\r?\n|$)/, 1)[0];
+}
+
 /** Only explicit user input and public planner replies enter the projection. */
 export function projectNativeTurns(raw: string, idle: boolean, throughStep?: number, failedTurns: FailedNativeTurn[] = []): ProjectedTurn[] {
   const invalid = () => Error('companion-native-history-gap');
@@ -671,7 +676,8 @@ export class NativeCompanion {
       if (previous.some((turn, index) => {
         const match = fresh[index];
         return !match || match.inputStep !== turn.inputStep || match.replyStep !== turn.replyStep ||
-          match.at !== turn.at || companionNativeText(match.text,turn.trigger) !== turn.text || match.reply !== turn.reply;
+          match.at !== turn.at || match.reply !== turn.reply || companionNativeText(match.text,turn.trigger) !== turn.text &&
+            !(turn.trigger === 'native' && storedBeforeFirstClosingLine(match.text) === turn.text);
       })) throw Error('companion-native-history-changed');
       const incoming = fresh.slice(previous.length);
       const operation = this.pending(binding.id);
