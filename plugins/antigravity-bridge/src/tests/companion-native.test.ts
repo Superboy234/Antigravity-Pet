@@ -75,6 +75,49 @@ test('a Pet message containing the closing tag of a user request settles its own
   assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value, {...sent, phase:'finished', status:'confirmed'});
 });
 
+test('a public reply above the contract limit is projected as its first 4000 characters and stays stable across syncs', async () => {
+  const limit = 4000;
+  assert.equal(projectNativeTurns(log(input('問題'), reply('x'.repeat(limit + 1))), true)[0].reply, 'x'.repeat(limit));
+  assert.equal(projectNativeTurns(log(input('問題'), reply('y'.repeat(limit))), true)[0].reply, 'y'.repeat(limit));
+  const parts = log(input('問題'), reply('a'.repeat(2500)), reply('b'.repeat(2500)), input('下一題'), reply('好'));
+  assert.deepEqual(projectNativeTurns(parts, true).map(turn => [turn.inputStep, turn.replyStep, turn.reply]),
+    [[0, 2, 'a'.repeat(2500) + '\n\n' + 'b'.repeat(1498)], [3, 4, '好']]);
+  // The cut never leaves half of a surrogate pair.
+  assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(limit - 1) + '🍵尾')), true)[0].reply, 'z'.repeat(limit - 1));
+  assert.equal(projectNativeTurns(log(input('問題'), reply('z'.repeat(limit - 2) + '🍵尾')), true)[0].reply, 'z'.repeat(limit - 2) + '🍵');
+  // Only the reply is shortened. A user input above the limit and an unfinished turn remain gaps.
+  assert.throws(() => projectNativeTurns(log(input('q'.repeat(limit + 1)), reply('好')), true), /history-gap/);
+  assert.throws(() => projectNativeTurns(log(input('問題'), {...reply('x'.repeat(limit + 1)), status:'RUNNING'}), true), /history-gap/);
+
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  let transcript = log(input('請寫長文'), reply('長'.repeat(limit)), reply('尾'.repeat(limit)));
+  const source = {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async () => {assert.fail('must not dispatch');},
+    inputIds:async () => new Map<number, string>(),
+  };
+  const adapter = new NativeCompanion(file, scope, source);
+  const events = (target: NativeCompanion) => target.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  const started = await events(adapter);
+  assert.equal(started.status, 'confirmed', started.code);
+  assert.ok(isEventPage(started.value));
+  assert.deepEqual(started.value.completed.map(row => row.turn.reply), ['長'.repeat(limit)]);
+  // The stored snapshot equals a later projection of the same transcript, also after a restart.
+  assert.deepEqual((await events(adapter)).value, started.value);
+  const restarted = new NativeCompanion(file, scope, source);
+  assert.deepEqual((await events(restarted)).value, started.value);
+  transcript += log({...input('下一題'), step_index:3}, {...reply('好'), step_index:4});
+  const history = (await restarted.handle(randomUUID(), 'backend.v1.conversations.get', {id:binding.id})).value;
+  assert.ok(isHistory(history));
+  assert.deepEqual(history.turns.map(turn => [turn.id, turn.reply.length]), [[started.value.completed[0].turn.id, limit], [history.turns[1].id, 1]]);
+  // A change inside the retained part of an already synchronized reply is still a changed history.
+  transcript = log(input('請寫長文'), reply('短' + '長'.repeat(limit - 1)), reply('尾'.repeat(limit)), input('下一題'), reply('好'));
+  assert.equal((await events(restarted)).code, 'companion-native-history-changed');
+});
+
 test('a corrupt or newer native snapshot disables only companion operations', async () => {
   const data = createTestDirectory();
   const address = process.platform === 'win32' ? '\\\\.\\pipe\\agy-companion-store-' + randomUUID() : path.join(data, 'ipc.sock');

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {COMPANION_VERSION, PAGE_SIZE, companionPrompts, isId, isIndex, isRecord, isReceipt, isTurn, isTurnInput, isText, isPersonaApplication, isMemoryRuleApplication, isUserTrigger,
+import {COMPANION_VERSION, PAGE_SIZE, TEXT_LIMIT, companionPrompts, isId, isIndex, isRecord, isReceipt, isTurn, isTurnInput, isText, isPersonaApplication, isMemoryRuleApplication, isUserTrigger,
   type CompanionDescription, type CompanionOperation, type CompanionReceipt, type CompanionTurn, type TurnInput} from './companion-contract';
 import {result} from './protocol';
 import {atomic} from './storage';
@@ -403,7 +403,10 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
   let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number} | undefined;
   function finish() {
     if (!current) return;
-    const reply = current.replies.join('\n\n');
+    // A turn carries at most TEXT_LIMIT characters of its public reply. The cut never splits a surrogate pair.
+    const joined = current.replies.join('\n\n');
+    const reply = joined.length > TEXT_LIMIT ?
+      joined.slice(0, /[\uD800-\uDBFF]/.test(joined[TEXT_LIMIT-1]) ? TEXT_LIMIT-1 : TEXT_LIMIT) : joined;
     if (current.replyStep === undefined || current.at === undefined || !isText(reply) || !reply.trim()) throw invalid();
     turns.push({inputStep: current.inputStep, text: current.text, replyStep: current.replyStep, reply, at: current.at});
     current = undefined;
