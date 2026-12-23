@@ -101,6 +101,7 @@ export class EventHub extends EventEmitter {
  private watcher?:fs.FSWatcher;
  private poll?:NodeJS.Timeout;
  private queued?:NodeJS.Timeout;
+ private waiting=new Map<string,fs.Stats>();
  health:Health={sources:{}};
  constructor(private data:string,private readTurn=publicTurn){super();}
 
@@ -325,10 +326,13 @@ export class EventHub extends EventEmitter {
    this.restore();
    // Hook filenames are hashes. Use arrival order across batches and the
    // recorded lifecycle timestamp within each batch.
+   // A backlog takes many passes; only files new since the last one need a stat.
+   const waiting=new Map<string,fs.Stats>();
    const names=fs.readdirSync(dir).filter(valid).flatMap(name=>{
     const file=path.join(dir,name);
-    try{return [{file,stat:fs.statSync(file)}];}catch{return [];}
+    try{const stat=this.waiting.get(file)??fs.statSync(file);waiting.set(file,stat);return [{file,stat}];}catch{return [];}
    }).sort((a,b)=>a.stat.mtimeMs-b.stat.mtimeMs||a.file.localeCompare(b.file));
+   this.waiting=waiting;
    const batch:ActivityEvent[]=[];
    const consumed:string[]=[];
    for(const {file,stat} of names.slice(0,200)){
@@ -343,7 +347,7 @@ export class EventHub extends EventEmitter {
    }
    batch.sort(compareHooks);
    this.acceptHooks(batch);
-   for(const file of consumed)try{fs.unlinkSync(file);removed++;}catch{/* Retry on the next pass. */}
+   for(const file of consumed)try{fs.unlinkSync(file);waiting.delete(file);removed++;}catch{/* Retry on the next pass. */}
    this.setHealth('inbox',true,'ready');
   }catch{this.setHealth('inbox',false,'unavailable');}
   finally{

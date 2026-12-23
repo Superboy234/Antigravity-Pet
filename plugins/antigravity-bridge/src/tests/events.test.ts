@@ -71,6 +71,27 @@ test('large hook backlogs drain without a filesystem watcher or retrying invalid
  try{hub.start();watch.mock.restore();const deadline=Date.now()+3000;while(fs.readdirSync(dir).some(n=>/^event-/.test(n))){if(Date.now()>deadline)throw Error('backlog-not-drained');await new Promise(r=>setTimeout(r,10));}assert.equal(accepted.size,450);assert.equal(fs.existsSync(path.join(dir,'ignore_me.json')),true);assert.equal(fs.existsSync(path.join(dir,'malformed.json')),false);assert.equal(hub.health.sources.inbox.ok,true);assert.equal(hub.health.sources['inbox-watch'].code,'polling-fallback');}finally{hub.close();}
 });
 
+test('a hook backlog is examined once per file, not once per file and round, and keeps its arrival order',t=>{
+ const data=createTestDirectory(),dir=path.join(data,'inbox'),hub=new EventHub(data,()=>({})),count=1000;fs.mkdirSync(dir);
+ // File names sort in the opposite order of arrival.
+ const spoolAt=(n:number)=>{
+  const file=path.join(dir,'event-'+String(9999-n)+'.json');
+  fs.writeFileSync(file,JSON.stringify({version:1,id:'event-'+n,cid,at:1000+n,event:'PostToolUse',source:'hook'}));
+  fs.utimesSync(file,1000+n,1000+n);
+ };
+ for(let n=0;n<count;n++)spoolAt(n);
+ const accepted:string[]=[];hub.on('event',e=>{if(e.kind==='activity')accepted.push(e.value.id);});
+ const stat=fs.statSync as (...args:any[])=>any;let examined=0;
+ t.mock.method(fs,'statSync',(file:fs.PathLike,...rest:any[])=>{if(path.dirname(String(file))===dir)examined++;return stat(file,...rest);});
+ try{
+  (hub as any).drain();assert.equal(accepted.length,200);
+  spoolAt(count);
+  for(let round=0;round<10&&fs.readdirSync(dir).length;round++)(hub as any).drain();
+  assert.deepEqual(accepted,Array.from({length:count+1},(_,n)=>'event-'+n));
+  assert.equal(examined,count+1);
+ }finally{hub.close();}
+});
+
 test('bounded snapshots report an initial gap and include latest lifecycle without public content',()=>{
  const hub=new EventHub(createTestDirectory(),()=>({}));
  hub.accept({version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'});
