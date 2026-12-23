@@ -989,6 +989,53 @@ test('native memory sync resumes after offline forgetting and clears the origina
   assert.equal(openMemory().state.ruleSync,undefined);
 });
 
+test('recreated companion files get past the higher rule revisions that the Bridge still has', async () => {
+  const now = Date.UTC(2026, 11, 1);
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  // The Bridge keeps its own state file and refuses a revision below the one it wrote.
+  const saved = {persona:5, memory:20};
+  const attempts: number[] = [];
+  const write = (kind: keyof typeof saved, revision: number) => {
+    attempts.push(revision);
+    if (revision <= saved[kind]) throw new BackendError(`companion-${kind === 'persona' ? 'persona' : 'memory-rule'}-version-conflict`);
+    saved[kind] = revision;
+    return {containerId, revision, state:'written'} as const;
+  };
+  const read = (kind: keyof typeof saved, revision: number) =>
+    revision === saved[kind] ? {containerId, revision, state:'written'} as const : undefined;
+  const {core, memory} = fixture(backend({
+    describe:async () => ({...base, kind:'antigravity', capabilities:{...base.capabilities,
+      persona:live, personaStatus:live, memoryRule:live, create:live, send:live, receipt:live}}),
+    containers:async () => [{id:containerId, kind:'antigravity', label:'QA'}],
+    applyPersona:async (_, persona) => write('persona', persona.revision),
+    personaStatus:async (_, persona) => read('persona', persona.revision),
+    applyMemoryRule:async (_, snapshot) => write('memory', snapshot.revision),
+    memoryRuleStatus:async (_, snapshot) => read('memory', snapshot.revision),
+  }), () => now);
+  await core.refresh();
+  core.newChat();
+  assert.equal(core.settings.revision, 1);
+  await core.applyPersona();
+  assert.deepEqual(attempts, [1, now]);
+  assert.equal(core.settings.revision, now);
+  assert.equal(core.view().canSend, true);
+
+  await core.configureMemoryRule(true);
+  assert.equal(core.view().memoryRule?.status, 'written');
+  assert.equal(core.view().canSend, true);
+  await core.configureMemoryRule(false);
+  assert.equal(memory.state.ruleSync, undefined);
+  assert.equal(core.view().canSend, true);
+
+  // A clock behind the stored revision still reports the conflict, after one retry.
+  saved.persona = now + 5;
+  core.configure({tone:'quiet'});
+  attempts.length = 0;
+  await assert.rejects(core.applyPersona(), /companion-persona-version-conflict/);
+  assert.deepEqual(attempts, [now + 1, now + 2]);
+  assert.equal(core.view().canSend, false);
+});
 test('automatic memory skips tentative or interrogative preferences from either entry point', () => {
   const memory = new MemoryService(repository(initialMemory()), digest);
   const conversationId = randomUUID();

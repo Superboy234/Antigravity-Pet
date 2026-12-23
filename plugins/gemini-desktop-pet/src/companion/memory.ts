@@ -119,16 +119,17 @@ export class MemoryService {
     if (!isMemoryRuleSnapshot(snapshot)) throw Error('companion-memory-rule-too-large');
     return snapshot;
   }
-  enableRuleSync(containerId: string) {
+  /** The clock keeps a recreated store ahead of the revision that the Bridge wrote for the lost one. */
+  enableRuleSync(containerId: string, now: number) {
     const {ruleSync, revision = 0} = this.state;
     if (ruleSync && ruleSync.containerId !== containerId) throw Error('請先撤回原工作區的記憶');
     if (ruleSync?.enabled) return;
-    this.store.put({...this.state, revision:revision+1, ruleSync:{containerId, enabled:true}});
+    this.store.put({...this.state, revision:Math.max(revision+1, now), ruleSync:{containerId, enabled:true}});
   }
-  withdrawRuleSync() {
+  withdrawRuleSync(now: number) {
     const {ruleSync, revision = 0} = this.state;
     if (!ruleSync?.enabled) return;
-    this.store.put({...this.state, revision:revision+1, ruleSync:{...ruleSync, enabled:false}});
+    this.store.put({...this.state, revision:Math.max(revision+1, now), ruleSync:{...ruleSync, enabled:false}});
   }
   confirmRuleSync(containerId: string, revision: number) {
     const {ruleSync} = this.state;

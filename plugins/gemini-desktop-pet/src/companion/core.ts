@@ -220,7 +220,8 @@ export class CompanionCore {
   async applyPersona() {
     if (this.backend?.kind !== 'antigravity' || !companionCan(this.backend, 'persona') || !this.transport.applyPersona ||
         this.containers.length !== 1) throw Error('原生角色規則尚不可用');
-    const {tone, instructions, revision} = this.settings;
+    const {tone, instructions} = this.settings;
+    let {revision} = this.settings;
     const containerId = this.containers[0].id;
     if (this.personaPending) throw Error('正在寫入角色規則');
     this.personaWrites++;
@@ -233,7 +234,15 @@ export class CompanionCore {
           throw Error('角色設定或工作區已變更，請重新確認');
         }
       }
-      return this.transport.applyPersona!(containerId, {tone, instructions, revision});
+      try { return await this.transport.applyPersona!(containerId, {tone, instructions, revision}); }
+      catch (error) {
+        if (!(error instanceof BackendError) || error.code !== 'companion-persona-version-conflict' ||
+            this.disposed || this.settings.revision !== revision) throw error;
+        // Recreated settings count from 1 again while the Bridge still has a higher revision. The user asked for this write.
+        revision = Math.max(revision + 1, this.clock());
+        this.update(state => { state.settings.revision = revision; });
+        return this.transport.applyPersona!(containerId, {tone, instructions, revision});
+      }
     })();
     this.personaPending = pending;
     try {
@@ -249,8 +258,8 @@ export class CompanionCore {
     if (enabled) {
       const container = this.memoryRuleContainer();
       if (!container) throw Error('原生記憶同步尚不可用');
-      this.memory.enableRuleSync(container.id);
-    } else this.memory.withdrawRuleSync();
+      this.memory.enableRuleSync(container.id, this.clock());
+    } else this.memory.withdrawRuleSync(this.clock());
     this.memoryRuleError = undefined;
     this.changed();
     await this.refresh();
