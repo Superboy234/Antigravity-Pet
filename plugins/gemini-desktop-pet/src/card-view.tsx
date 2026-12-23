@@ -79,7 +79,8 @@ export type ExpandTarget='notifications'|'stack'|'none';
 // The collapsed card stack: how many unique items it holds and what expanding
 // it opens. Broadcasts to a collapsed card window carry only noticeCount; the
 // notices themselves arrive once the panel is open, so only those can be
-// matched against the activity cards by conversation.
+// matched against the activity cards by conversation. The activity list goes
+// first: nothing else opens it, while the notices also have the bell.
 export function cardStack(activities:ActivityItem[],noticeCids:string[],noticeCount:number):{total:number;expand:ExpandTarget}{
   const seen=new Set(activities.map(item=>item.cid));
   let total=activities.length;
@@ -89,7 +90,7 @@ export function cardStack(activities:ActivityItem[],noticeCids:string[],noticeCo
       total++;
     }
   }
-  return {total,expand:noticeCount>0?'notifications':activities.length>1&&!activities[0].question?'stack':'none'};
+  return {total,expand:activities.length>1&&!activities[0].question?'stack':noticeCount>0?'notifications':'none'};
 }
 
 // Whether the expanded activity list takes the place of the front card.

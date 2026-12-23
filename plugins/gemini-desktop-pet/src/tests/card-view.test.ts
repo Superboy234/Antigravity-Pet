@@ -22,9 +22,14 @@ test('the expanded list never takes the place of a question or permission card a
 test('expanding a collapsed card stack opens notifications from the badge count alone', () => {
   // Broadcasts to a collapsed card window carry noticeCount and an empty notice list.
   assert.equal(cardStack([card('a')],[],3).expand, 'notifications');
-  assert.equal(cardStack([card('a'),card('b')],[],1).expand, 'notifications');
   assert.equal(cardStack([card('a'),card('b')],[],0).expand, 'stack');
   assert.equal(cardStack([card('a')],[],0).expand, 'none');
+});
+
+test('several activities open their list even while notices are unread', () => {
+  // The bell opens the notices; only the card stack opens the activity list.
+  assert.equal(cardStack([card('a'),card('b')],[],1).expand, 'stack');
+  assert.equal(cardStack([card('a'),card('b'),card('c',{status:'done'})],['c'],1).expand, 'stack');
 });
 
 test('the stack counts a loaded notice once per conversation that has no card', () => {
