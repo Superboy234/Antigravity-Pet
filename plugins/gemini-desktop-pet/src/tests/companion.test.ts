@@ -873,6 +873,28 @@ test('a forgotten or edited memory can be taught again later while older turns s
     core.dispose();
   }
 });
+test('a restore keeps a memory that was forgotten and taught again before the backup', () => {
+  const memory = new MemoryService(repository(initialMemory()), digest);
+  const conversationId = randomUUID();
+  const teach = (at: number) => {
+    const id = randomUUID();
+    memory.consume({epoch:randomUUID(), cursor:1, revision:1, completed:[{conversationId,
+      turn:{id, sequence:1, at, trigger:'native', text:'我喜歡週末爬山', reply:'好'}}]}, true);
+    return id;
+  };
+  memory.forget(teach(1000), 2000);
+  const again = teach(3000);
+  const backup = structuredClone(memory.state);
+  const key = digest('我喜歡週末爬山');
+  const restored = (suppressed: string[], at?: number) => restoreMemorySnapshot(
+    {...initialMemory(), suppressed, ...(at === undefined ? {} : {suppressedAt:{[key]:at}})}, backup, digest).entries.map(entry => entry.id);
+  assert.deepEqual(restored([]), [again]);
+  // The same forgetting that the backup already knows.
+  assert.deepEqual(restored([key], 2000), [again]);
+  // Forgotten once more after the backup, or at an unknown time.
+  assert.deepEqual(restored([key], 4000), []);
+  assert.deepEqual(restored([key]), []);
+});
 test('memory rule snapshots version learned, edited and forgotten entries without exporting chat identifiers', async () => {
   const state = repository(initialMemory());
   let memory = new MemoryService(state, digest);

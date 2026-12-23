@@ -69,6 +69,9 @@ export function restoreMemorySnapshot(current: MemoryState, backup: MemoryState,
     if (key in suppressedAt) suppressedAt[key] = Math.max(suppressedAt[key], at);
     else if (!current.suppressed.includes(key)) suppressedAt[key] = at;
   }
+  // An entry in the backup is newer than the backup's own suppression of its text. Only a later one in the current file removes it.
+  const removed = (key: string) => current.suppressed.includes(key) &&
+    !((current.suppressedAt?.[key] ?? Infinity) <= (backup.suppressedAt?.[key] ?? -1));
   const entries = current.entries.filter(entry => !forgotten.has(entry.source.turnId));
   const ids = new Set(current.entries.map(entry => entry.id));
   const sources = new Set(current.entries.map(entry => entry.source.turnId));
@@ -76,7 +79,7 @@ export function restoreMemorySnapshot(current: MemoryState, backup: MemoryState,
   for (const entry of backup.entries) {
     const source = entry.source.turnId;
     const text = normalized(entry.text);
-    if (ids.has(entry.id) || sources.has(source) || texts.has(text) || forgotten.has(source) || suppressed.has(digest(text))) continue;
+    if (ids.has(entry.id) || sources.has(source) || texts.has(text) || forgotten.has(source) || removed(digest(text))) continue;
     entries.push(entry);
     ids.add(entry.id);
     sources.add(source);
