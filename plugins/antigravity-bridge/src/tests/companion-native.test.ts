@@ -28,7 +28,11 @@ const availableModels = {userStatus:{cascadeModelConfigData:{clientModelConfigs:
 
 test('native transcript keeps public text only and does not project a running tail or partial line', () => {
   const raw = log(...first, input('第二筆'), reply('稍後補齊'));
-  assert.deepEqual(projectNativeTurns(raw, false), [{inputStep:0, replyStep:3, text:'原生直接輸入', reply:'公開回覆', at:Date.parse(at)}]);
+  assert.deepEqual(projectNativeTurns(raw, false), [{inputStep:0, replyStep:3, text:'原生直接輸入', reply:'公開回覆', at:Date.parse(at), inputAt:Date.parse(at)}]);
+  // The time of the input is optional, since only the reply time is required.
+  const timed = (created_at: unknown) => projectNativeTurns(log({...input('問題'), created_at}, reply('好')), true)[0].inputAt;
+  assert.equal(timed('2026-11-14T07:58:00Z'), Date.parse('2026-11-14T07:58:00Z'));
+  assert.equal(timed(undefined), undefined);
   assert.equal(projectNativeTurns(raw, true).length, 2);
   assert.throws(() => projectNativeTurns(raw.slice(0,-3), true), /history-gap/);
   assert.throws(() => projectNativeTurns(log({...input('跳號'), step_index: 8},reply('回覆')), true), /history-gap/);

@@ -873,6 +873,23 @@ test('a forgotten or edited memory can be taught again later while older turns s
     core.dispose();
   }
 });
+test('a message sent before a memory was forgotten does not teach it again when its reply arrives later', () => {
+  const memory = new MemoryService(repository(initialMemory()), digest);
+  const conversationId = randomUUID();
+  const teach = (inputAt: number | undefined, at: number) => memory.consume({epoch:randomUUID(), cursor:1, revision:1, completed:[{conversationId,
+    turn:{id:randomUUID(), sequence:1, at, ...(inputAt === undefined ? {} : {inputAt}), trigger:'native', text:'我喜歡週末爬山', reply:'好'}}]}, true);
+  teach(1000, 1500);
+  memory.forget(memory.state.entries[0].id, 5000);
+  teach(4000, 6000);
+  assert.equal(memory.state.entries.length, 0);
+  teach(7000, 8000);
+  assert.equal(memory.state.entries.length, 1);
+  // An older Bridge reports the reply time only.
+  memory.forget(memory.state.entries[0].id, 9000);
+  teach(undefined, 9500);
+  assert.equal(memory.state.entries.length, 1);
+});
+
 test('a restore keeps a memory that was forgotten and taught again before the backup', () => {
   const memory = new MemoryService(repository(initialMemory()), digest);
   const conversationId = randomUUID();

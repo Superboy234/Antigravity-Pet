@@ -33,7 +33,7 @@ interface NativeSource {
   inputIds?(binding: Binding, trajectoryId: string, steps: number[]): Promise<Map<number, string>>;
 }
 /** The text is complete here, so that it can be compared with a sent message. Only its stored form is shortened. */
-type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number};
+type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number; inputAt?: number};
 type RecordedTurn = CompanionTurn & {inputStep: number; replyStep: number};
 type RecordedMessage = {
   id: string; trajectoryId: string; firstStep: number; textDigest: string; withMemory?: true;
@@ -412,12 +412,13 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
   if (!raw) return [];
   if (Buffer.byteLength(raw) > nativeHistoryLimit || !raw.endsWith('\n')) throw invalid();
   const turns: ProjectedTurn[] = [];
-  let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number} | undefined;
+  let current: {inputStep: number; inputAt?: number; text: string; replies: string[]; replyStep?: number; at?: number} | undefined;
   function finish() {
     if (!current) return;
     const reply = withinLimit(current.replies.join('\n\n'));
     if (current.replyStep === undefined || current.at === undefined || !reply.trim()) throw invalid();
-    turns.push({inputStep: current.inputStep, text: current.text, replyStep: current.replyStep, reply, at: current.at});
+    turns.push({inputStep: current.inputStep, text: current.text, replyStep: current.replyStep, reply, at: current.at,
+      ...(current.inputAt === undefined ? {} : {inputAt: current.inputAt})});
     current = undefined;
   }
   let step = 0, faultIndex = 0;
@@ -451,7 +452,8 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
       // The request ends at its last closing line, since the user's own text can repeat that line.
       const text = /^<USER_REQUEST>\r?\n([\s\S]*)\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content)?.[1].replace(/\r$/, '');
       if (!text?.trim()) throw invalid();
-      current = {inputStep: index, text, replies: []};
+      const inputAt = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN;
+      current = {inputStep: index, text, replies: [], ...(isIndex(inputAt) ? {inputAt} : {})};
     } else if (row.type === 'PLANNER_RESPONSE' && current) {
       if (row.source !== 'MODEL') throw invalid();
       if (row.status !== 'DONE') {

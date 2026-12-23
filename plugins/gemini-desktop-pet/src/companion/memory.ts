@@ -180,7 +180,7 @@ export class MemoryService {
       const learned = candidate(turn.text);
       if (!learned || !isMemoryText(learned.text) || next.forgotten.includes(turn.id) || next.entries.some(entry =>
         entry.id === turn.id || normalized(entry.text) === normalized(learned.text)) ||
-        this.isSuppressed(next, learned.text, turn.at)) continue;
+        this.isSuppressed(next, learned.text, turn.inputAt ?? turn.at)) continue;
       next.entries.push({...learned, id: turn.id, revision: 1, source: {conversationId, turnId: turn.id}});
     }
     next.processed = [...processed];

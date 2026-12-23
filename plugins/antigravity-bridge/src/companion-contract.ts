@@ -118,6 +118,8 @@ export const isConversation = object({
 export const isTurn = object({
   id: isId, sequence: isIndex, at: isIndex, text: isText, reply: isText, trigger: isTrigger,
   emotion: optional(isEmotion), personaRevision: optional(isIndex),
+  /** When the user sent the text, while `at` is the time of the reply. Older versions neither send nor need it. */
+  inputAt: optional(isIndex),
 });
 export const isHistory = object({conversation: isConversation, turns: array(isTurn, PAGE_SIZE)});
 const eventPage = object({
