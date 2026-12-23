@@ -3,6 +3,7 @@ import * as Switch from '@radix-ui/react-switch';
 import * as Tabs from '@radix-ui/react-tabs';
 import {PetView} from './pet-view';
 import {Icon,type IconName} from './icons';
+import {hotActionNotes,RangeSync} from './panel-logic';
 
 const tabs:readonly (readonly [string,string,IconName])[]=[
  ['appearance','外觀與尺寸','spark'],
@@ -114,6 +115,26 @@ function Toggle({checked,onChange,label,hint,disabled}:{
   <Switch.Root className="switch" checked={checked} onCheckedChange={onChange} aria-label={label} disabled={disabled}>
    <Switch.Thumb className="switch-thumb"/>
   </Switch.Root>
+ </label>;
+}
+
+function RangeSetting({label,title,min,max,step,value,onCommit}:{
+ label:(value:number)=>string;title?:string;min:number;max:number;step?:number;value:number;onCommit:(value:number)=>Promise<void>;
+}){
+ const [local,setLocal]=useState<number>();
+ const commit=useRef(onCommit);
+ commit.current=onCommit;
+ const [sync]=useState(()=>new RangeSync(next=>commit.current(next),()=>setLocal(undefined)));
+ useEffect(()=>{sync.echo();},[value]);
+ useEffect(()=>()=>sync.dispose(),[]);
+ const shown=local??value;
+ return <label className="setting" title={title}>
+  <span>{label(shown)}</span>
+  <input type="range" className="codex-slider" min={min} max={max} step={step} value={shown}
+   style={{'--slider-pct':sliderPercent(shown,min,max)} as React.CSSProperties}
+   onPointerDown={()=>sync.grab()}
+   onChange={e=>{const next=Number(e.target.value);setLocal(next);sync.change(next);}}
+   onPointerUp={()=>sync.commit()} onPointerCancel={()=>sync.commit()} onKeyUp={()=>sync.commit()} onBlur={()=>sync.commit()}/>
  </label>;
 }
 
@@ -298,6 +319,7 @@ export function SettingsView({data,onError}:{data:any;onError:(e:any)=>void}){
    }
    const res=await run(action,payload);
    if(res?.ok){
+    const {unchanged,restartIde}=hotActionNotes(res);
     const label=action==='hot-update'
      ?'已觸發背景同步並熱更新'
      :action==='rollback'
@@ -305,8 +327,8 @@ export function SettingsView({data,onError}:{data:any;onError:(e:any)=>void}){
       :'已觸發背景熱重啟';
     setUpdaterBanner({
      kind:'ok',
-     title:label,
-     detail:`Build #${res.buildHash||hostStatus?.buildHash||data.buildHash||'—'}${res.bootId?` · ${res.bootId}`:''}`,
+     title:unchanged?.title??label,
+     detail:unchanged?.detail??`${restartIde?restartIde+' · ':''}Build #${res.buildHash||hostStatus?.buildHash||data.buildHash||'—'}${res.bootId?` · ${res.bootId}`:''}`,
     });
     setPendingForce(null);
     void refreshHostStatus(true);
@@ -478,12 +500,8 @@ export function SettingsView({data,onError}:{data:any;onError:(e:any)=>void}){
        </button>
       </div>
      </div>
-     <label className="setting" title="也可按住 Ctrl 並在角色上捲動">
-      <span>大小微調 · {s.size}px</span>
-      <input type="range" className="codex-slider" min={MIN_SIZE} max={MAX_SIZE} value={s.size}
-       style={{'--slider-pct':sliderPercent(s.size,MIN_SIZE,MAX_SIZE)} as React.CSSProperties}
-       onChange={e=>void configure({size:Number(e.target.value)})}/>
-     </label>
+     <RangeSetting label={v=>`大小微調 · ${v}px`} title="也可按住 Ctrl 並在角色上捲動" min={MIN_SIZE} max={MAX_SIZE}
+      value={s.size} onCommit={size=>configure({size})}/>
      <p className="scale-hint" style={{paddingBottom:'10px',margin:0}}>提示：也可在桌寵角色上按住 Ctrl＋滾輪即時縮放。</p>
     </div>
 
@@ -497,12 +515,8 @@ export function SettingsView({data,onError}:{data:any;onError:(e:any)=>void}){
        <option value="code">Cascadia Code</option>
       </select>
      </label>
-     <label className="setting">
-      <span>字級 · {s.fontSize}px</span>
-      <input type="range" className="codex-slider" min="10" max="28" step="1" value={s.fontSize}
-       style={{'--slider-pct':sliderPercent(s.fontSize,10,28)} as React.CSSProperties}
-       onChange={e=>void configure({fontSize:Number(e.target.value)})}/>
-     </label>
+     <RangeSetting label={v=>`字級 · ${v}px`} min={10} max={28} step={1}
+      value={s.fontSize} onCommit={fontSize=>configure({fontSize})}/>
     </div>
     <p className="preview">繁體中文預覽 · Gemini 你好，今天要做些什麼？</p>
     <p className="muted">{!data.capabilities.typefaceSync?'Antigravity 字型同步目前無法使用。':data.fonts?.source} 使用本機可用字型，缺少時回退至繁體中文無襯線字型。</p>
@@ -532,18 +546,10 @@ export function SettingsView({data,onError}:{data:any;onError:(e:any)=>void}){
      <div className="settings-group-title">動畫與待機偏好</div>
      <Toggle label="減少動畫" hint="降低動態效果與過場動畫" checked={s.reducedMotion} onChange={v=>void configure({reducedMotion:v})}/>
      <Toggle label="偶發待機動作" hint="閒置時偶爾揮手、伸懶腰或張望" checked={s.idleActions} onChange={v=>void configure({idleActions:v})}/>
-     <label className="setting">
-      <span>待機動作間隔 · {s.idleFrequency??45} 秒</span>
-      <input type="range" className="codex-slider" min="15" max="180" step="15" value={s.idleFrequency??45}
-       style={{'--slider-pct':sliderPercent(s.idleFrequency??45,15,180)} as React.CSSProperties}
-       onChange={e=>void configure({idleFrequency:Number(e.target.value)})}/>
-     </label>
-     <label className="setting">
-      <span>動畫速度 · {s.animationSpeed??1}×</span>
-      <input type="range" className="codex-slider" min="0.5" max="1.5" step="0.1" value={s.animationSpeed??1}
-       style={{'--slider-pct':sliderPercent(s.animationSpeed??1,0.5,1.5)} as React.CSSProperties}
-       onChange={e=>void configure({animationSpeed:Number(e.target.value)})}/>
-     </label>
+     <RangeSetting label={v=>`待機動作間隔 · ${v} 秒`} min={15} max={180} step={15}
+      value={s.idleFrequency??45} onCommit={idleFrequency=>configure({idleFrequency})}/>
+     <RangeSetting label={v=>`動畫速度 · ${v}×`} min={0.5} max={1.5} step={0.1}
+      value={s.animationSpeed??1} onCommit={animationSpeed=>configure({animationSpeed})}/>
     </div>
    </Tabs.Content>
 

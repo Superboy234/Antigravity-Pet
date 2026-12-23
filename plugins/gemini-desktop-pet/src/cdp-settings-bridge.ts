@@ -5,6 +5,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sourceDirPolicyError } from './hot-updater';
+
+export { sourceDirPolicyError };
 
 export interface HotUpdateCheckResult {
   ok: boolean;
@@ -24,6 +27,8 @@ export interface HotActionResult {
   changedFiles?: string[];
   pendingReceipts?: number;
   rolledBack?: boolean;
+  noChanges?: boolean;
+  hostRestartRequired?: boolean;
   error?: string;
 }
 
@@ -51,6 +56,7 @@ export interface SettingsBridgeState {
 export interface SettingsBridgeHost {
   getState(): Promise<SettingsBridgeState>;
   sendCommand(op: string, payload?: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  /** The caller is an untrusted page: the host must have a person confirm a changed directory. */
   setSourceDir(sourceDir: string): Promise<{ ok: boolean; sourceDir: string; error?: string }>;
   checkUpdate(sourceDir?: string): Promise<HotUpdateCheckResult>;
   hotRestart(options?: { force?: boolean }): Promise<HotActionResult>;
@@ -59,7 +65,8 @@ export interface SettingsBridgeHost {
 }
 
 export interface SettingsBridgeHandle {
-  stop(): Promise<void>;
+  /** dispose also unmounts the injected pane; a plain stop keeps it so a hot reload preserves the open tab. */
+  stop(options?: { dispose?: boolean }): Promise<void>;
   reinjectAll(): Promise<void>;
 }
 
@@ -116,13 +123,28 @@ interface TargetSession {
   nextMsgId: number;
   send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<CdpMessage | null>;
   injectScript: (script: string) => Promise<boolean>;
+  dispose: () => Promise<void>;
   close: () => void;
+}
+
+export interface SettingsBridgeTiming {
+  idlePollMs: number;
+  attachedPollMs: number;
+  reattachPollMs: number;
+  disposeCapMs: number;
+  reverifyDelaysMs: number[];
 }
 
 export const BRIDGE_BINDING_NAME = '__gpSettingsCall';
 export const BRIDGE_REPLY_FN = '__gpSettingsReply';
 
-const POLL_INTERVAL_MS = 4000;
+const DEFAULT_TIMING: SettingsBridgeTiming = {
+  idlePollMs: 4000,
+  attachedPollMs: 15000,
+  reattachPollMs: 1000,
+  disposeCapMs: 250,
+  reverifyDelaysMs: [0, 250, 500, 1000, 2000, 4000, 8000],
+};
 const CDP_CALL_TIMEOUT_MS = 3000;
 const FETCH_TIMEOUT_MS = 2000;
 const REJECTED_TARGET_COOLDOWN_MS = 30000;
@@ -140,6 +162,22 @@ const HOST_FINGERPRINT_EXPR = `(() => {
     return false;
   }
 })()`;
+
+const DISPOSE_PANE_EXPR = `(() => {
+  window.__gpSettingsPending = null;
+  try {
+    window.__gpSettingsCleanup?.();
+  } finally {
+    window.__gp_settings_tab_open = false;
+    window.__gp_settings_scroll_top = 0;
+  }
+})()`;
+
+const CONSOLE_FRAME_RE = /^\{"method":"Runtime\.(?:consoleAPICalled|exceptionThrown)"/;
+
+export function isConsoleFrame(raw: string): boolean {
+  return CONSOLE_FRAME_RE.test(raw);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -256,7 +294,22 @@ export function buildInjectedScript(rawScript: string, meta: InjectedScriptMeta)
     injectedAt: typeof meta.injectedAt === 'number' && Number.isFinite(meta.injectedAt) ? meta.injectedAt : Date.now(),
   };
   const metaJson = serializeForJsEval(payload);
-  return `(() => {\nconst __GP_META__ = Object.freeze(${metaJson});\nif (typeof window !== 'undefined') { window.__GP_META__ = __GP_META__; }\n${rawScript}\n})();`;
+  // New-document scripts run in every frame and before <body> exists; the ticket lets a newer injection or a dispose cancel a deferred run.
+  return `(() => {
+if (typeof window !== 'undefined' && window.top && window.top !== window) return;
+const __GP_META__ = Object.freeze(${metaJson});
+const __gpTicket = {};
+if (typeof window !== 'undefined') { window.__gpSettingsPending = __gpTicket; }
+const __gpRun = () => {
+if (typeof window !== 'undefined') {
+if (window.__gpSettingsPending !== __gpTicket) return;
+window.__GP_META__ = __GP_META__;
+}
+${rawScript}
+};
+if (typeof document === 'undefined' || document.body) { __gpRun(); }
+else { document.addEventListener('DOMContentLoaded', __gpRun, { once: true }); }
+})();`;
 }
 
 export async function dispatchBridgeRpc(
@@ -304,24 +357,26 @@ export async function dispatchBridgeRpc(
       }
 
       case 'setSourceDir': {
-        const sourceDir = typeof params.sourceDir === 'string' ? params.sourceDir : '';
+        const sourceDir = typeof params.sourceDir === 'string' ? params.sourceDir.trim() : '';
+        const denied = sourceDir ? sourceDirPolicyError(sourceDir) : '';
+        if (denied) return { ok: false, sourceDir, error: denied };
         return await host.setSourceDir(sourceDir);
       }
 
       case 'checkUpdate': {
         const sourceDir =
           typeof params.sourceDir === 'string' && params.sourceDir.trim() ? params.sourceDir.trim() : undefined;
+        const denied = sourceDir ? sourceDirPolicyError(sourceDir) : '';
+        if (denied) return { ok: false, sourceDir, installedHash: '', sourceHash: '', changedFiles: [], hasChanges: false, error: denied };
         return await host.checkUpdate(sourceDir);
       }
 
       case 'hotRestart':
         return await host.hotRestart({ force: Boolean(params.force) });
 
-      case 'hotUpdate': {
-        const sourceDir =
-          typeof params.sourceDir === 'string' && params.sourceDir.trim() ? params.sourceDir.trim() : undefined;
-        return await host.hotUpdate({ sourceDir, force: Boolean(params.force) });
-      }
+      case 'hotUpdate':
+        // The page never picks the directory here: only the one saved through setSourceDir is used.
+        return await host.hotUpdate({ force: Boolean(params.force) });
 
       case 'rollback':
         return await host.rollback({ force: Boolean(params.force) });
@@ -397,15 +452,23 @@ function resolveDefaultPluginDir(): string {
   return path.resolve(__dirname, '..');
 }
 
-export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHandle {
+export function startSettingsBridge(
+  host: SettingsBridgeHost,
+  timingOverrides: Partial<SettingsBridgeTiming> = {}
+): SettingsBridgeHandle {
+  const timing: SettingsBridgeTiming = { ...DEFAULT_TIMING, ...timingOverrides };
   const sessions = new Map<string, TargetSession>();
   const attaching = new Set<string>();
   const rejectedTargets = new Map<string, { url: string; until: number }>();
 
+  // closing refuses new work while dispose still needs the sockets; stopped also blocks send().
+  let closing = false;
   let stopped = false;
+  let stopPromise: Promise<void> | null = null;
   let polling = false;
+  let pollSoon = false;
   let lastPort: number | null = null;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function loadLatestInjectedScript(): Promise<string | null> {
     let pluginDir = resolveDefaultPluginDir();
@@ -470,6 +533,29 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
     return null;
   }
 
+  function hasConfirmedSession(): boolean {
+    for (const session of sessions.values()) {
+      if (session.hostConfirmed && session.ws.readyState === WebSocket.OPEN) return true;
+    }
+    return false;
+  }
+
+  function schedulePoll(delayMs: number): void {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+    if (closing) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      void pollTargets();
+    }, delayMs);
+    pollTimer.unref?.();
+  }
+
+  function requestReattachPoll(): void {
+    if (polling) pollSoon = true;
+    else schedulePoll(timing.reattachPollMs);
+  }
+
   function closeAllSessions(): void {
     for (const session of sessions.values()) {
       session.close();
@@ -478,7 +564,7 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
   }
 
   function attachTarget(target: CdpTargetInfo, port: number): void {
-    if (stopped || !target.webSocketDebuggerUrl) return;
+    if (closing || !target.webSocketDebuggerUrl) return;
     if (sessions.has(target.id) || attaching.has(target.id)) return;
     if (typeof globalThis.WebSocket !== 'function') return;
     if (!isLoopbackWsUrl(target.webSocketDebuggerUrl)) return;
@@ -500,8 +586,13 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
 
     const pending = new Map<number, PendingCdpCall>();
     let closed = false;
+    let everConfirmed = false;
     let nextMsgId = 1;
     let evalScriptId: string | null = null;
+    let mainFrameId = '';
+    let navEpoch = 0;
+    let installing: Promise<void> = Promise.resolve();
+    const defaultContextFrames = new Map<number, string>();
 
     const clearPending = () => {
       for (const entry of pending.values()) {
@@ -545,7 +636,7 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
     };
 
     const injectScript = async (script: string): Promise<boolean> => {
-      if (closed || stopped || !session.hostConfirmed || ws.readyState !== WebSocket.OPEN) {
+      if (closed || closing || !session.hostConfirmed || ws.readyState !== WebSocket.OPEN) {
         return false;
       }
       if (evalScriptId) {
@@ -553,17 +644,17 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
         evalScriptId = null;
         await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: oldId });
       }
-      if (closed || stopped || ws.readyState !== WebSocket.OPEN) return false;
+      if (closed || closing || ws.readyState !== WebSocket.OPEN) return false;
       const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: script });
       const newId = addRes?.result && typeof addRes.result.identifier === 'string' ? addRes.result.identifier : null;
       if (newId) {
-        if (!closed && !stopped && ws.readyState === WebSocket.OPEN) {
+        if (!closed && !closing && ws.readyState === WebSocket.OPEN) {
           evalScriptId = newId;
         } else {
           await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: newId });
         }
       }
-      if (closed || stopped || ws.readyState !== WebSocket.OPEN) return false;
+      if (closed || closing || ws.readyState !== WebSocket.OPEN) return false;
       const evalRes = await send('Runtime.evaluate', {
         expression: script,
         returnByValue: false,
@@ -573,9 +664,20 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
       return true;
     };
 
+    const dispose = async (): Promise<void> => {
+      if (!session.hostConfirmed && !evalScriptId) return;
+      const scriptId = evalScriptId;
+      evalScriptId = null;
+      await Promise.all([
+        scriptId ? send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId }) : null,
+        send('Runtime.evaluate', { expression: DISPOSE_PANE_EXPR, returnByValue: false }),
+      ]);
+    };
+
     const close = () => {
       if (closed) return;
       closed = true;
+      if (everConfirmed && !closing) requestReattachPoll();
       attaching.delete(target.id);
       if (sessions.get(target.id) === session) {
         sessions.delete(target.id);
@@ -601,13 +703,94 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
       nextMsgId,
       send,
       injectScript,
+      dispose,
       close,
     };
 
     sessions.set(target.id, session);
 
-    const handleBindingCall = async (rawPayload: string) => {
-      if (closed || stopped || !session.hostConfirmed) return;
+    const loadMainFrameId = async (): Promise<void> => {
+      const epoch = navEpoch;
+      const res = await send('Page.getFrameTree');
+      const tree = res && isPlainObject(res.result) && isPlainObject(res.result.frameTree) ? res.result.frameTree : null;
+      const id = tree && isPlainObject(tree.frame) && typeof tree.frame.id === 'string' ? tree.frame.id : '';
+      if (id && epoch === navEpoch) mainFrameId = id;
+    };
+
+    const isMainFrameContext = (contextId: unknown): boolean =>
+      typeof contextId === 'number' && mainFrameId !== '' && defaultContextFrames.get(contextId) === mainFrameId;
+
+    const verifyHost = async (): Promise<boolean> => {
+      const epoch = navEpoch;
+      const probe = await send('Runtime.evaluate', {
+        expression: HOST_FINGERPRINT_EXPR,
+        returnByValue: true,
+      });
+      const probeVal =
+        probe &&
+        isPlainObject(probe.result) &&
+        isPlainObject(probe.result.result) &&
+        probe.result.result.value === true;
+      if (!probeVal || closed || epoch !== navEpoch || !isAllowedPageUrl(session.url)) return false;
+      rejectedTargets.delete(target.id);
+      attaching.delete(target.id);
+      session.hostConfirmed = true;
+      everConfirmed = true;
+      return true;
+    };
+
+    const rejectTarget = () => {
+      everConfirmed = false;
+      rejectedTargets.set(target.id, {
+        url: session.url,
+        until: Date.now() + REJECTED_TARGET_COOLDOWN_MS,
+      });
+      close();
+    };
+
+    const installPane = (): Promise<void> => {
+      installing = installing.then(async () => {
+        if (closed || closing || !session.hostConfirmed || evalScriptId) return;
+        await send('Runtime.addBinding', { name: BRIDGE_BINDING_NAME });
+        const script = await loadLatestInjectedScript();
+        if (script && !closed && !closing) {
+          await injectScript(script);
+        }
+      });
+      return installing;
+    };
+
+    // A navigated document has to pass the probe again; its markers may only render some time after commit.
+    const reverifyAfterNavigation = async (): Promise<void> => {
+      const epoch = navEpoch;
+      for (const delayMs of timing.reverifyDelaysMs) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, delayMs).unref?.();
+        });
+        if (closed || closing || epoch !== navEpoch) return;
+        if (session.hostConfirmed || (await verifyHost())) {
+          await installPane();
+          return;
+        }
+      }
+      if (!closed && !closing && epoch === navEpoch && !session.hostConfirmed) rejectTarget();
+    };
+
+    const handleFrameNavigated = (frame: Record<string, unknown>) => {
+      if (typeof frame.parentId === 'string' && frame.parentId) return;
+      navEpoch += 1;
+      session.hostConfirmed = false;
+      if (typeof frame.id === 'string') mainFrameId = frame.id;
+      session.url = typeof frame.url === 'string' ? frame.url : '';
+      if (isAllowedPageUrl(session.url)) void reverifyAfterNavigation().catch(() => close());
+    };
+
+    const handleBindingCall = async (rawPayload: string, contextId: unknown) => {
+      if (closed || closing) return;
+      if (!mainFrameId) await loadMainFrameId();
+      if (!isMainFrameContext(contextId)) return;
+      if (!session.hostConfirmed && !(await verifyHost())) return;
+      if (closed || closing || !session.hostConfirmed || !isMainFrameContext(contextId)) return;
       let parsed: BridgeRpcRequest;
       try {
         const value = JSON.parse(rawPayload);
@@ -631,9 +814,11 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
 
     ws.addEventListener('message', (event) => {
       if (closed || stopped) return;
+      const raw = String(event.data);
+      if (isConsoleFrame(raw)) return;
       let msg: CdpMessage;
       try {
-        msg = JSON.parse(String(event.data));
+        msg = JSON.parse(raw);
       } catch {
         return;
       }
@@ -643,55 +828,57 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
         entry.resolve(msg);
         return;
       }
+      if (msg.method === 'Runtime.executionContextCreated' && msg.params && isPlainObject(msg.params.context)) {
+        const { id, auxData } = msg.params.context;
+        if (typeof id !== 'number') return;
+        if (isPlainObject(auxData) && auxData.isDefault === true && typeof auxData.frameId === 'string') {
+          defaultContextFrames.set(id, auxData.frameId);
+        } else {
+          defaultContextFrames.delete(id);
+        }
+        return;
+      }
+      if (msg.method === 'Runtime.executionContextDestroyed') {
+        defaultContextFrames.delete(Number(msg.params?.executionContextId));
+        return;
+      }
+      if (msg.method === 'Runtime.executionContextsCleared') {
+        defaultContextFrames.clear();
+        return;
+      }
+      if (msg.method === 'Page.frameNavigated' && msg.params && isPlainObject(msg.params.frame)) {
+        handleFrameNavigated(msg.params.frame);
+        return;
+      }
       if (
         msg.method === 'Runtime.bindingCalled' &&
         msg.params &&
         msg.params.name === BRIDGE_BINDING_NAME &&
         typeof msg.params.payload === 'string'
       ) {
-        void handleBindingCall(msg.params.payload).catch(() => {});
+        void handleBindingCall(msg.params.payload, msg.params.executionContextId).catch(() => {});
       }
     });
 
     ws.addEventListener('open', () => {
       void (async () => {
-        if (closed || stopped) {
+        if (closed || closing) {
           close();
           return;
         }
+        // Runtime stays enabled: it installs the binding in post-reload contexts and reports which frame owns a context.
         await Promise.all([send('Runtime.enable'), send('Page.enable')]);
-        if (closed || stopped) {
+        await loadMainFrameId();
+        if (closed || closing) {
           close();
           return;
         }
-        const probe = await send('Runtime.evaluate', {
-          expression: HOST_FINGERPRINT_EXPR,
-          returnByValue: true,
-        });
-        const probeVal =
-          probe &&
-          isPlainObject(probe.result) &&
-          isPlainObject(probe.result.result) &&
-          probe.result.result.value === true;
-
-        if (!probeVal) {
-          rejectedTargets.set(target.id, {
-            url: target.url || '',
-            until: Date.now() + REJECTED_TARGET_COOLDOWN_MS,
-          });
-          close();
+        const epoch = navEpoch;
+        if (!(await verifyHost())) {
+          if (epoch === navEpoch) rejectTarget();
           return;
         }
-
-        rejectedTargets.delete(target.id);
-        session.hostConfirmed = true;
-        attaching.delete(target.id);
-
-        await send('Runtime.addBinding', { name: BRIDGE_BINDING_NAME });
-        const script = await loadLatestInjectedScript();
-        if (script && !closed && !stopped) {
-          await injectScript(script);
-        }
+        await installPane();
       })().catch(() => {
         close();
       });
@@ -707,8 +894,9 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
   }
 
   async function pollTargets(): Promise<void> {
-    if (stopped || polling) return;
+    if (closing || polling) return;
     polling = true;
+    pollSoon = false;
     try {
       const parsedPort = readActiveDevToolsPort();
       if (!parsedPort) {
@@ -725,7 +913,7 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
       lastPort = parsedPort.port;
 
       const targets = await fetchLoopbackPageTargets(parsedPort.port);
-      if (stopped) return;
+      if (closing) return;
 
       const activeIds = new Set(targets.map((t) => t.id));
       for (const [id, session] of sessions.entries()) {
@@ -751,15 +939,16 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
       // Never throw out of background poll loop.
     } finally {
       polling = false;
+      schedulePoll(pollSoon ? timing.reattachPollMs : hasConfirmedSession() ? timing.attachedPollMs : timing.idlePollMs);
     }
   }
 
   async function reinjectAll(): Promise<void> {
-    if (stopped) return;
+    if (closing) return;
     await pollTargets();
-    if (stopped) return;
+    if (closing) return;
     const script = await loadLatestInjectedScript();
-    if (!script || stopped) return;
+    if (!script || closing) return;
     const tasks: Promise<boolean>[] = [];
     for (const session of sessions.values()) {
       if (session.hostConfirmed && session.ws.readyState === WebSocket.OPEN) {
@@ -771,22 +960,33 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
     }
   }
 
-  async function stop(): Promise<void> {
-    if (stopped) return;
-    stopped = true;
+  function stop(options?: { dispose?: boolean }): Promise<void> {
+    stopPromise ??= shutDown(Boolean(options?.dispose));
+    return stopPromise;
+  }
+
+  async function shutDown(disposePane: boolean): Promise<void> {
+    closing = true;
     if (pollTimer) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
+    const disposals = disposePane ? [...sessions.values()].map((session) => session.dispose()) : [];
+    if (disposals.length > 0) {
+      let cap: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(disposals),
+        new Promise<void>((resolve) => {
+          cap = setTimeout(resolve, timing.disposeCapMs);
+        }),
+      ]);
+      clearTimeout(cap);
+    }
+    stopped = true;
     closeAllSessions();
     attaching.clear();
     rejectedTargets.clear();
   }
-
-  pollTimer = setInterval(() => {
-    void pollTargets();
-  }, POLL_INTERVAL_MS);
-  pollTimer.unref?.();
 
   void pollTargets();
 

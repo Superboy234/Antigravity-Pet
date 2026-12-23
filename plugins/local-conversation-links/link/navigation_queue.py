@@ -1,12 +1,22 @@
 """Durable claims and per-request receipts for the legacy local URI inbox."""
+import json
 import math
 import time
 import uuid
 
-from common import atomic, data, parse, read
+from common import atomic, data, parse
 from navigate import navigation_result
 
 RECEIPT_RETENTION_SECONDS = 7 * 86400
+REQUEST_LIFETIME_SECONDS = 120
+
+
+class ReceiptPending(OSError):
+    """An undispatched request was settled, but its receipt is not saved yet."""
+
+    def __init__(self, claim, cid, result):
+        super().__init__('receipt-pending')
+        self.settlement = claim, cid, result
 
 
 def prune_receipts(now=None):
@@ -42,30 +52,87 @@ def target(req, rid):
     raise ValueError('invalid-request')
 
 
+def receipt_time(record):
+    if isinstance(record, dict) and type(record.get('at')) in (int, float):
+        return record['at']
+    return -math.inf
+
+
 def finish(claim, cid, result):
-    rid = claim.stem
-    answer = {'request': rid, 'cid': cid, **result, 'at': time.time()}
-    atomic(data() / 'results' / claim.name, answer)
-    atomic(data() / 'last-result.json', answer)
+    receipt = data() / 'results' / claim.name
+    last = data() / 'last-result.json'
+    try:
+        answer = json.loads(receipt.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        answer = {'request': claim.stem, 'cid': cid, **result, 'at': time.time()}
+        atomic(receipt, answer)
+        atomic(last, answer)
+    except ValueError:
+        # An unreadable committed receipt still prevents dispatch on restart.
+        pass
+    else:
+        # A crash can leave a committed receipt without its legacy summary.
+        if isinstance(answer, dict) and answer.get('request') == claim.stem:
+            try:
+                previous = json.loads(last.read_text(encoding='utf-8-sig'))
+            except (FileNotFoundError, ValueError):
+                previous = None
+            if receipt_time(answer) > receipt_time(previous):
+                atomic(last, answer)
     claim.unlink(missing_ok=True)
 
 
-def recover_claims():
+def recover_claims(report=None):
+    failure = None
     for claim in (data() / 'in-flight').glob('*.json'):
-        if not request_id(claim.stem) or claim.is_symlink():
-            claim.unlink(missing_ok=True)
-            continue
-        if (data() / 'results' / claim.name).exists():
-            claim.unlink(missing_ok=True)
-            continue
         try:
-            cid = target(read(claim, None), claim.stem)
+            if not request_id(claim.stem) or claim.is_symlink():
+                claim.unlink(missing_ok=True)
+                continue
+            req = read_claim(claim)
+            try:
+                cid = target(req, claim.stem)
+            except ValueError:
+                cid = None
+            settled = (data() / 'results' / claim.name).exists()
+            result = navigation_result('unknown', 'broker-interrupted')
+            try:
+                finish(claim, cid, result)
+            finally:
+                # A retry sees the receipt and stays quiet, so report as soon as it exists.
+                if (report and not settled and (data() / 'results' / claim.name).exists()
+                        and time.time() - receipt_time(req) <= REQUEST_LIFETIME_SECONDS):
+                    report(result)
+        except OSError as error:
+            failure = failure or error
+    if failure:
+        raise failure
+
+
+def read_claim(claim):
+    for attempt in range(5):
+        try:
+            return json.loads(claim.read_text(encoding='utf-8-sig'))
         except ValueError:
-            cid = None
-        finish(claim, cid, navigation_result('unknown', 'broker-interrupted'))
+            return None
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
-def claim_next(now=None):
+def reject(claim, cid, code, report):
+    result = navigation_result('failed', code)
+    try:
+        finish(claim, cid, result)
+    except OSError as error:
+        raise ReceiptPending(claim, cid, result) from error
+    finally:
+        if report:
+            report(result)
+
+
+def claim_next(now=None, report=None):
     now = time.time() if now is None else now
     inbox = data() / 'inbox'
     candidates = []
@@ -87,17 +154,18 @@ def claim_next(now=None):
             file.rename(claim)
         except FileNotFoundError:
             continue
-        req = read(claim, None)
+        try:
+            req = read_claim(claim)
+        except OSError:
+            return reject(claim, None, 'request-unreadable', report)
         try:
             cid = target(req, claim.stem)
             at = req.get('at')
             if type(at) not in (int, float) or not math.isfinite(at) or at > now + 5:
                 raise ValueError('invalid-request')
         except (ValueError, OverflowError):
-            finish(claim, None, navigation_result('failed', 'invalid-request'))
-            return None
-        if now - at > 120:
-            finish(claim, cid, navigation_result('failed', 'request-expired'))
-            return None
+            return reject(claim, None, 'invalid-request', report)
+        if now - at > REQUEST_LIFETIME_SECONDS:
+            return reject(claim, cid, 'request-expired', report)
         return claim, cid
     return None

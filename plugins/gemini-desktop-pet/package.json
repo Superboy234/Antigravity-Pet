@@ -5,8 +5,8 @@
   "description": "Versioned Antigravity desktop companion",
   "main": "dist/main.js",
   "scripts": {
-    "build": "node scripts/sync-bridge-sdk.cjs && tsc && node scripts/build-renderer.cjs && node scripts/build.cjs",
-    "check": "tsc --noEmit && node scripts/build-renderer.cjs --check",
+    "build": "node scripts/sync-bridge-sdk.cjs && tsc --noEmitOnError && node scripts/build-renderer.cjs && node scripts/build.cjs",
+    "check": "node scripts/sync-bridge-sdk.cjs && tsc --noEmit && node scripts/build-renderer.cjs --check",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "start": "node scripts/develop.cjs",
     "diagnose": "node dist/manage.js diagnose",

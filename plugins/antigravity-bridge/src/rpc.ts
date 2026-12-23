@@ -41,9 +41,11 @@ export class LocalRpc {
    let settled=false;const done=(ok:boolean,value?:T)=>{if(settled)return;settled=true;if(ok)resolve(value!);else reject(Error('native-snapshot-unavailable'));req.destroy();};
    const transport=url.protocol==='https:'?https:http;
    const req=transport.request(url,{method:'POST',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/connect+json','Connect-Protocol-Version':'1','Content-Length':frame.length,...(this.csrf?{'X-Codeium-Csrf-Token':this.csrf}:{})},...(url.protocol==='https:'?{rejectUnauthorized:false}:{})},response=>{
-    if(response.statusCode!==200){done(false);return;}let buffer=Buffer.alloc(0);
-    response.on('data',chunk=>{if(settled)return;buffer=Buffer.concat([buffer,chunk]);if(buffer.length>8*1024*1024){done(false);return;}if(buffer.length<5)return;const size=buffer.readUInt32BE(1);if(size>8*1024*1024||buffer[0]!==0){done(false);return;}if(buffer.length<size+5)return;
-     try{const raw=JSON.parse(buffer.subarray(5,5+size).toString('utf8'));done(true,select(raw));}catch{done(false);}finally{buffer=Buffer.alloc(0);}
+    if(response.statusCode!==200){done(false);return;}let chunks:Buffer[]=[],length=0,size=-1;
+    response.on('data',chunk=>{if(settled)return;chunks.push(chunk);length+=chunk.length;if(length>8*1024*1024){done(false);return;}
+     if(size<0){if(length<5)return;const head=Buffer.concat(chunks,length);chunks=[head];size=head.readUInt32BE(1);if(size>8*1024*1024||head[0]!==0){done(false);return;}}
+     if(length<size+5)return;
+     try{const raw=JSON.parse(Buffer.concat(chunks,length).subarray(5,5+size).toString('utf8'));done(true,select(raw));}catch{done(false);}finally{chunks=[];}
     });response.on('end',()=>done(false));response.on('aborted',()=>done(false));response.on('error',()=>done(false));
    });req.on('error',()=>done(false));req.end(frame);
   });

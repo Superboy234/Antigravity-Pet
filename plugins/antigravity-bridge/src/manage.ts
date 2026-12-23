@@ -3,7 +3,7 @@ import {BridgeClient} from './client';import {bridgeData} from './address';impor
 const root=path.resolve(__dirname,'..');
 async function main(){const action=process.argv[2]??'diagnose';
  if(action==='validate'){
-  for(const file of ['plugin.json','hooks.json','sidecars/bridge/sidecar.json','dist/server.js','dist/hook.js','dist/client.js','docs/INTERFACES.md'])if(!fs.existsSync(path.join(root,file)))throw Error('missing-package-file');
+  for(const file of ['plugin.json','hooks.json','sidecars/bridge/sidecar.json','dist/server.js','dist/hook.js','dist/hook-event.js','dist/client.js','docs/INTERFACES.md'])if(!fs.existsSync(path.join(root,file)))throw Error('missing-package-file');
   const agy=process.env.AGY_EXE??path.join(os.homedir(),'Documents/Codex/tools/antigravity-cli/agy.exe');
   process.stdout.write(execFileSync(agy,['plugin','validate','--strict',root],{encoding:'utf8',windowsHide:true}));return;
  }

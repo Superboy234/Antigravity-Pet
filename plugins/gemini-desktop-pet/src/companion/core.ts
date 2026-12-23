@@ -19,6 +19,7 @@ export interface CompanionSettings {
   quietTo: number;
 }
 interface Pending {id: string; revision: number; trigger: TurnInput['trigger']; unknown: boolean; turnId?: string}
+interface TurnRequest {target: TurnInput['target']; text: string; trigger: TurnInput['trigger']; persona: TurnInput['persona']; draftRevision: number}
 interface Slot {id: string; conversationId?: string; draft: string; revision: number; pending?: Pending; replyFailed?: true}
 export interface CompanionState {
   version: 1;
@@ -35,6 +36,9 @@ const defaults: CompanionSettings = {
 export const initialCompanion = (): CompanionState => ({
   version: 1, settings: {...defaults}, slots: [], schedule: {day: '', count: 0, last: 0},
 });
+const DRAFT_DELAY = 1000;
+// The Bridge keeps returning 'accepted' when it cannot recover an operation.
+const ACCEPTED_LIMIT = 10 * 60000;
 function between(v: unknown, min: number, max: number): v is number { return isIndex(v) && v >= min && v <= max; }
 function anyConversationBusy(conversations: readonly CompanionConversation[]) {
   return conversations.some(row => row.pending || row.busy);
@@ -61,12 +65,18 @@ export function isCompanionState(v: unknown): v is CompanionState {
     isText(v.schedule.day, 10) && isIndex(v.schedule.count) && isIndex(v.schedule.last);
 }
 
+/** Proof that the Bridge refused a submit before it saved or dispatched anything. */
+export interface RejectedSubmission {operationId: string; rejectedBeforeDispatch: true; code: string}
+export type CompanionTransport = Omit<CompanionBackend, 'receipt'> & {
+  receipt(id: string): Promise<CompanionReceipt | RejectedSubmission | undefined>;
+};
 export interface IdleContext {visible: boolean; blocked: boolean; editing: boolean}
 export interface CompanionView {
   settings: CompanionSettings;
   backend?: CompanionDescription;
   personaWritten?: WrittenPersona;
-  memoryRule?: {enabled: boolean; canEnable: boolean; status: 'off' | 'pending' | 'written' | 'withdrawal-pending'; error?: string};
+  memoryRule?: {enabled: boolean; canEnable: boolean; status: 'off' | 'pending' | 'written' | 'withdrawal-pending'; error?: string;
+    synced?: number};
   error?: string;
   selected?: string;
   draft: string;
@@ -76,6 +86,7 @@ export interface CompanionView {
   conversationBusy: boolean;
   canSend: boolean;
   canRemove: boolean;
+  unavailable?: true;
   conversations: Array<{slot: string; title: string}>;
   turns: CompanionTurn[];
   hasOlder: boolean;
@@ -95,11 +106,17 @@ export class CompanionCore {
   private containers: CompanionContainer[] = [];
   private conversations: CompanionConversation[] = [];
   private conversationsCurrent = false;
+  private missing = new Set<string>();
+  private failedCreations = new Set<string>();
   private loadedTurns: CompanionTurn[] = [];
   private loadedSlot?: string;
   private historyRequest = 0;
   private historySync = false;
   private loading?: Promise<void>;
+  private queue = Promise.resolve();
+  private queued = 0;
+  private waiting = new Set<string>();
+  private accepted = new Map<string, number>();
   private sending = new Set<string>();
   private liveOperations = new Set<string>();
   private liveReplies = new Set<string>();
@@ -109,15 +126,19 @@ export class CompanionCore {
   private caughtUp = false;
   private more = false;
   private error?: string;
+  private errorStale = false;
+  private published?: string;
+  private unsaved?: CompanionState;
+  private draftTimer?: NodeJS.Timeout;
 
   constructor(private store: Repository<CompanionState>, private memory: MemoryService,
-    private transport: CompanionBackend, private clock: () => number, private id: () => string,
-    private changed: () => void, private reaction: (turn: CompanionTurn) => void) {
+    private transport: CompanionTransport, private clock: () => number, private id: () => string,
+    private notify: () => void, private reaction: (turn: CompanionTurn) => void) {
     this.lastInteraction = clock();
   }
-  private get state() { return this.store.get(); }
+  private get state() { return this.unsaved ?? this.store.get(); }
   get settings() { return this.state.settings; }
-  get hasPendingOperation() { return this.state.slots.some(row => row.pending !== undefined); }
+  get hasPendingOperation() { return this.waiting.size > 0 || this.state.slots.some(row => row.pending !== undefined); }
   get hasPendingMemoryRule() { return !!this.memory.state.ruleSync && !this.memoryRuleCurrent(); }
   private memoryRuleContainer() {
     if (this.backend?.kind === 'antigravity' && companionCan(this.backend, 'memoryRule') &&
@@ -137,7 +158,8 @@ export class CompanionCore {
     let status: NonNullable<CompanionView['memoryRule']>['status'] = 'off';
     if (ruleSync) status = this.memoryRuleCurrent() ? 'written' :
       ruleSync.enabled && !ruleSync.revoking ? 'pending' : 'withdrawal-pending';
-    return {enabled:ruleSync?.enabled === true, canEnable, status, error:this.memoryRuleError};
+    return {enabled:ruleSync?.enabled === true, canEnable, status, error:this.memoryRuleError,
+      ...(ruleSync?.enabled ? {synced:this.memory.ruleEntries().length} : {})};
   }
   private selected() { return this.state.slots.find(slot => slot.id === this.state.selected); }
   private conversationBusy(slot: Slot) {
@@ -152,41 +174,102 @@ export class CompanionCore {
     return !this.removing.has(slot.id) && (!nativePersona || this.personaWritten?.revision === this.settings.revision) &&
       (this.backend?.kind !== 'antigravity' || !this.hasPendingMemoryRule) &&
       companionCan(this.backend, 'send') && companionCan(this.backend, 'receipt') && (slot.conversationId ?
-      this.conversationsCurrent && this.conversations.some(row => row.id === slot.conversationId) :
+      this.conversationsCurrent && this.conversations.some(row => row.id === slot.conversationId && !row.unavailable) :
       companionCan(this.backend, 'create') && this.containers.length > 0);
   }
   private markUnsynced() {
     this.conversationsCurrent = false;
     this.caughtUp = false;
   }
+  // Only a list requested after the slot was bound can show that its native chat is gone.
+  private orphaned(slot: Slot) {
+    return this.backend?.kind === 'antigravity' && this.conversationsCurrent &&
+      slot.conversationId !== undefined && this.missing.has(slot.conversationId);
+  }
   private canRemove(slot: Slot) {
-    return !slot.pending && !this.removing.has(slot.id) && (!slot.conversationId || companionCan(this.backend, 'remove'));
+    return !slot.pending && !this.waiting.has(slot.id) && !this.removing.has(slot.id) &&
+      (!slot.conversationId || companionCan(this.backend, 'remove') || this.orphaned(slot));
+  }
+  private changed() {
+    this.published = JSON.stringify(this.project());
+    this.notify();
+  }
+  // A running sync publishes its final state once.
+  private publish() {
+    if (!this.loading && JSON.stringify(this.project()) !== this.published) this.changed();
   }
   private update(change: (draft: CompanionState) => void) {
     const next = structuredClone(this.state);
     change(next);
+    this.commit(next);
+  }
+  private commit(next: CompanionState) {
     this.store.put(next);
+    this.unsaved = undefined;
+    clearTimeout(this.draftTimer);
+    this.draftTimer = undefined;
+  }
+  private scheduleDraft() {
+    this.draftTimer ??= setTimeout(() => this.saveDraft(), DRAFT_DELAY).unref();
+  }
+  saveDraft() {
+    clearTimeout(this.draftTimer);
+    this.draftTimer = undefined;
+    if (!this.unsaved) return;
+    try { this.commit(this.unsaved); }
+    catch (error) {
+      if (this.disposed) return;
+      this.scheduleDraft();
+      this.report(error);
+    }
+  }
+  // The native adapter admits one operation at a time. Direct work takes turns and holds back new polls.
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    this.queued++;
+    const run = this.queue.then(async () => {
+      try {
+        while (this.loading) await Promise.allSettled([this.loading]);
+        return await work();
+      } finally { this.queued--; }
+    });
+    this.queue = run.then(() => {}, () => {});
+    return run;
   }
   private slot(id: string) {
     const slot = this.state.slots.find(row => row.id === id);
     if (!slot) throw Error('找不到對話');
     return slot;
   }
+  private pendingView(slot: Slot): CompanionView['pending'] {
+    const {pending} = slot;
+    if (!pending) return this.waiting.has(slot.id) ? 'sending' : undefined;
+    if (!pending.unknown && this.sending.has(pending.id)) return 'sending';
+    if (!companionCan(this.backend, 'receipt')) return 'unknown';
+    const accepted = this.accepted.get(pending.id);
+    return !pending.unknown || accepted !== undefined && this.clock() - accepted < ACCEPTED_LIMIT ? 'sending' : 'unknown';
+  }
   view(): CompanionView {
+    const view = this.project();
+    this.published = JSON.stringify(view);
+    return view;
+  }
+  private project(): CompanionView {
     const slot = this.selected();
-    const pending = slot?.pending;
+    const pending = slot && this.pendingView(slot);
     return {
       settings: this.settings, backend: this.backend, error: this.error, selected: slot?.id, draft: slot?.draft ?? '',
       personaWritten: this.personaWritten?.revision === this.settings.revision ? this.personaWritten : undefined,
       memoryRule: this.memoryRuleView(),
-      pending: pending ? (pending.unknown || !this.sending.has(pending.id) && !companionCan(this.backend, 'receipt') ? 'unknown' : 'sending') : undefined,
+      pending,
       replyFailed: slot?.replyFailed,
       sendRejection: slot && this.sendRejections.get(slot.id),
       conversationBusy: !!slot && !pending && this.conversationBusy(slot),
       canSend: !!slot && this.canSend(slot) && !pending && !this.conversationBusy(slot),
       canRemove: !!slot && this.canRemove(slot),
+      ...(slot && this.orphaned(slot) ? {unavailable: true} : {}),
       conversations: this.state.slots.slice().reverse().map(row => ({
-        slot: row.id, title: this.conversations.find(c => c.id === row.conversationId)?.title ?? (row.conversationId ? '已儲存對話' : '新對話'),
+        slot: row.id, title: this.conversations.find(c => c.id === row.conversationId)?.title ??
+          (this.orphaned(row) ? '已儲存對話（已無法使用）' : row.conversationId ? '已儲存對話' : '新對話'),
       })),
       turns: this.loadedSlot === slot?.id ? this.loadedTurns : [], hasOlder: this.loadedSlot === slot?.id && this.more,
       memories: this.memory.state.entries,
@@ -213,22 +296,19 @@ export class CompanionCore {
     const containerId = this.containers[0].id;
     if (this.personaPending) throw Error('正在寫入角色規則');
     this.personaWrites++;
-    const sync = this.loading;
-    const pending = (async () => {
-      if (sync) {
-        await sync;
-        if (this.disposed || this.containers.length !== 1 || this.containers[0].id !== containerId ||
-            this.settings.revision !== revision || !companionCan(this.backend, 'persona')) {
-          throw Error('角色設定或工作區已變更，請重新確認');
-        }
+    const pending = this.exclusive(async () => {
+      if (this.disposed || this.containers.length !== 1 || this.containers[0].id !== containerId ||
+          this.settings.revision !== revision || !companionCan(this.backend, 'persona')) {
+        throw Error('角色設定或工作區已變更，請重新確認');
       }
-      return this.transport.applyPersona!(containerId, {tone, instructions, revision});
-    })();
-    this.personaPending = pending;
-    try {
-      const written = await pending;
+      const written = await this.transport.applyPersona!(containerId, {tone, instructions, revision});
       if (!this.disposed && this.containers[0]?.id === containerId && this.settings.revision === revision &&
           companionCan(this.backend, 'persona')) this.personaWritten = written;
+      return written;
+    });
+    this.personaPending = pending;
+    try {
+      await pending;
     } finally {
       this.personaPending = undefined;
       this.changed();
@@ -317,16 +397,18 @@ export class CompanionCore {
   draft(id: string, text: string) {
     if (!isText(text)) throw Error('輸入文字過長');
     if (this.slot(id).draft === text) return;
-    this.update(state => {
-      const row = state.slots.find(slot => slot.id === id)!;
-      row.draft = text;
-      row.revision++;
-    });
+    this.store.assertCurrent();
+    const {state} = this;
+    this.unsaved = {...state, slots: state.slots.map(row => row.id === id ? {...row, draft: text, revision: row.revision + 1} : row)};
+    this.scheduleDraft();
     this.interact();
     if (this.sendRejections.delete(id)) this.changed();
   }
   async loadHistory(older = false) {
-    const loaded = await this.readHistory(older);
+    const selected = this.selected();
+    const read = () => this.readHistory(older);
+    const loaded = this.backend?.kind === 'antigravity' && selected?.conversationId ?
+      await this.exclusive(async () => this.disposed || this.selected()?.id !== selected.id || read()) : await read();
     if (!older && !loaded) this.historySync = true;
   }
   private async readHistory(older: boolean): Promise<boolean> {
@@ -336,7 +418,14 @@ export class CompanionCore {
       this.loadedSlot = slot?.id;
       this.loadedTurns = [];
       this.more = false;
-      this.changed();
+      this.publish();
+      return true;
+    }
+    if (this.orphaned(slot)) {
+      if (this.loadedSlot !== slot.id) this.loadedTurns = [];
+      this.loadedSlot = slot.id;
+      this.more = false;
+      this.publish();
       return true;
     }
     if (!companionCan(this.backend, 'history')) return false;
@@ -358,11 +447,13 @@ export class CompanionCore {
       this.loadedSlot = slot.id;
       this.loadedTurns = [...merged.values()].sort((a, b) => a.sequence - b.sequence);
       if (before !== undefined || !existing.length) this.more = view.turns.length === PAGE_SIZE;
-      this.changed();
+      this.publish();
       return true;
     } catch (error) {
       if (!this.disposed && request === this.historyRequest && this.selected()?.id === slot.id) {
-        if (this.backend?.kind === 'antigravity') this.markUnsynced();
+        // The Bridge already isolates a chat it lists as unavailable, so the other chats stay in sync.
+        const isolated = this.conversations.some(row => row.id === slot.conversationId && row.unavailable);
+        if (this.backend?.kind === 'antigravity' && !isolated) this.markUnsynced();
         this.report(error);
       }
       return false;
@@ -380,6 +471,9 @@ export class CompanionCore {
     const result = mismatch ? undefined : receipt;
     const unresolved = unknown || mismatch || pending.unknown && result?.status === 'pending';
     const finished = result?.status === 'confirmed' || result?.status === 'failed' || !result && !unresolved;
+    // Native receipts stay 'unknown' until the reply is projected, even after the send was accepted.
+    if (result?.status !== 'unknown' || result.phase !== 'accepted') this.accepted.delete(pending.id);
+    else if (!this.accepted.has(pending.id)) this.accepted.set(pending.id, this.clock());
     if (!finished && pending.unknown === unresolved &&
         (!result || row.conversationId === result.conversationId && pending.turnId === result.turnId)) return;
     this.update(state => {
@@ -398,6 +492,7 @@ export class CompanionCore {
         if (result) slot.pending!.turnId = result.turnId;
       }
     });
+    if (result?.status === 'failed' && result.candidateNativeCid) this.failedCreations.add(result.conversationId);
     if (finished) {
       if (this.liveOperations.delete(pending.id) && result?.status === 'confirmed') this.liveReplies.add(result.turnId);
       this.interact();
@@ -408,16 +503,20 @@ export class CompanionCore {
   }
   private report(error: unknown) {
     this.error = error instanceof BackendError ? error.code : 'companion-storage-unavailable';
-    this.changed();
+    this.errorStale = false;
+    this.publish();
   }
   refresh() {
     if (this.disposed) return Promise.resolve();
     if (this.loading) return this.loading;
-    // The native adapter admits one operation at a time. sendTurn refreshes after submission.
-    if (this.backend?.kind === 'antigravity' && this.sending.size) return Promise.resolve();
     // Avoid starting another Bridge read while its single writer applies a rule.
     if (this.personaPending) return this.personaPending.then(() => undefined, () => undefined);
-    return this.loading = this.sync().finally(() => { this.loading = undefined; });
+    // sendTurn refreshes after submission.
+    if (this.backend?.kind === 'antigravity' && this.queued) return Promise.resolve();
+    return this.loading = this.sync().finally(() => {
+      this.loading = undefined;
+      if (!this.disposed) this.publish();
+    });
   }
   private async sync() {
     try {
@@ -432,7 +531,7 @@ export class CompanionCore {
       return;
     }
     if (this.disposed) return;
-    this.error = undefined;
+    this.errorStale = true;
     if (companionCan(this.backend, 'create') || this.backend?.kind === 'antigravity' &&
         (companionCan(this.backend, 'persona') || companionCan(this.backend, 'memoryRule'))) {
       try { this.containers = await this.transport.containers(); }
@@ -464,16 +563,29 @@ export class CompanionCore {
     await this.syncMemoryRule();
     if (this.disposed) return;
     if (this.historySync) this.historySync = !await this.readHistory(false);
-    this.changed();
+    if (this.errorStale) this.error = undefined;
   }
   private async syncConversations() {
     if (this.disposed) return;
+    const bound = this.state.slots.flatMap(row => row.conversationId ? [row.conversationId] : []);
     const conversations = await this.transport.list();
     if (this.disposed) return;
     if (anyConversationBusy(this.conversations) && !anyConversationBusy(conversations)) this.interact();
     this.historySync ||= JSON.stringify(this.conversations) !== JSON.stringify(conversations);
     this.conversations = conversations;
+    const listed = new Set(conversations.map(row => row.id));
+    this.missing = new Set(bound.filter(id => !listed.has(id)));
+    this.releaseFailedCreations(bound);
     this.conversationsCurrent = true;
+  }
+  // Reading a receipt can still bind its chat, so only a list requested afterwards shows that a failed creation left none.
+  private releaseFailedCreations(bound: string[]) {
+    const settled = bound.filter(id => this.failedCreations.has(id));
+    const abandoned = new Set(settled.filter(id => this.missing.has(id)));
+    if (abandoned.size) this.update(state => {
+      for (const slot of state.slots) if (slot.conversationId && abandoned.has(slot.conversationId)) delete slot.conversationId;
+    });
+    for (const id of settled) this.failedCreations.delete(id);
   }
   private async syncReceipts() {
     for (const slot of this.state.slots) {
@@ -483,9 +595,14 @@ export class CompanionCore {
       try {
         const receipt = await this.transport.receipt(pending.id);
         if (this.disposed) return;
-        if (this.state.slots.find(row => row.id === slot.id)?.pending?.id === pending.id) {
-          this.applyReceipt(slot.id, receipt, !receipt || receipt.status === 'unknown');
-        }
+        const row = this.state.slots.find(row => row.id === slot.id);
+        if (row?.pending?.id !== pending.id) continue;
+        if (receipt && 'rejectedBeforeDispatch' in receipt) {
+          // An earlier receipt contradicts the rejection, so that operation stays unresolved.
+          const released = receipt.operationId === pending.id && row.pending.turnId === undefined;
+          this.applyReceipt(slot.id, undefined, !released);
+          if (released && pending.trigger === 'text' && row.revision === pending.revision) this.sendRejections.set(slot.id, receipt.code);
+        } else this.applyReceipt(slot.id, receipt, !receipt || receipt.status === 'unknown');
       } catch (error) {
         if (this.disposed) return;
         if (this.state.slots.find(row => row.id === slot.id)?.pending?.id === pending.id) {
@@ -552,7 +669,7 @@ export class CompanionCore {
     if (this.disposed) return;
     const row = this.slot(id);
     const text = (trigger === 'text' ? row.draft : automaticText ?? '').trim();
-    if (!text || row.pending) return;
+    if (!text || row.pending || this.waiting.has(id)) return;
     if (trigger !== 'text' && (!row.conversationId || !this.canSendAutomatic())) return;
     const target = row.conversationId ? {conversationId: row.conversationId} : this.containers[0] && {containerId: this.containers[0].id};
     if (!target || !this.canSend(row)) {
@@ -560,6 +677,44 @@ export class CompanionCore {
     }
     if (this.conversationBusy(row)) throw Error('對話正在處理上一筆訊息');
     const {tone, instructions, revision} = this.settings;
+    const turn: TurnRequest = {target, text, trigger, persona: {tone, instructions, revision}, draftRevision: row.revision};
+    if (this.backend?.kind === 'antigravity') await this.dispatchInTurn(id, turn, schedule);
+    else await this.dispatch(id, turn, schedule);
+    await this.refresh();
+  }
+  private async dispatchInTurn(id: string, turn: TurnRequest, schedule?: CompanionState['schedule']) {
+    const automatic = turn.trigger !== 'text';
+    const overlaps = !!this.loading || !!this.personaPending || this.queued > 0;
+    this.waiting.add(id);
+    try {
+      const sent = this.exclusive(async () => {
+        if (this.disposed) return;
+        const code = this.sendBlocked(id, turn);
+        this.waiting.delete(id);
+        if (!code) return this.dispatch(id, turn, schedule);
+        if (automatic) return;
+        this.sendRejections.set(id, code);
+        this.changed();
+      });
+      if (overlaps && !automatic) this.changed();
+      await sent;
+    } finally {
+      this.waiting.delete(id);
+      if (!this.disposed) this.publish();
+    }
+  }
+  // Nothing has been dispatched yet, so a state that changed while waiting cancels the send.
+  private sendBlocked(id: string, {target, trigger, persona, draftRevision}: TurnRequest) {
+    const row = this.state.slots.find(slot => slot.id === id);
+    if (!row) return 'companion-conversation-missing';
+    if (row.pending || this.conversationBusy(row) || trigger !== 'text' && row.revision !== draftRevision) return 'companion-turn-unresolved';
+    if (this.settings.revision !== persona.revision) return 'companion-persona-not-written';
+    if (this.hasPendingMemoryRule) return 'companion-memory-rule-not-written';
+    if ('containerId' in target ? !!row.conversationId || this.containers[0]?.id !== target.containerId :
+      row.conversationId !== target.conversationId) return 'companion-native-scope-mismatch';
+    if (!this.canSend(row) || trigger !== 'text' && !this.canSendAutomatic()) return 'companion-native-state-unavailable';
+  }
+  private async dispatch(id: string, {target, text, trigger, persona, draftRevision}: TurnRequest, schedule?: CompanionState['schedule']) {
     const operationId = this.id();
     let memories: string[] = [];
     const memoryRuleRevision = this.memoryRuleCurrent() ? this.memoryRuleWritten?.revision : undefined;
@@ -568,13 +723,13 @@ export class CompanionCore {
     } else {
       memories = this.memory.recall(text);
     }
-    const input: TurnInput = {target, text, trigger, persona: {tone, instructions, revision}, memories,
+    const input: TurnInput = {target, text, trigger, persona, memories,
       ...(memoryRuleRevision === undefined ? {} : {memoryRuleRevision})};
     const previousSchedule = this.state.schedule;
     this.update(state => {
       const slot = state.slots.find(slot => slot.id === id)!;
       if (trigger === 'text') delete slot.replyFailed;
-      slot.pending = {id: operationId, trigger, revision: row.revision, unknown: false};
+      slot.pending = {id: operationId, trigger, revision: draftRevision, unknown: false};
       if (schedule) state.schedule = schedule;
     });
     this.error = undefined;
@@ -595,14 +750,13 @@ export class CompanionCore {
           this.markUnsynced();
         }
         if (!unknown && trigger === 'text') {
-          if (this.slot(id).revision === row.revision) this.sendRejections.set(id, error.code);
+          if (this.slot(id).revision === draftRevision) this.sendRejections.set(id, error.code);
         } else this.report(error);
       }
     } finally {
       this.sending.delete(operationId);
       if (!this.disposed) this.changed();
     }
-    await this.refresh();
   }
   async remove(id: string) {
     if (this.disposed || this.removing.has(id)) return;
@@ -610,10 +764,16 @@ export class CompanionCore {
     if (slot.pending) throw Error('請先確認原操作結果');
     if (!this.canRemove(slot)) throw Error('目前無法刪除這段對話');
     this.store.assertCurrent();
+    const localOnly = !companionCan(this.backend, 'remove');
     this.removing.add(id);
     try {
       this.changed();
-      if (slot.conversationId) await this.transport.remove(slot.conversationId);
+      if (slot.conversationId && !localOnly) await this.transport.remove(slot.conversationId);
+      else if (slot.conversationId) {
+        const listed = await this.exclusive(() => this.syncConversations()).then(() => true, () => false);
+        if (!listed) this.markUnsynced();
+        if (!this.disposed && !this.orphaned(slot)) throw Error('目前無法刪除這段對話');
+      }
       if (this.disposed) return;
       // Let earlier list reads settle while the slot is still bound.
       await this.loading?.catch(() => {});
@@ -653,9 +813,9 @@ export class CompanionCore {
     const slot = this.automaticTarget(context());
     const now = this.clock();
     if (!slot || now - this.lastTouch < 60000) return;
-    if (this.backend?.kind === 'antigravity' && this.loading) {
+    if (this.backend?.kind === 'antigravity' && (this.loading || this.queued)) {
       const personaRevision = this.settings.revision;
-      await this.loading;
+      while (this.loading || this.queued) await Promise.allSettled([this.loading, this.queue]);
       const current = this.automaticTarget(context());
       const resumed = this.clock();
       // A touch can survive a short poll, but must not dispatch after its context changes.
@@ -684,8 +844,12 @@ export class CompanionCore {
     const day = [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-');
     const previous = this.state.schedule;
     const count = previous.day === day ? previous.count : 0;
-    if (quiet || count >= dailyLimit || now - Math.max(previous.last, this.lastInteraction) < interval * 60000) return;
+    if (this.queued || quiet || count >= dailyLimit || now - Math.max(previous.last, this.lastInteraction) < interval * 60000) return;
     await this.sendTurn(slot.id, 'proactive', companionPrompts.proactive, {day, count: count + 1, last: now});
   }
-  dispose() { this.disposed = true; }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.saveDraft();
+  }
 }

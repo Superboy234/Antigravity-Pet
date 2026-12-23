@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const {app,BrowserWindow}=require('electron');
+const {scaled}=require('../../../tools/qa/qa-time.cjs');
 const data=process.env.GEMINI_PET_DATA;
 assert.ok(process.env.GEMINI_PET_TEST&&data&&path.basename(path.dirname(data)).startsWith('pet-v3-close-inflight-'));
 const base=path.dirname(data);
@@ -13,7 +14,7 @@ function read(name){
  try{return JSON.parse(fs.readFileSync(path.join(base,name),'utf8'));}catch{return null;}
 }
 async function until(probe,message){
- const end=Date.now()+10000;
+ const end=Date.now()+scaled(10000);
  while(Date.now()<end){
   const value=await probe();
   if(value)return value;
@@ -34,11 +35,11 @@ const input=(win,text)=>evaluate(win,`(() => {
  field.dispatchEvent(new Event('input',{bubbles:true}));
 })()`);
 const click=(win,selector)=>evaluate(win,`document.querySelector(${JSON.stringify(selector)}).click()`);
-const close=win=>evaluate(win,`setTimeout(()=>void window.pet.invoke('mini-close'),0);true`);
+const close=win=>evaluate(win,`setTimeout(()=>void window.pet.invoke('mini-close',{force:true}),0);true`);
 
 async function main(){
  const overlay=await until(()=>{
-  const win=BrowserWindow.getAllWindows().find(item=>item.webContents.getURL().endsWith('/ui/index.html'));
+  const win=BrowserWindow.getAllWindows().find(item=>{const url=new URL(item.webContents.getURL()||'about:blank');return url.pathname.endsWith('/ui/index.html')&&!url.searchParams.has('view');});
   if(win&&!win.webContents.isLoading())return win;
  },'pet overlay did not start');
  await until(()=>evaluate(overlay,`window.pet.invoke('snapshot').then(s=>s.capabilities.createWithoutProject)`).catch(()=>false),'fixture Bridge did not connect');
@@ -51,6 +52,9 @@ async function main(){
  await until(async()=>(await status(old))?.disabled===false,'initial send not enabled');
  await click(old,'[aria-label="傳送訊息"]');
  const started=await until(()=>{const r=read('harness-report.json');if(r?.attempts[0]?.status==='pending'&&r.sends.length===1)return r;},'first send did not reach fixture');
+ // The interface only warns while a send is in flight. A forced close, as from the system, must still be safe.
+ assert.deepEqual(await evaluate(old,`window.pet.invoke('mini-close')`),{ok:false,inFlight:true});
+ assert.equal(old.isDestroyed(),false);
  await close(old);
  await until(()=>old.isDestroyed(),'old mini did not close');
 

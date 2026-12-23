@@ -32,7 +32,7 @@ const isMini=win=>win.webContents.getURL().includes('?view=mini');
 const fieldLength=win=>view(win,`document.querySelector('textarea')?.value.length ?? -1`).catch(()=>-1);
 
 async function main(){
- const overlay=await until(()=>BrowserWindow.getAllWindows().find(win=>win.webContents.getURL().endsWith('/ui/index.html')&&!win.webContents.isLoading()),'overlay not ready');
+ const overlay=await until(()=>BrowserWindow.getAllWindows().find(win=>new URL(win.webContents.getURL()||'about:blank').pathname.endsWith('/ui/index.html')&&!win.webContents.getURL().includes('view=')&&!win.webContents.isLoading()),'overlay not ready');
  const outside=new BrowserWindow({title:'Gemini QA · 外部視窗',width:260,height:110,x:40,y:40,show:false,alwaysOnTop:true});
  await outside.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent('<title>Gemini QA · 外部視窗</title><button>測試外部點擊</button><script>window.qaClicks=0;document.querySelector("button").addEventListener("click",()=>window.qaClicks++)</script>'));
  outside.showInactive();

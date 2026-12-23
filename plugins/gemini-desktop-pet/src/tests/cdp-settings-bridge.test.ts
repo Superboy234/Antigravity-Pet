@@ -11,15 +11,18 @@ import {
   BRIDGE_BINDING_NAME,
   buildInjectedScript,
   dispatchBridgeRpc,
+  isConsoleFrame,
   isLoopbackTargetUrl,
   loadAvatarDataUri,
   parseDevToolsActivePort,
   resolveDevToolsPortFile,
+  sourceDirPolicyError,
   startSettingsBridge,
   type HotActionResult,
   type HotUpdateCheckResult,
   type SettingsBridgeHost,
   type SettingsBridgeState,
+  type SettingsBridgeTiming,
 } from '../cdp-settings-bridge';
 
 function createMockHost() {
@@ -311,8 +314,8 @@ test('dispatchBridgeRpc routes all SettingsBridgeHost methods and handles errors
   assert.equal(updateRes.bootId, 'boot-003');
   assert.deepEqual(calls.at(-1), {
     fn: 'hotUpdate',
-    args: [{ sourceDir: 'D:\\work\\pet', force: false }],
-  });
+    args: [{ force: false }],
+  }, 'the page-supplied directory never reaches hotUpdate');
 
   const rbRes = (await dispatchBridgeRpc(host, {
     method: 'rollback',
@@ -342,6 +345,61 @@ test('dispatchBridgeRpc routes all SettingsBridgeHost methods and handles errors
   const caught = (await dispatchBridgeRpc(throwingHost, { method: 'hotRestart' })) as { ok: boolean; error?: string };
   assert.equal(caught.ok, false);
   assert.equal(caught.error, '模擬重啟失敗');
+});
+
+test('page-supplied source directories on network, device or relative paths never reach the host', async () => {
+  const denied = ['\\\\evil\\share', '//evil/share', '/\\evil\\share', '\\\\?\\C:\\pet', '\\\\.\\C:\\pet', '\\??\\UNC\\evil\\share', '  \\\\evil\\share', '..\\pet', 'C:pet'];
+  const { host, calls } = createMockHost();
+  for (const sourceDir of denied) {
+    for (const method of ['setSourceDir', 'checkUpdate']) {
+      const res = (await dispatchBridgeRpc(host, { method, params: { sourceDir } })) as { ok: boolean; error?: string };
+      assert.equal(res.ok, false, `${method} must refuse ${sourceDir}`);
+      assert.ok(res.error);
+    }
+  }
+  assert.equal(calls.length, 0);
+  for (const allowed of ['D:\\Projects\\Gemini Pet\\plugins\\gemini-desktop-pet', 'D:/work/pet']) {
+    assert.equal(sourceDirPolicyError(allowed), '');
+  }
+  await dispatchBridgeRpc(host, { method: 'checkUpdate' });
+  assert.deepEqual(calls.at(-1), { fn: 'checkUpdate', args: [undefined] });
+  await dispatchBridgeRpc(host, { method: 'setSourceDir', params: { sourceDir: '' } });
+  assert.deepEqual(calls.at(-1), { fn: 'setSourceDir', args: [''] });
+});
+
+test('buildInjectedScript waits for <body>, runs once, skips subframes and yields to a newer injection', () => {
+  const meta = { bootId: 'b1', buildHash: 'h1' };
+  const body = 'window.runs = (window.runs || []).concat(__GP_META__.bootId);';
+  const listeners: Array<{ type: string; fn: () => void }> = [];
+  const doc: Record<string, unknown> = {
+    documentElement: null,
+    body: null,
+    addEventListener: (type: string, fn: () => void) => listeners.push({ type, fn }),
+  };
+  const win: Record<string, unknown> = {};
+  win.top = win;
+  const ran = () => Array.from((win.runs ?? []) as string[]);
+  const ctx = vm.createContext({ window: win, document: doc });
+
+  vm.runInContext(buildInjectedScript(body, meta), ctx);
+  assert.equal(win.runs, undefined);
+  assert.deepEqual(listeners.map((l) => l.type), ['DOMContentLoaded']);
+
+  doc.body = {};
+  vm.runInContext(buildInjectedScript(body, { ...meta, bootId: 'b2' }), ctx);
+  assert.deepEqual(ran(), ['b2']);
+  listeners[0].fn();
+  assert.deepEqual(ran(), ['b2'], 'an older deferred run must not replace the newer pane');
+
+  doc.body = null;
+  vm.runInContext(buildInjectedScript(body, { ...meta, bootId: 'b3' }), ctx);
+  listeners[1].fn();
+  assert.deepEqual(ran(), ['b2', 'b3']);
+
+  const frame: Record<string, unknown> = { top: win };
+  vm.runInContext(buildInjectedScript(body, meta), vm.createContext({ window: frame, document: { body: {} } }));
+  assert.equal(frame.runs, undefined);
+  assert.equal(frame.__GP_META__, undefined);
 });
 
 test('startSettingsBridge respects GEMINI_PET_CDP_PORT_FILE and stops cleanly when port file is absent', async () => {
@@ -595,6 +653,11 @@ test('startSettingsBridge verifies host fingerprint, injects UI, dispatches bind
         } else {
           result = { result: { type: 'undefined' } };
         }
+      } else if (msg.method === 'Runtime.enable') {
+        const context = { id: 1, auxData: { isDefault: true, type: 'default', frameId: 'main-frame' } };
+        socket.write(encodeWsTextFrame(JSON.stringify({ method: 'Runtime.executionContextCreated', params: { context } })));
+      } else if (msg.method === 'Page.getFrameTree') {
+        result = { frameTree: { frame: { id: 'main-frame' } } };
       } else if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
         result = { identifier: `script-${nextScriptId++}` };
       }
@@ -655,6 +718,7 @@ test('startSettingsBridge verifies host fingerprint, injects UI, dispatches bind
           method: 'Runtime.bindingCalled',
           params: {
             name: BRIDGE_BINDING_NAME,
+            executionContextId: 1,
             payload: JSON.stringify({
               reqId: 'req-e2e-1',
               method: 'configure',
@@ -707,4 +771,220 @@ test('startSettingsBridge verifies host fingerprint, injects UI, dispatches bind
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+interface FakeCall {
+  id: number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+async function withFakePage(
+  timing: Partial<SettingsBridgeTiming>,
+  run: (page: {
+    calls: FakeCall[];
+    hostCalls: Array<{ fn: string; args: unknown[] }>;
+    handle: ReturnType<typeof startSettingsBridge>;
+    control: { trusted: boolean; silent: boolean; polls: number; connections: number };
+    emit: (method: string, params: Record<string, unknown>) => void;
+    call: (reqId: string, executionContextId?: number) => void;
+    replied: (reqId: string) => boolean;
+    dropSocket: () => void;
+    pageUrl: string;
+  }) => Promise<void>
+): Promise<void> {
+  const calls: FakeCall[] = [];
+  const control = { trusted: true, silent: false, polls: 0, connections: 0 };
+  const sockets: net.Socket[] = [];
+  let port = 0;
+  const server = http.createServer((_req, res) => {
+    control.polls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify([
+        { id: 'p', type: 'page', title: 'Antigravity', url: `http://127.0.0.1:${port}/c`, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/p` },
+      ])
+    );
+  });
+  const write = (value: unknown) => {
+    const socket = sockets.at(-1);
+    if (socket && !socket.destroyed) socket.write(encodeWsTextFrame(JSON.stringify(value)));
+  };
+  const context = (id: number, frameId: string, isDefault = true) =>
+    write({ method: 'Runtime.executionContextCreated', params: { context: { id, auxData: { isDefault, frameId } } } });
+  server.on('upgrade', (req, socket: net.Socket) => {
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    socket.on('error', () => {});
+    sockets.push(socket);
+    control.connections += 1;
+    attachWsDecoder(socket, (raw) => {
+      const msg = JSON.parse(raw) as FakeCall;
+      calls.push(msg);
+      if (control.silent) return;
+      let result: Record<string, unknown> = {};
+      if (msg.method === 'Runtime.enable') {
+        context(1, 'main');
+        context(2, 'child');
+        context(3, 'main', false);
+      } else if (msg.method === 'Page.getFrameTree') {
+        result = { frameTree: { frame: { id: 'main' } } };
+      } else if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+        result = { identifier: 's1' };
+      } else if (String(msg.params?.expression || '').includes('__APP_CONFIG__')) {
+        result = { result: { type: 'boolean', value: control.trusted } };
+      }
+      write({ id: msg.id, result });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  port = (server.address() as net.AddressInfo).port;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-cdp-page-'));
+  const portFile = path.join(tmpDir, 'DevToolsActivePort');
+  fs.writeFileSync(portFile, `${port}\n/devtools/browser/test\n`, 'utf8');
+  const prev = process.env.GEMINI_PET_CDP_PORT_FILE;
+  process.env.GEMINI_PET_CDP_PORT_FILE = portFile;
+  const { host, calls: hostCalls } = createMockHost();
+  const handle = startSettingsBridge(host, timing);
+  const isPaneEval = (m: FakeCall) => m.method === 'Runtime.evaluate' && String(m.params?.expression).includes('gp-settings-pane');
+  try {
+    await waitForCondition(() => calls.some(isPaneEval));
+    await run({
+      calls,
+      hostCalls,
+      handle,
+      control,
+      emit: (method, params) => write({ method, params }),
+      call: (reqId, executionContextId) =>
+        write({
+          method: 'Runtime.bindingCalled',
+          params: { name: BRIDGE_BINDING_NAME, executionContextId, payload: JSON.stringify({ reqId, method: 'hotRestart', params: {} }) },
+        }),
+      replied: (reqId) => calls.some((m) => String(m.params?.expression || '').includes(`__gpSettingsReply?.("${reqId}"`)),
+      dropSocket: () => sockets.at(-1)?.destroy(),
+      pageUrl: `http://127.0.0.1:${port}/c`,
+    });
+  } finally {
+    await handle.stop();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prev === undefined) delete process.env.GEMINI_PET_CDP_PORT_FILE;
+    else process.env.GEMINI_PET_CDP_PORT_FILE = prev;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+test('binding calls are accepted only from the main frame default context', async () => {
+  await withFakePage({}, async ({ call, replied, hostCalls, emit }) => {
+    call('child-frame', 2);
+    call('isolated-world', 3);
+    call('unknown-context', 99);
+    call('no-context');
+    call('main-frame', 1);
+    await waitForCondition(() => replied('main-frame'));
+    assert.equal(hostCalls.filter((c) => c.fn === 'hotRestart').length, 1);
+    for (const id of ['child-frame', 'isolated-world', 'unknown-context', 'no-context']) assert.equal(replied(id), false);
+
+    emit('Runtime.executionContextDestroyed', { executionContextId: 1 });
+    call('destroyed', 1);
+    await settle(80);
+    assert.equal(hostCalls.filter((c) => c.fn === 'hotRestart').length, 1);
+  });
+});
+
+test('a navigated main frame must pass the host probe again before its calls are served', async () => {
+  await withFakePage({ reverifyDelaysMs: [0, 60, 60, 60, 60, 60, 60, 60, 60] }, async ({ call, replied, hostCalls, emit, control, calls, pageUrl }) => {
+    const reload = (url: string) => {
+      emit('Runtime.executionContextsCleared', {});
+      emit('Page.frameNavigated', { frame: { id: 'main', url } });
+      emit('Runtime.executionContextCreated', { context: { id: 7, auxData: { isDefault: true, frameId: 'main' } } });
+    };
+    control.trusted = false;
+    reload(pageUrl);
+    call('before-probe', 7);
+    await settle(100);
+    assert.equal(hostCalls.some((c) => c.fn === 'hotRestart'), false);
+
+    control.trusted = true;
+    await settle(150);
+    call('after-probe', 7);
+    await waitForCondition(() => replied('after-probe'));
+    assert.equal(calls.filter((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument').length, 1, 'the registered script already covers a reload');
+
+    emit('Page.frameNavigated', { frame: { id: 'child', parentId: 'main', url: 'https://example.com/' } });
+    call('child-navigated', 7);
+    await waitForCondition(() => replied('child-navigated'));
+
+    reload('https://example.com/');
+    call('foreign-page', 7);
+    await settle(100);
+    assert.equal(replied('foreign-page'), false);
+    assert.equal(hostCalls.filter((c) => c.fn === 'hotRestart').length, 2);
+  });
+});
+
+test('stop({dispose:true}) unmounts the pane within its cap even if the page never replies; plain stop leaves it', async () => {
+  const isDispose = (m: FakeCall) => m.method === 'Runtime.evaluate' && /^\(\(\) => \{\s*window\.__gpSettingsPending = null/.test(String(m.params?.expression));
+  await withFakePage({}, async ({ handle, calls, control }) => {
+    await waitForCondition(() => calls.some((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument'));
+    await settle(50);
+    control.silent = true;
+    const startedAt = Date.now();
+    const first = handle.stop({ dispose: true });
+    await Promise.all([first, handle.stop()]);
+    assert.ok(Date.now() - startedAt < 450, 'must finish inside the 500 ms forced host exit');
+    await waitForCondition(() => calls.some(isDispose));
+    assert.ok(calls.some((m) => m.method === 'Page.removeScriptToEvaluateOnNewDocument' && m.params?.identifier === 's1'));
+  });
+  await withFakePage({}, async ({ handle, calls }) => {
+    await handle.stop();
+    await settle(50);
+    assert.equal(calls.some(isDispose), false);
+  });
+});
+
+test('target polling slows down while attached and resumes promptly when the page socket drops', async () => {
+  await withFakePage({ idlePollMs: 60, attachedPollMs: 60000, reattachPollMs: 40 }, async ({ control, dropSocket, replied, call }) => {
+    await settle(150);
+    const attachedPolls = control.polls;
+    await settle(300);
+    assert.equal(control.polls, attachedPolls, 'no polling at the idle rate while attached');
+    dropSocket();
+    await waitForCondition(() => control.connections === 2, 2000);
+    await settle(100);
+    call('after-reattach', 1);
+    await waitForCondition(() => replied('after-reattach'));
+  });
+});
+
+test('a socket lost while a navigated page is still unverified also reattaches promptly', async () => {
+  await withFakePage({ idlePollMs: 60000, attachedPollMs: 60000, reattachPollMs: 40, reverifyDelaysMs: [0, 60000] }, async ({ control, dropSocket, emit, calls, pageUrl }) => {
+    await settle(100);
+    const probes = () => calls.filter((m) => String(m.params?.expression || '').includes('__APP_CONFIG__')).length;
+    const before = probes();
+    control.trusted = false;
+    emit('Page.frameNavigated', { frame: { id: 'main', url: pageUrl } });
+    await waitForCondition(() => probes() > before);
+    await settle(50);
+    control.trusted = true;
+    dropSocket();
+    await waitForCondition(() => control.connections === 2, 2000);
+  });
+});
+
+test('only console and exception frames are dropped before parsing', () => {
+  const frame = (method: string, params: unknown) => JSON.stringify({ method, params });
+  assert.equal(isConsoleFrame(frame('Runtime.consoleAPICalled', { type: 'log', args: [] })), true);
+  assert.equal(isConsoleFrame(frame('Runtime.exceptionThrown', { timestamp: 1 })), true);
+  const quoted = frame('Runtime.consoleAPICalled', {});
+  assert.equal(isConsoleFrame(frame('Runtime.bindingCalled', { name: BRIDGE_BINDING_NAME, payload: quoted })), false);
+  assert.equal(isConsoleFrame(frame('Runtime.executionContextCreated', {})), false);
+  assert.equal(isConsoleFrame(JSON.stringify({ id: 1, result: { result: { value: quoted } } })), false);
 });

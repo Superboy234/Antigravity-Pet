@@ -14,9 +14,22 @@ export const REQUIRED_SOURCE_FILES=[
  'dist/preload.js',
  'ui/style.css',
  'ui/antigravity-settings-pane.js',
+ 'pet/bridge-sdk/client.js',
+ 'pet/bridge-sdk/session.js',
+ 'pet/bridge-sdk/protocol.js',
+ 'pet/bridge-sdk/address.js',
+ 'pet/bridge-sdk/companion-contract.js',
+ 'assets/character.json',
 ] as const;
 
-const MANAGED_EXACT_FILES=new Set([
+interface ManagedScope {
+ files:readonly string[];
+ dirs:readonly string[];
+ atlasDirs:readonly string[];
+}
+
+/** What builds up to 0.3.25 managed. They must still accept manifest.files, and a manifest without a scope means this one. */
+const LEGACY_SCOPE:ManagedScope={files:[
  'plugin.json',
  'package.json',
  'assets/app-avatar.png',
@@ -24,8 +37,23 @@ const MANAGED_EXACT_FILES=new Set([
  'assets/app-icon.ico',
  'platform/win/dcomp-underlay.cs',
  'platform/win/dcomp-underlay.exe',
-]);
-const MANAGED_ROOT_DIRS=['dist','ui','src'] as const;
+],dirs:['dist','ui','src'],atlasDirs:[]};
+const MANAGED_SCOPE:ManagedScope={
+ files:[
+  ...LEGACY_SCOPE.files,
+  'assets/character.json',
+  'assets/preview.png',
+  'pet/core.py',
+  'pet/mcp_wrapper.py',
+  'platform/foreground.py',
+  'platform/observe.py',
+ ],
+ dirs:[...LEGACY_SCOPE.dirs,'pet/bridge-sdk'],
+ atlasDirs:['assets/gemini-v3-clean'],
+};
+const ATLAS_SUFFIX='-atlas.png';
+const HOST_FILES=new Set(['dist/host.js','dist/host-support.js','dist/io.js']);
+const LOCK_RETRY_BUDGET_MS=2000;
 const PROTECTED_TOP_SEGMENTS=new Set(['sidecars','node_modules','data','.git','.work','backups']);
 const PROTECTED_FILES=new Set(['mcp_config.json']);
 
@@ -45,6 +73,7 @@ export interface HotSyncResult {
  previousHash:string;
  newHash:string;
  backupDir?:string;
+ leftoverFiles?:string[];
  error?:string;
 }
 
@@ -52,6 +81,8 @@ export interface HotRollbackResult {
  ok:boolean;
  restoredHash?:string;
  filesRestored?:number;
+ changedFiles?:string[];
+ leftoverFiles?:string[];
  error?:string;
 }
 
@@ -64,6 +95,10 @@ interface BackupManifest {
  buildHash:string;
  backedUpAt:number;
  files:string[];
+ extraFiles?:string[];
+ /** Atlases the update leaves alone: not copied, but part of the backed-up version. */
+ keptFiles?:string[];
+ scope?:ManagedScope;
  hashes:Record<string,string>;
 }
 
@@ -82,11 +117,29 @@ export function isProtectedPath(relPath:string):boolean{
  return false;
 }
 
+function isAtlasPath(norm:string,atlasDirs:readonly string[]=MANAGED_SCOPE.atlasDirs):boolean{
+ return norm.endsWith(ATLAS_SUFFIX)&&atlasDirs.includes(path.posix.dirname(norm));
+}
+
+function inScope(norm:string,scope:ManagedScope):boolean{
+ return scope.files.includes(norm)||scope.dirs.some(dir=>norm.startsWith(dir+'/'))||isAtlasPath(norm,scope.atlasDirs);
+}
+
 export function isManagedRelativePath(relPath:string):boolean{
  const norm=normalizeRelPath(relPath);
- if(isProtectedPath(norm))return false;
- if(MANAGED_EXACT_FILES.has(norm))return true;
- return MANAGED_ROOT_DIRS.some(dir=>norm.startsWith(dir+'/'));
+ return !isProtectedPath(norm)&&inScope(norm,MANAGED_SCOPE);
+}
+
+/** The running supervisor keeps its own code until the sidecar itself restarts. */
+export function needsHostRestart(changedFiles:readonly string[]):boolean{
+ return changedFiles.some(rel=>HOST_FILES.has(rel));
+}
+
+/** The dist/ of this directory gets copied and executed, so network and device paths are refused before any fs call. */
+export function sourceDirPolicyError(sourceDir:string):string{
+ if(/^[\\/]{2}/.test(sourceDir)||/^[\\/]\?\?[\\/]/.test(sourceDir))return '來源更新目錄不支援網路或裝置路徑，請改用本機目錄';
+ if(!path.isAbsolute(sourceDir)&&!path.win32.isAbsolute(sourceDir))return '來源更新目錄必須是完整的絕對路徑';
+ return '';
 }
 
 function sha256File(filePath:string):string{
@@ -113,27 +166,37 @@ function walkManagedDir(rootDir:string,relPrefix:string,out:Map<string,string>){
  }
 }
 
-export function collectManagedHashes(rootDir:string):Map<string,string>{
+export function collectManagedHashes(rootDir:string,options?:{atlases?:boolean}):Map<string,string>{
  const hashes=new Map<string,string>();
  if(!rootDir)return hashes;
  try{if(!fs.statSync(rootDir).isDirectory())return hashes;}catch{return hashes;}
- for(const file of [...MANAGED_EXACT_FILES].sort()){
+ for(const file of [...MANAGED_SCOPE.files].sort()){
   const abs=path.join(rootDir,file);
   try{
    const stat=fs.lstatSync(abs);
    if(stat.isFile()&&!stat.isSymbolicLink())hashes.set(file,sha256File(abs));
   }catch{}
  }
- for(const dir of MANAGED_ROOT_DIRS){
+ for(const dir of MANAGED_SCOPE.dirs){
   walkManagedDir(rootDir,dir,hashes);
+ }
+ if(options?.atlases!==false)for(const dir of MANAGED_SCOPE.atlasDirs){
+  let entries:fs.Dirent[];
+  try{entries=fs.readdirSync(path.join(rootDir,dir),{withFileTypes:true});}
+  catch{continue;}
+  for(const entry of entries){
+   if(entry.isFile()&&entry.name.endsWith(ATLAS_SUFFIX))hashes.set(`${dir}/${entry.name}`,sha256File(path.join(rootDir,dir,entry.name)));
+  }
  }
  return hashes;
 }
 
+/** The 32 MB of atlases are compared and synced, but stay out of the build hash because the pet computes it while starting. */
 export function hashFromMap(hashes:Map<string,string>):string{
- if(!hashes.size)return '000000000000';
+ const files=[...hashes.keys()].filter(rel=>!isAtlasPath(rel)).sort();
+ if(!files.length)return '000000000000';
  const h=createHash('sha256');
- for(const rel of [...hashes.keys()].sort()){
+ for(const rel of files){
   h.update(rel);
   h.update('\0');
   h.update(hashes.get(rel)!);
@@ -143,7 +206,7 @@ export function hashFromMap(hashes:Map<string,string>):string{
 }
 
 export function computeBuildHash(rootDir:string):string{
- return hashFromMap(collectManagedHashes(rootDir));
+ return hashFromMap(collectManagedHashes(rootDir,{atlases:false}));
 }
 
 export function readPluginVersion(pluginDir:string):string{
@@ -151,19 +214,36 @@ export function readPluginVersion(pluginDir:string):string{
  return typeof manifest?.version==='string'&&manifest.version.trim()?manifest.version.trim():'0.0.0';
 }
 
-export function checkUpdate(pluginDir:string,sourceDir:string):HotUpdateCheckResult{
+/** The images named by the source character must arrive with it, or the updated pet cannot load its character. */
+function unavailableImages(pluginDir:string,sourceDir:string,sourceMap:Map<string,string>):string[]{
+ const character=read<any>(path.join(sourceDir,'assets/character.json'),{});
+ const named:unknown[]=Array.isArray(character?.atlases)?character.atlases.map((atlas:any)=>atlas?.image):[character?.image];
+ return named.filter((image):image is string=>typeof image==='string').map(normalizeRelPath).filter(rel=>{
+  if(sourceMap.has(rel))return false;
+  try{return sha256File(path.join(sourceDir,rel))!==sha256File(path.join(pluginDir,rel));}catch{return true;}
+ });
+}
+
+function inspectUpdate(pluginDir:string,sourceDir:string){
  const trimmed=typeof sourceDir==='string'?sourceDir.trim():'';
- const installedMap=collectManagedHashes(pluginDir);
- const installedHash=hashFromMap(installedMap);
- if(!trimmed){
-  return {ok:false,sourceDir:'',installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error:'尚未設定來源更新目錄'};
- }
+ let installedMap=new Map<string,string>(),sourceMap=new Map<string,string>(),installedHash='';
+ const refuse=(error:string)=>({
+  result:{ok:false,sourceDir:trimmed,installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error} as HotUpdateCheckResult,
+  installedMap,sourceMap,
+ });
  try{
-  if(!fs.statSync(trimmed).isDirectory()){
-   return {ok:false,sourceDir:trimmed,installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error:'來源路徑不是有效目錄'};
-  }
+  installedMap=collectManagedHashes(pluginDir);
+  installedHash=hashFromMap(installedMap);
+ }catch(error){
+  return refuse(`讀取已安裝檔案失敗：${(error as Error).message}`);
+ }
+ if(!trimmed)return refuse('尚未設定來源更新目錄');
+ const denied=sourceDirPolicyError(trimmed);
+ if(denied)return refuse(denied);
+ try{
+  if(!fs.statSync(trimmed).isDirectory())return refuse('來源路徑不是有效目錄');
  }catch{
-  return {ok:false,sourceDir:trimmed,installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error:'來源更新目錄不存在'};
+  return refuse('來源更新目錄不存在');
  }
  const missing:string[]=[];
  for(const req of REQUIRED_SOURCE_FILES){
@@ -175,67 +255,123 @@ export function checkUpdate(pluginDir:string,sourceDir:string):HotUpdateCheckRes
    missing.push(req);
   }
  }
- if(missing.length){
-  return {ok:false,sourceDir:trimmed,installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error:`來源目錄缺少必要建置檔：${missing.join(', ')}`};
- }
- const sourceMap=collectManagedHashes(trimmed);
- const sourceHash=hashFromMap(sourceMap);
+ if(missing.length)return refuse(`來源目錄缺少必要建置檔：${missing.join(', ')}`);
+ try{sourceMap=collectManagedHashes(trimmed);}
+ catch(error){return refuse(`讀取來源檔案失敗：${(error as Error).message}`);}
+ const images=unavailableImages(pluginDir,trimmed,sourceMap);
+ if(images.length)return refuse(`來源角色圖檔缺少或不在熱更新範圍，請改用完整安裝：${images.join(', ')}`);
  const allKeys=new Set<string>([...installedMap.keys(),...sourceMap.keys()]);
  const changedFiles=[...allKeys].filter(rel=>installedMap.get(rel)!==sourceMap.get(rel)).sort();
- return {
+ const result:HotUpdateCheckResult={
   ok:true,
   sourceDir:trimmed,
   installedHash,
-  sourceHash,
+  sourceHash:hashFromMap(sourceMap),
   changedFiles,
   hasChanges:changedFiles.length>0,
  };
+ return {result,installedMap,sourceMap};
 }
 
-function atomicCopyFile(src:string,dest:string){
+export function checkUpdate(pluginDir:string,sourceDir:string):HotUpdateCheckResult{
+ return inspectUpdate(pluginDir,sourceDir).result;
+}
+
+/** retry is the waiting time left for one whole run; time spent copying does not count. */
+function atomicCopyFile(src:string,dest:string,retry:{ms:number}){
  fs.mkdirSync(path.dirname(dest),{recursive:true});
  const tmp=`${dest}.${randomUUID()}.tmp`;
- fs.copyFileSync(src,tmp);
  try{
-  fs.renameSync(tmp,dest);
+  fs.copyFileSync(src,tmp);
+  for(;;){
+   try{fs.renameSync(tmp,dest);return;}
+   catch(error){
+    if(!['EPERM','EBUSY','EACCES'].includes((error as NodeJS.ErrnoException).code??'')||retry.ms<=0)throw error;
+    retry.ms-=100;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);
+   }
+  }
  }catch(error){
   try{fs.unlinkSync(tmp);}catch{}
   throw error;
  }
 }
 
+function removeFiles(pluginDir:string,files:string[]):string[]{
+ return files.filter(rel=>{
+  try{fs.unlinkSync(path.join(pluginDir,rel));return false;}
+  catch(error){return (error as NodeJS.ErrnoException).code!=='ENOENT';}
+ });
+}
+
 function backupDirPath(dataDir:string){
  return path.join(dataDir,'hot-backups','prev');
 }
 
-export function hasRollbackBackup(dataDir:string):boolean{
- const dir=backupDirPath(dataDir);
- const manifest=read<BackupManifest|null>(path.join(dir,'manifest.json'),null);
- if(!manifest||!Array.isArray(manifest.files)||!manifest.files.length)return false;
- return manifest.files.every(rel=>isManagedRelativePath(rel)&&fs.existsSync(path.join(dir,'files',rel)));
+function backupFiles(manifest:BackupManifest|null):string[]{
+ if(!manifest||!Array.isArray(manifest.files)||!manifest.files.length)return [];
+ return [...manifest.files,...(Array.isArray(manifest.extraFiles)?manifest.extraFiles:[])];
 }
 
-function createBackup(pluginDir:string,dataDir:string,installedMap:Map<string,string>):string{
+function backupScope(manifest:BackupManifest):ManagedScope{
+ const scope=manifest.scope;
+ return scope&&[scope.files,scope.dirs,scope.atlasDirs].every(Array.isArray)?scope:LEGACY_SCOPE;
+}
+
+export function hasRollbackBackup(dataDir:string):boolean{
+ const dir=backupDirPath(dataDir);
+ const files=backupFiles(read<BackupManifest|null>(path.join(dir,'manifest.json'),null));
+ return files.length>0&&files.every(rel=>isManagedRelativePath(rel)&&fs.existsSync(path.join(dir,'files',rel)));
+}
+
+/**
+ * Updaters up to 0.3.25 leave the newer managed files behind, so leaving such a build takes a second sync.
+ * That sync must keep the backed-up old build, not replace it with the half-updated one.
+ */
+function buildToKeep(dir:string,installedMap:Map<string,string>,sourceMap:Map<string,string>):{version:string;contents:Map<string,Buffer>}|undefined{
+ const manifest=read<BackupManifest|null>(path.join(dir,'manifest.json'),null);
+ if(!manifest||manifest.scope||manifest.extraFiles||!backupFiles(manifest).length)return undefined;
+ if([...installedMap.keys(),...sourceMap.keys()].some(rel=>inScope(rel,LEGACY_SCOPE)&&installedMap.get(rel)!==sourceMap.get(rel)))return undefined;
+ const contents=new Map<string,Buffer>();
+ try{
+  for(const rel of manifest.files){
+   if(!isManagedRelativePath(rel)||!inScope(rel,LEGACY_SCOPE))return undefined;
+   const content=fs.readFileSync(path.join(dir,'files',rel));
+   if(createHash('sha256').update(content).digest('hex')!==manifest.hashes?.[rel])return undefined;
+   contents.set(rel,content);
+  }
+ }catch{return undefined;}
+ return {version:manifest.version,contents};
+}
+
+function createBackup(pluginDir:string,dataDir:string,installedMap:Map<string,string>,sourceMap:Map<string,string>):string{
  const backupsRoot=path.join(dataDir,'hot-backups');
  fs.mkdirSync(backupsRoot,{recursive:true});
  const stage=path.join(backupsRoot,`stage-${randomUUID()}`);
  const stageFiles=path.join(stage,'files');
  fs.mkdirSync(stageFiles,{recursive:true});
- const files=[...installedMap.keys()].filter(isManagedRelativePath).sort();
- const hashes:Record<string,string>={};
+ const keptFiles=[...installedMap.keys()].filter(rel=>isAtlasPath(rel)&&installedMap.get(rel)===sourceMap.get(rel)).sort();
+ const older=buildToKeep(backupDirPath(dataDir),installedMap,sourceMap);
+ const installed=[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!keptFiles.includes(rel));
+ const files=(older?[...older.contents.keys(),...installed.filter(rel=>!inScope(rel,LEGACY_SCOPE))]:installed).sort();
+ const staged=new Map<string,string>();
  for(const rel of files){
-  const src=path.join(pluginDir,rel);
   const dest=path.join(stageFiles,rel);
   fs.mkdirSync(path.dirname(dest),{recursive:true});
-  fs.copyFileSync(src,dest);
-  hashes[rel]=installedMap.get(rel)!;
+  // Hash the bytes being written: reading 160 new files back takes seconds under a virus scanner while the pet is down.
+  const content=older?.contents.get(rel)??fs.readFileSync(path.join(pluginDir,rel));
+  fs.writeFileSync(dest,content);
+  staged.set(rel,createHash('sha256').update(content).digest('hex'));
  }
  const manifest:BackupManifest={
-  version:readPluginVersion(pluginDir),
-  buildHash:hashFromMap(installedMap),
+  version:older?.version??readPluginVersion(pluginDir),
+  buildHash:hashFromMap(staged),
   backedUpAt:Date.now(),
-  files,
-  hashes,
+  files:files.filter(rel=>inScope(rel,LEGACY_SCOPE)),
+  extraFiles:files.filter(rel=>!inScope(rel,LEGACY_SCOPE)),
+  keptFiles,
+  scope:MANAGED_SCOPE,
+  hashes:Object.fromEntries(staged),
  };
  atomic(path.join(stage,'manifest.json'),manifest);
  const target=backupDirPath(dataDir);
@@ -253,42 +389,43 @@ function createBackup(pluginDir:string,dataDir:string,installedMap:Map<string,st
 }
 
 export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string):HotSyncResult{
- const check=checkUpdate(pluginDir,sourceDir);
+ const {result:check,installedMap,sourceMap}=inspectUpdate(pluginDir,sourceDir);
  if(!check.ok){
   return {ok:false,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash,error:check.error};
  }
  if(path.resolve(pluginDir).toLowerCase()===path.resolve(check.sourceDir).toLowerCase()){
   return {ok:false,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash,error:'來源目錄與目前安裝目錄相同，請直接使用熱重啟'};
  }
- const installedMap=collectManagedHashes(pluginDir);
- const sourceMap=collectManagedHashes(check.sourceDir);
+ // The single backup slot must keep the previous version, not a copy of the current one.
+ if(!check.hasChanges){
+  return {ok:true,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash};
+ }
  let backupDir:string;
  try{
-  backupDir=createBackup(pluginDir,dataDir,installedMap);
+  backupDir=createBackup(pluginDir,dataDir,installedMap,sourceMap);
  }catch(error){
   return {ok:false,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash,error:`建立回退備份失敗：${(error as Error).message}`};
  }
  try{
+  const retry={ms:LOCK_RETRY_BUDGET_MS};
   for(const rel of [...sourceMap.keys()].sort()){
    if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
    if(installedMap.get(rel)===sourceMap.get(rel))continue;
-   atomicCopyFile(path.join(check.sourceDir,rel),path.join(pluginDir,rel));
+   atomicCopyFile(path.join(check.sourceDir,rel),path.join(pluginDir,rel),retry);
   }
-  for(const rel of installedMap.keys()){
-   if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
-   if(!sourceMap.has(rel)){
-    try{fs.unlinkSync(path.join(pluginDir,rel));}catch{}
-   }
-  }
-  const newHash=computeBuildHash(pluginDir);
-  return {ok:true,changedFiles:check.changedFiles,previousHash:check.installedHash,newHash,backupDir};
+  const leftoverFiles=removeFiles(pluginDir,[...installedMap.keys()].filter(rel=>isManagedRelativePath(rel)&&!sourceMap.has(rel)));
+  const writtenMap=collectManagedHashes(pluginDir);
+  const mixed=[...sourceMap.keys()].filter(rel=>writtenMap.get(rel)!==sourceMap.get(rel));
+  if(mixed.length)throw Error(`來源檔案在同步期間變動：${mixed.slice(0,5).join(', ')}`);
+  return {ok:true,changedFiles:check.changedFiles,previousHash:check.installedHash,newHash:hashFromMap(writtenMap),backupDir,
+   ...(leftoverFiles.length?{leftoverFiles}:{})};
  }catch(error){
   const rollback=rollbackFromBackup(pluginDir,dataDir);
   return {
    ok:false,
    changedFiles:[],
    previousHash:check.installedHash,
-   newHash:rollback.restoredHash??computeBuildHash(pluginDir),
+   newHash:rollback.restoredHash??check.installedHash,
    backupDir,
    error:`同步檔案失敗${rollback.ok?'（已還原舊版）':''}：${(error as Error).message}`,
   };
@@ -298,39 +435,44 @@ export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string)
 export function rollbackFromBackup(pluginDir:string,dataDir:string):HotRollbackResult{
  const dir=backupDirPath(dataDir);
  const manifest=read<BackupManifest|null>(path.join(dir,'manifest.json'),null);
- if(!manifest||!Array.isArray(manifest.files)||!manifest.files.length){
-  return {ok:false,error:'找不到可供回退的備份清單'};
- }
- for(const rel of manifest.files){
+ const files=backupFiles(manifest);
+ if(!manifest||!files.length)return {ok:false,error:'找不到可供回退的備份清單'};
+ const backup=new Map<string,string>();
+ for(const rel of files){
   if(!isManagedRelativePath(rel)||isProtectedPath(rel)){
    return {ok:false,error:`備份清單包含受保護或非法路徑：${rel}`};
   }
-  if(!fs.existsSync(path.join(dir,'files',rel))){
-   return {ok:false,error:`備份缺少檔案：${rel}`};
-  }
+  const file=path.join(dir,'files',rel);
+  if(!fs.existsSync(file))return {ok:false,error:`備份缺少檔案：${rel}`};
+  try{backup.set(normalizeRelPath(rel),sha256File(file));}
+  catch(error){return {ok:false,error:`讀取備份失敗：${(error as Error).message}`};}
+  const recorded=manifest.hashes?.[rel];
+  if(typeof recorded==='string'&&recorded!==backup.get(normalizeRelPath(rel)))return {ok:false,error:`備份檔案已損毀，未變更目前安裝：${rel}`};
  }
  try{
   const currentMap=collectManagedHashes(pluginDir);
-  const keep=new Set(manifest.files.map(normalizeRelPath));
-  for(const rel of manifest.files){
-   const norm=normalizeRelPath(rel);
-   atomicCopyFile(path.join(dir,'files',norm),path.join(pluginDir,norm));
+  const changedFiles:string[]=[],failed:string[]=[];
+  const retry={ms:LOCK_RETRY_BUDGET_MS};
+  for(const [rel,hash] of backup){
+   if(currentMap.get(rel)===hash)continue;
+   try{atomicCopyFile(path.join(dir,'files',rel),path.join(pluginDir,rel),retry);changedFiles.push(rel);}
+   catch(error){failed.push(`${rel}（${(error as NodeJS.ErrnoException).code??'錯誤'}）`);}
   }
-  for(const rel of currentMap.keys()){
-   if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
-   if(!keep.has(rel)){
-    try{fs.unlinkSync(path.join(pluginDir,rel));}catch{}
-   }
-  }
-  return {ok:true,restoredHash:computeBuildHash(pluginDir),filesRestored:manifest.files.length};
+  const scope=backupScope(manifest),kept=new Set(Array.isArray(manifest.keptFiles)?manifest.keptFiles:[]);
+  const added=[...currentMap.keys()].filter(rel=>isManagedRelativePath(rel)&&inScope(rel,scope)&&!backup.has(rel)&&!kept.has(rel));
+  const leftoverFiles=removeFiles(pluginDir,added);
+  const result={restoredHash:computeBuildHash(pluginDir),changedFiles:[...changedFiles,...added].sort(),...(leftoverFiles.length?{leftoverFiles}:{})};
+  if(failed.length)return {ok:false,...result,error:`回退還原不完整，未還原：${failed.join(', ')}`};
+  return {ok:true,...result,filesRestored:files.length};
  }catch(error){
   return {ok:false,error:`回退還原失敗：${(error as Error).message}`};
  }
 }
 
 export function countPendingReceipts(dataDir:string):number{
- const raw=read<unknown>(path.join(dataDir,'chat-receipts.json'),[]);
- if(!Array.isArray(raw))return 0;
+ const file=path.join(dataDir,'chat-receipts.json'),raw=read<unknown>(file,undefined);
+ // Unreadable is not the same as nothing pending.
+ if(!Array.isArray(raw))return fs.existsSync(file)?1:0;
  let count=0;
  for(const row of raw){
   if(row&&typeof row==='object'&&(row as any).status==='pending'&&(row as any).dismissed!==true)count++;

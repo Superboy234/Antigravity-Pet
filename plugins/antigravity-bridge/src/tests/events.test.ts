@@ -169,3 +169,47 @@ test('a new turn cannot show a previous transcript answer before its input bound
  log=[...log,{type:'USER_INPUT',step_index:2,created_at:new Date(4000).toISOString()},{type:'PLANNER_RESPONSE',step_index:3,content:'new'}];
  hub.pollPublic(4200);assert.equal((hub.snapshot().events.at(-1)?.value as any).public,'new');hub.close();
 });
+
+test('an old indented checkpoint restores and each batch serializes one compact replacement',t=>{
+ const data=createTestDirectory(),checkpoint=path.join(data,'activity-checkpoint.json');
+ const old={version:1,id:'old',cid,at:1000,event:'PreInvocation',source:'hook'};
+ fs.writeFileSync(checkpoint,JSON.stringify({version:1,pruned:false,events:[old],current:[old]},null,2));
+ const hub=new EventHub(data,()=>({}));hub.start();
+ try{
+  assert.equal(hub.snapshot().current[0].id,'old');
+  const calls=t.mock.method(JSON,'stringify').mock;
+  hub.accept({...old,id:'new',at:2000,event:'PostToolUse'});
+  const serialized=calls.calls.filter(c=>Array.isArray((c.arguments[0] as any)?.events));calls.restore();
+  assert.equal(serialized.length,1);
+  const text=fs.readFileSync(checkpoint,'utf8'),saved=JSON.parse(text);
+  assert.equal(text,JSON.stringify(saved));assert.deepEqual(Object.keys(saved),['version','pruned','events','current']);
+  assert.deepEqual(saved.events.map((e:any)=>e.id),['old','new']);assert.equal(saved.pruned,false);
+ }finally{hub.close();}
+});
+
+test('an oversized checkpoint drops only events older than the current batch',()=>{
+ const data=createTestDirectory(),hub=new EventHub(data,()=>({}));hub.start();
+ try{
+  (hub as any).recoveredEvents=Array.from({length:100},(_,i)=>({version:1,id:'old-'+i,cid,at:i,event:'PostToolUse',source:'hook',tool:'字'.repeat(20000)}));
+  assert.equal(hub.accept({version:1,id:'new',cid,at:2000,event:'PostToolUse',source:'hook'}),true);
+  const text=fs.readFileSync(path.join(data,'activity-checkpoint.json'),'utf8'),saved=JSON.parse(text);
+  assert.ok(Buffer.byteLength(text)<=4*1024*1024);assert.equal(saved.pruned,true);
+  assert.ok(saved.events.length>1);assert.deepEqual(saved.events.slice(-2).map((e:any)=>e.id),['old-99','new']);
+ }finally{hub.close();}
+});
+
+test('current snapshot state is bounded below one frame and drops the oldest conversations first',()=>{
+ const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
+ const fill=(text:string)=>{
+  const hub=new EventHub(createTestDirectory(),()=>({}));
+  for(let n=0;n<256;n++){
+   hub.accept({version:1,id:String(n).padStart(3,'0')+text.repeat(97),cid:id(n),at:1000,event:'PreToolUse',source:'hook',tool:text.repeat(160),title:text.repeat(100)});
+   hub.accept({version:1,id:'wait-'+n,cid:id(n),at:1001,event:'VisibleState',source:'visible-ui',public:'waiting'});
+  }
+  const snapshot=hub.snapshot();hub.close();assert.ok(Buffer.byteLength(JSON.stringify(snapshot))<1048576-4096);return snapshot;
+ };
+ const normal=fill('a');assert.equal(normal.currentTruncated,false);assert.equal(normal.current.length,512);
+ const extreme=fill('\u0001');assert.equal(extreme.currentTruncated,true);
+ assert.ok(Buffer.byteLength(JSON.stringify(extreme.current))<=512*1024+1024);
+ assert.equal(extreme.current[0].cid,id(255));assert.ok(!extreme.current.some(e=>e.cid===id(0)));
+});

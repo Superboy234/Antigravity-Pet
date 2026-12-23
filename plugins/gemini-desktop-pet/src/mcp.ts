@@ -1,14 +1,20 @@
 import readline from 'node:readline';import path from 'node:path';import fs from 'node:fs';import {randomUUID} from 'node:crypto';import {atomic,read,DATA} from './io';import {Character,validateCharacter} from './core';
 import {selectedCharacter} from './characters';
 const root=path.resolve(__dirname,'..');const character=read<Character>(path.join(root,'assets/character.json'),{} as Character);validateCharacter(character);
+function running(pid:unknown){
+  if(!Number.isSafeInteger(pid)||(pid as number)<=0)return false;
+  try{process.kill(pid as number,0);return true;}catch(error){return (error as NodeJS.ErrnoException).code!=='ESRCH';}
+}
 function output(x:unknown){process.stdout.write(JSON.stringify(x)+'\n');}
 async function call(name:string,args:any){
   const character=selectedCharacter().manifest;
   if(name==='list_actions')return {apiVersion:1,character:character.id,actions:Object.keys(character.actions)};
   if(name!=='play_action'||!args||typeof args.actionId!=='string'||Object.keys(args).some(k=>k!=='actionId')||!Object.hasOwn(character.actions,args.actionId))throw Error('僅允許已宣告的角色動作');
-  const runtime=read<any>(path.join(DATA,'runtime.json'),{});if(!runtime.pid||Date.now()-runtime.started>7*86400000)throw Error('桌寵尚未啟動');
-  const id=randomUUID();atomic(path.join(DATA,'inbox',id+'.json'),{event:'action',id,actionId:args.actionId,at:Date.now()});
-  const file=path.join(DATA,'action-results',id+'.json');for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,100));const result=read<any>(file,null);if(result){fs.unlinkSync(file);if(!result.ok)throw Error(result.error||'動作未執行');return result;}}throw Error('桌寵未確認動作；未重試');
+  const runtime=read<any>(path.join(DATA,'runtime.json'),{});if(!running(runtime.pid))throw Error('桌寵尚未啟動');
+  const id=randomUUID(),request=path.join(DATA,'inbox',id+'.json');atomic(request,{event:'action',id,actionId:args.actionId,at:Date.now()});
+  const file=path.join(DATA,'action-results',id+'.json');for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,100));const result=read<any>(file,null);if(result){fs.unlinkSync(file);if(!result.ok)throw Error(result.error||'動作未執行');return result;}}
+  try{fs.unlinkSync(request);}catch{/* Already taken by the pet; the outcome stays unconfirmed. */}
+  throw Error('桌寵未確認動作；未重試');
 }
 readline.createInterface({input:process.stdin}).on('line',async line=>{if(line.length>65536)return;let req:any;try{req=JSON.parse(line);if(req.id===undefined)return;let result:any;
   if(req.method==='initialize')result={protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'gemini-pet-actions',version:'0.2.0'}};

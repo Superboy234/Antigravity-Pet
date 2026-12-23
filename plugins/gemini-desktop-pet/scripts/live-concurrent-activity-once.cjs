@@ -122,7 +122,9 @@ async function main(){
    await delay(650);
   }
   const persisted=read(path.join(data,'state.json'));
-  const outcomes=runs.map(run=>({cid:run.cid,counts:markerCounts(run),finalMarker:!!persisted?.conversations?.[run.cid]?.answer?.includes(run.end),
+  // Answers are never saved. The saved card text starts with the reply, which is only the marker.
+  const captions=cid=>[persisted?.conversations?.[cid],...persisted?.notices?.filter(n=>n.cid===cid&&n.kind==='done')??[]].map(row=>row?.caption??'');
+  const outcomes=runs.map(run=>({cid:run.cid,counts:markerCounts(run),finalMarker:captions(run.cid).some(text=>text.includes(run.end)),
    completed:events.some(e=>e.cid===run.cid&&e.event==='Stop'&&e.fullyIdle===true),toolCompleted:events.some(e=>e.cid===run.cid&&e.tool==='run_command'),
    progress:events.some(e=>e.cid===run.cid&&e.begin),completionNotices:persisted?.notices?.filter(n=>n.cid===run.cid&&n.kind==='done').length??0}));
   const ownDataOnly=Object.keys(persisted?.conversations??{}).length===2&&Object.keys(persisted.conversations).every(cid=>cids.includes(cid));

@@ -37,36 +37,129 @@ const sendRejectionText: Record<string, string> = {
   'companion-native-model-catalog-unavailable': '暫時無法核對 Antigravity 的可用模型。',
   'companion-native-scope-mismatch': 'Antigravity 的專案或工作區與這段對話的綁定不符。',
   'companion-native-binding-limit': '這個專案已達桌寵綁定的對話上限。可從歷史接續已綁定的對話。',
+  'companion-persona-not-written': '角色指引尚未同步到 Antigravity。可到「陪伴設定」同步。',
+  'companion-conversation-missing': '找不到這段對話，訊息未送出。',
+  'companion-client-disconnected': '送出前連線中斷，訊息未送出。',
+  'companion-native-unavailable': '暫時無法連上 Antigravity，訊息未送出。',
+  'companion-native-store-unavailable': '暫時無法讀取 Antigravity 的對話資料，訊息未送出。',
+  'companion-native-state-unavailable': '暫時無法確認這段對話的狀態，訊息未送出。',
 };
 
-function Composer({data, run, sendKey}: {data: Snapshot; run: Run; sendKey: 'enter' | 'ctrl-enter'}) {
-  const [draft, setDraft] = useState(data.draft);
+// While the native rule does not match the stored memories, sending waits for it.
+function memoryRuleBlock(rule: Snapshot['memoryRule']) {
+  if (rule?.status !== 'pending' && rule?.status !== 'withdrawal-pending') return;
+  if (rule.error === 'companion-memory-rule-too-large') return '記憶超過 Antigravity 的規則上限，暫時無法傳送。可到「記憶」關閉同步。';
+  if (rule.error) return '記憶規則同步失敗，暫時無法傳送，稍後會再試。';
+  return rule.status === 'pending' ? '正在同步記憶規則，完成後才能傳送。' : '正在撤回舊的記憶規則，完成後才能傳送。';
+}
+
+const DRAFT_IDLE_MS = 300, DRAFT_MAX_MS = 1000;
+type Sent = {text: string; accepted: boolean};
+
+// The host saves drafts without broadcasting them, so the text typed in this window outranks data.draft.
+export class DraftBook {
+  private live = new Map<string, string>();
+  private sent = new Map<string, Sent>();
+  private waiting?: {id: string; since: number};
+  private timer?: ReturnType<typeof setTimeout>;
+  private composing = false;
+  constructor(private save: (id: string, text: string) => void) {}
+  open(id: string, saved: string, pending: boolean) {
+    if (pending && !this.sent.has(id)) this.sent.set(id, {text: saved, accepted: true});
+    this.settle(id, saved, pending);
+    return this.live.get(id) ?? saved;
+  }
+  edit(id: string, text: string) {
+    if (this.waiting && this.waiting.id !== id) this.flush();
+    this.live.set(id, text);
+    this.waiting ??= {id, since: Date.now()};
+    this.arm();
+  }
+  compose(active: boolean) {
+    this.composing = active;
+    this.arm();
+  }
+  flush() {
+    const id = this.waiting?.id;
+    this.cancel();
+    if (id !== undefined) this.save(id, this.live.get(id)!);
+  }
+  // A late draft write could restore the submitted text after its receipt cleared it.
+  submit(id: string, text: string) {
+    if (this.waiting?.id === id) this.cancel();
+    const sent: Sent = {text, accepted: false};
+    this.live.set(id, text);
+    this.sent.set(id, sent);
+    return (ok: boolean) => {
+      if (ok) sent.accepted = true;
+      else if (!sent.accepted && this.sent.get(id) === sent) this.sent.delete(id);
+    };
+  }
+  settle(id: string, saved: string, pending: boolean) {
+    const sent = this.sent.get(id);
+    if (!sent) return;
+    if (pending) {sent.accepted = true; return;}
+    if (!sent.accepted) return;
+    this.sent.delete(id);
+    if (saved || (this.live.get(id) ?? sent.text) !== sent.text) return;
+    this.live.delete(id);
+    if (this.waiting?.id === id) this.cancel();
+    return sent.text;
+  }
+  retain(ids: readonly string[]) {
+    if (this.waiting && !ids.includes(this.waiting.id)) this.cancel();
+    for (const entries of [this.live, this.sent]) for (const id of entries.keys()) if (!ids.includes(id)) entries.delete(id);
+  }
+  private arm() {
+    clearTimeout(this.timer);
+    if (!this.waiting || this.composing) return;
+    this.timer = setTimeout(() => this.flush(), Math.max(0, Math.min(DRAFT_IDLE_MS, this.waiting.since + DRAFT_MAX_MS - Date.now())));
+  }
+  private cancel() {
+    clearTimeout(this.timer);
+    this.waiting = undefined;
+  }
+}
+
+function Composer({data, run, sendKey, drafts}: {data: Snapshot; run: Run; sendKey: 'enter' | 'ctrl-enter'; drafts: DraftBook}) {
   // Switching chats or tabs can remount this field before the original receipt arrives.
-  const sent = useRef<string | undefined>(data.pending ? data.draft : undefined);
+  const [draft, setDraft] = useState(() => drafts.open(data.selected!, data.draft, !!data.pending));
   const composing = useRef(false);
   const [sending, setSending] = useState(false);
   const id = data.selected!;
   const enabled = data.canSend;
   useEffect(() => {
-    if (!data.pending && !data.draft && sent.current !== undefined) {
-      const previous = sent.current;
-      sent.current = undefined;
-      setDraft(current => current === previous ? '' : current);
-    }
-  }, [data.pending, data.draft]);
+    const confirmed = drafts.settle(id, data.draft, !!data.pending);
+    if (confirmed !== undefined) setDraft(current => current === confirmed ? '' : current);
+  }, [data.pending, data.draft, sending]);
+  useEffect(() => {
+    const flush = () => drafts.flush();
+    const hidden = () => {if (document.hidden) flush();};
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', hidden);
+      drafts.compose(false);
+      flush();
+    };
+  }, [drafts]);
   const send = async () => {
     if (!enabled || !draft.trim() || sending || composing.current) return;
-    sent.current = draft;
+    const settled = drafts.submit(id, draft);
     setSending(true);
-    await run('send', {id, text: draft});
+    settled(await run('send', {id, text: draft}));
     setSending(false);
   };
   return <form className="companion-composer glass" onSubmit={event => {event.preventDefault(); void send();}}>
     <textarea id="companion-message" value={draft} maxLength={4000} rows={2} aria-label="訊息"
       placeholder={enabled?'想聊點什麼？':'可以先寫下草稿…'}
-      onCompositionStart={() => {composing.current = true;}}
-      onCompositionEnd={() => {composing.current = false;}}
-      onChange={event => {setDraft(event.target.value); void run('draft', {id, text: event.target.value});}}
+      onCompositionStart={() => {composing.current = true; drafts.compose(true);}}
+      onCompositionEnd={() => {composing.current = false; drafts.compose(false);}}
+      onBlur={() => drafts.flush()}
+      onChange={event => {setDraft(event.target.value); drafts.edit(id, event.target.value);}}
       onKeyDown={event => {
         if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.altKey || event.keyCode===229 ||
             composing.current || event.nativeEvent.isComposing || event.ctrlKey !== (sendKey === 'ctrl-enter')) return;
@@ -169,6 +262,9 @@ function Memories({data, run}: {data: Snapshot; run: Run}) {
       {rule.status === 'withdrawal-pending' && <p role="status">{rule.enabled ?
         'Antigravity 工作區規則等待撤回舊記憶。' : '已關閉同步，原工作區規則等待撤回。'}</p>}
       {rule.error === 'companion-memory-rule-too-large' && <p role="status">記憶超過原生規則上限。可關閉同步來撤回規則。</p>}
+      {rule.error && rule.error !== 'companion-memory-rule-too-large' && <p role="status">上次同步記憶規則失敗，稍後會再試。</p>}
+      {rule.enabled && rule.synced !== undefined && rule.synced < data.memories.length &&
+        <p>只有最新的 {rule.synced} 筆記憶會同步到 Antigravity，目前共 {data.memories.length} 筆。</p>}
     </>}
     {!data.memories.length && <p>還沒有記憶。你可以說「我喜歡下雨天」或「記住：週末想多休息」。</p>}
     {data.memories.map(memory => <form key={memory.id + ':' + memory.revision} onSubmit={event => {
@@ -206,6 +302,11 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
       return false;
     }
   }, []);
+  const [drafts] = useState(() => new DraftBook((id, text) => void run('draft', {id, text})));
+  // Runs before a removed chat's composer flushes, whose slot no longer exists.
+  useLayoutEffect(() => {
+    if (data) drafts.retain(data.conversations.map(chat => chat.slot));
+  }, [data?.conversations, drafts]);
   const reportEditing = useCallback((target: EventTarget | null) => {
     const editable = target instanceof HTMLTextAreaElement ||
       target instanceof HTMLInputElement && (target.type === 'text' || target.type === 'time');
@@ -225,6 +326,7 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
   }, [available, page, data?.selected, reportEditing]);
   const history = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const first = useRef<{node: HTMLElement; top: number} | undefined>(undefined);
   const [showLatest,setShowLatest] = useState(false);
   const lastTurn=data?.turns.at(-1);
   const latest=()=>{
@@ -238,6 +340,19 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
     latest();
   },[page,data?.selected]);
   useLayoutEffect(()=>{
+    // Queued page loads can prepend several times, so the anchor is renewed after each one.
+    const pane=history.current,anchor=first.current,node=pane?.querySelector('article');
+    if(pane&&anchor&&pane.contains(anchor.node))pane.scrollTop+=anchor.node.offsetTop-anchor.top;
+    first.current=node?{node,top:node.offsetTop}:undefined;
+  },[page,available,data?.turns[0]?.id,data?.hasOlder]);
+  useEffect(()=>{
+    const pane=history.current;
+    if(!pane)return;
+    const observer=new ResizeObserver(()=>{if(pinned.current)latest();});
+    observer.observe(pane);
+    return ()=>observer.disconnect();
+  },[page,available]);
+  useLayoutEffect(()=>{
     if(pinned.current)latest();
     else setShowLatest(true);
   },[lastTurn?.id,lastTurn?.reply]);
@@ -247,6 +362,7 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
   const ready = send?.supported && send.verification === 'live-validated' && send.health === 'ready';
   const status = offline ? (send?.health === 'ready' ? '離線試用' : '離線後端暫時無法使用') :
     ready ? 'Antigravity 已連線' : send?.verification === 'live-validated' ? 'Antigravity 傳送暫停' : '原生整合尚未開放';
+  const ruleBlock = ready && data.selected && !data.unavailable ? memoryRuleBlock(data.memoryRule) : undefined;
   const historyGap = !offline && ['companion-native-history-gap', 'companion-native-history-changed', 'companion-native-history-unavailable',
     'companion-native-receipt-unavailable', 'companion-native-receipt-conflict', 'companion-event-gap', 'companion-event-unbound'].includes(data.error ?? '');
   const avatarSrc = !avatarFallback
@@ -293,7 +409,7 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
           else setRemove(data.selected);
         }}>{remove === data.selected ? '確認刪除' : '刪除'}</button>}
       </div>
-      <div className="companion-history" ref={history} aria-label="對話內容" onScroll={e=>{
+      <div className="companion-history" ref={history} style={{overflowAnchor:'none'}} aria-label="對話內容" onScroll={e=>{
         const pane=e.currentTarget;
         pinned.current=pane.scrollHeight-pane.scrollTop-pane.clientHeight<24;
         if(pinned.current)setShowLatest(false);
@@ -304,18 +420,20 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
           <p className="companion-reply">{turn.reply}</p>
         </article>)}
         {!data.turns.length&&<div className="empty-history">
-          <strong>{data.selected?'想說什麼都可以':'今天過得如何？'}</strong>
-          <p>{data.selected?'在下方寫下第一句話。':'開啟新對話，或從清單接續。'}</p>
+          {data.unavailable?<><strong>這段對話已無法使用</strong><p>Antigravity 已找不到這段對話，可以從清單刪除。</p></>:<><strong>{data.selected?'想說什麼都可以':'今天過得如何？'}</strong>
+          <p>{data.selected?'在下方寫下第一句話。':'開啟新對話，或從清單接續。'}</p></>}
         </div>}
       </div>
       {showLatest&&<button className="jump-latest" onClick={latest}>回到最新訊息 ↓</button>}
+      {data.unavailable && data.turns.length > 0 && <p role="status">Antigravity 已找不到這段對話，可以從清單刪除。</p>}
+      {ruleBlock && !data.pending && data.sendRejection !== 'companion-memory-rule-not-written' && <p role="status">{ruleBlock}</p>}
       {data.pending === 'sending' && <p role="status">等待回覆…</p>}
       {data.pending === 'unknown' && <p role="status">上次傳送結果待確認，草稿已保留。 <button onClick={() => void run('sync')}>查詢原操作</button></p>}
       {!data.pending && data.sendRejection && <p role="status">{data.conversationBusy && data.sendRejection === 'companion-turn-unresolved' ? '' :
         sendRejectionText[data.sendRejection] ?? '訊息未送出。'}草稿已保留。</p>}
       {!data.pending && data.replyFailed && <p role="status">上一筆訊息未能完成。{data.draft && '草稿已保留。'}</p>}
       {data.conversationBusy && <p role="status">這段對話正在等待回覆，可以先編輯草稿。</p>}
-      {data.selected && <Composer key={data.selected} data={data} run={run} sendKey={sendKey}/>}
+      {data.selected && <Composer key={data.selected} data={data} run={run} sendKey={sendKey} drafts={drafts}/>}
     </>}
   </div>;
 }

@@ -74,6 +74,16 @@
   text-overflow: ellipsis;
 }
 
+/* One 18px line above a restored draft (TARGET_LINE_HEIGHT in mini-view.tsx) */
+.mini-input.compact header {
+  flex: none;
+  height: 18px;
+  padding-inline: 2px 12px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--codex-text-secondary);
+}
+
 .mini-input .icon {
   flex-shrink: 0;
 }

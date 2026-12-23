@@ -19,6 +19,9 @@ export const DESKTOP_2340_PROOF='validated-capabilities-2.34.0.json';
 export const DESKTOP_2340_ZH_CN_PROOF='validated-capabilities-2.34.0-zh-cn.json';
 export const DESKTOP_2351_HASH='9f0aad7274795d7fbde04931d96b348dcfc5f3d81d7373e6b70aeb09307442df';
 export const DESKTOP_2351_PROOF='validated-capabilities-2.35.1.json';
+// Identification only. These builds have no validated native capability profile.
+export const DESKTOP_2352_HASH='e057115571cf5085406d20f2427a5afac272b712ec84332c7157da0113d4b2d0';
+export const DESKTOP_2400_HASH='2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396';
 const desktopScopedProfiles=[
  {appVersion:'2.31.0',appHash:DESKTOP_231_HASH,proofFile:DESKTOP_231_PROOF,qaScope:/^desktop231-recovery-qa-[a-f0-9]{32}$/},
  {appVersion:'2.31.2',appHash:DESKTOP_2312_HASH,proofFile:DESKTOP_2312_PROOF,qaScope:/^desktop2312-recovery-qa-[a-f0-9]{32}$/},
@@ -35,6 +38,8 @@ export function desktopScopedProfileForFingerprint(appHash:string|undefined){
 export function desktopVersionForFingerprint(appHash:string|undefined):string|undefined{
  if(appHash===DESKTOP_229_HASH)return '2.29.0';
  if(appHash===DESKTOP_230_HASH)return '2.30.0';
+ if(appHash===DESKTOP_2352_HASH)return '2.35.2';
+ if(appHash===DESKTOP_2400_HASH)return '2.40.0';
  return desktopScopedProfileForFingerprint(appHash)?.appVersion;
 }
 

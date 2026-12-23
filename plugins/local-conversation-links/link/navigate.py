@@ -18,25 +18,29 @@ def navigation_result(status,code):
         result['error']='共用底層無法確認導航目的地。'
     return result
 
-def bridge_call(target):
+def bridge_call(target,started=None):
     config=read(data()/'install.json',{})
     node=os.environ.get('AGY_LINK_NODE') or (config.get('node') if isinstance(config,dict) else None)
     if not isinstance(node,str) or not Path(node).is_file():
         return navigation_result('failed','bridge-runtime-unavailable')
     try:
-        result=subprocess.run([node,str(Path(__file__).with_name('bridge-client.cjs')),target],
-                              capture_output=True,text=True,encoding='utf-8',timeout=50,
-                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    except subprocess.TimeoutExpired:
-        return navigation_result('unknown','bridge-helper-timeout')
+        helper=subprocess.Popen([node,str(Path(__file__).with_name('bridge-client.cjs')),target],
+                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding='utf-8',
+                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except OSError:
         return navigation_result('failed','bridge-helper-unavailable')
+    if started:started(helper)
     try:
-        output=json.loads(result.stdout)
+        stdout,_=helper.communicate(timeout=50)
+    except subprocess.TimeoutExpired:
+        helper.kill();helper.communicate()
+        return navigation_result('unknown','bridge-helper-timeout')
+    try:
+        output=json.loads(stdout)
         status=output['status'];code=output['code']
         if status not in ('confirmed','failed','unknown') or not re.fullmatch(r'[a-z0-9-]{1,100}',code):
             raise ValueError()
-        if output.get('ok') is not (status=='confirmed') or (result.returncode==0)!=(status=='confirmed'):
+        if output.get('ok') is not (status=='confirmed') or (helper.returncode==0)!=(status=='confirmed'):
             raise ValueError()
         return navigation_result(status,code)
     except (KeyError,TypeError,ValueError):

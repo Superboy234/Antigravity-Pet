@@ -2,7 +2,8 @@ import {request} from './bridge';
 import {UUID} from './core';
 export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景');}
 
-const observationLifetimeMs=3000;
+// One 2.5 s sampling period plus delivery. Longer would hide notices after the user has already switched away.
+const observationLifetimeMs=3500;
 export class ForegroundTracker {
  private at=0;
  private cid?:string;

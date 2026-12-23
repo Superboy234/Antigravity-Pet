@@ -42,7 +42,7 @@ test('managed Pet exits when its own manager exits even with another Antigravity
   fs.mkdirSync(inbox,{recursive:true});
   fs.mkdirSync(dist);
   fs.copyFileSync(process.execPath,app);
-  for (const file of ['host.js','io.js']) fs.copyFileSync(path.join(__dirname,'..',file),path.join(dist,file));
+  for (const file of ['host.js','host-support.js','io.js']) fs.copyFileSync(path.join(__dirname,'..',file),path.join(dist,file));
   fs.writeFileSync(path.join(dist,'main.js'), `
     const fs = require('node:fs'), path = require('node:path');
     const {GEMINI_PET_DATA: data, GEMINI_PET_HOST_PID: host} = process.env;

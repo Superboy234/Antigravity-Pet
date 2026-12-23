@@ -1,10 +1,11 @@
 /** Managed Node supervisor: owns one Electron process tree, hot-restart/update lifecycle, and optional CDP Settings Bridge. */
-import {spawn,execFile,execFileSync,type ChildProcess} from 'node:child_process';
+import {spawn,execFile,type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {atomic,read,emit,DATA} from './io';
+import {findAppHosts,ownsStopRecord,recordedExitCode,requestExpired,systemTool} from './host-support';
 
 interface HotUpdateCheckResult {
  ok:boolean;
@@ -24,7 +25,17 @@ interface HotActionResult {
  changedFiles?:string[];
  pendingReceipts?:number;
  rolledBack?:boolean;
+ noChanges?:boolean;
+ hostRestartRequired?:boolean;
  error?:string;
+}
+
+interface ChildStart {
+ ok:boolean;
+ pid:number|null;
+ cancelled?:boolean;
+ code?:number|null;
+ signal?:NodeJS.Signals|null;
 }
 
 interface SettingsBridgeHost {
@@ -57,7 +68,8 @@ interface SettingsBridgeHost {
 }
 
 interface SettingsBridgeHandle {
- stop():Promise<void>;
+ /** dispose also removes the settings pane from the IDE; a plain stop keeps it for the next bridge. */
+ stop(options?:{dispose?:boolean}):Promise<void>;
  reinjectAll():Promise<void>;
 }
 
@@ -66,9 +78,12 @@ interface HotUpdaterModule {
  readPluginVersion(pluginDir:string):string;
  checkUpdate(pluginDir:string,sourceDir:string):HotUpdateCheckResult;
  syncFromSource(pluginDir:string,sourceDir:string,dataDir:string):{ok:boolean;changedFiles:string[];previousHash:string;newHash:string;error?:string};
- rollbackFromBackup(pluginDir:string,dataDir:string):{ok:boolean;restoredHash?:string;filesRestored?:number;error?:string};
+ rollbackFromBackup(pluginDir:string,dataDir:string):{ok:boolean;restoredHash?:string;filesRestored?:number;changedFiles?:string[];error?:string};
  hasRollbackBackup(dataDir:string):boolean;
  countPendingReceipts(dataDir:string):number;
+ /** Both absent when an older build was just restored under this host. */
+ needsHostRestart?(changedFiles:readonly string[]):boolean;
+ sourceDirPolicyError?(sourceDir:string):string;
  readUpdaterPrefs(dataDir:string):{sourceDir:string};
  writeUpdaterPrefs(dataDir:string,prefs:{sourceDir:string}):{sourceDir:string};
 }
@@ -77,6 +92,9 @@ interface SettingsBridgeModule {
  startSettingsBridge(host:SettingsBridgeHost):SettingsBridgeHandle;
 }
 
+/** A cold start on a busy machine is slow, and running out of time rolls back a healthy update. */
+const READY_TIMEOUT_MS=20000;
+const SOURCE_DIR_CONFIRM_MS=60000;
 const root=path.resolve(__dirname,'..');
 const install=read<any>(path.join(DATA,'v2-install.json'),{});
 const exe=process.env.GEMINI_PET_ELECTRON||path.join(install.runtime||'','electron/electron.exe');
@@ -87,6 +105,7 @@ if(managedParent&&parentGone(managedParent))process.exit(0);
 const smoke=process.argv.includes('--smoke');
 if(smoke&&!process.env.GEMINI_PET_TEST)throw Error('冒煙測試必須使用隔離測試環境');
 
+let appHosts:number[]=[];
 let bootSeq=0;
 const nextBootId=()=>`boot-${++bootSeq}-${randomUUID().slice(0,6)}`;
 let bootId=nextBootId();
@@ -98,9 +117,18 @@ let restarting=false;
 let exitCode=0;
 let updaterMod:HotUpdaterModule|undefined;
 let bridgeHandle:SettingsBridgeHandle|undefined;
+let bridgeClosing:Promise<void>|undefined;
+/** While a failed update awaits its rollback, leaving waits for performHotCycle. */
+let rollingBack=false;
+let exitDeferred=false;
+let confirmingSourceDir=false;
 let reloadBridgeTimer:NodeJS.Timeout|undefined;
 let hostControlWatcher:fs.FSWatcher|undefined;
 let hostControlBusy=false;
+let lastHotCycleAt=0;
+let quitRequestedPid:number|undefined;
+let registeredPid:number|undefined;
+let installedStatus:{buildHash:string;hasRollback:boolean;at:number}|undefined;
 const hostControlDir=path.join(DATA,'host-control');
 const hostControlResultsDir=path.join(DATA,'host-control-results');
 let cachedAvatar:{file:string;mtimeMs:number;uri:string}|undefined;
@@ -156,6 +184,8 @@ function isChildAlive(proc=child):boolean{
 
 function spawnChild():ChildProcess{
  childStartedAt=Date.now();
+ // Windows reuses pids, so nothing noted about an earlier child may apply to this one.
+ quitRequestedPid=undefined;registeredPid=undefined;
  const proc=spawn(exe,[path.join(root,'dist/main.js'),...(smoke?['--smoke']:[])],{
   windowsHide:true,
   stdio:'inherit',
@@ -168,24 +198,57 @@ function spawnChild():ChildProcess{
  });
  proc.once('exit',(code,signal)=>{
   if(restarting||proc!==child)return;
-  exitHost(ending?exitCode:code??(signal?1:0));
+  if(!ending&&quitRequestedPid===proc.pid){
+   // A hot cycle gave up on this child and it left late: no person closed the pet.
+   restarting=true;
+   void recoverChild();
+   return;
+  }
+  exitHost(ending?exitCode:stopRecordCode()??code??(signal?1:0));
  });
  return proc;
 }
 
+/** Electron may not pass on the failure code the pet asked for, so a nonzero recorded code wins. */
+function stopRecordCode():number|undefined{
+ const runtime=read<any>(path.join(DATA,'runtime.json'),{});
+ return ownsStopRecord(runtime,{pid:child?.pid,startedAt:childStartedAt,registered:registeredPid===child?.pid})?recordedExitCode(runtime)||undefined:undefined;
+}
+
+function requestQuit(pid:number){
+ if(quitRequestedPid===pid)return;
+ try{emit({event:'quit',pid,hostPid:process.pid,at:Date.now()});quitRequestedPid=pid;}catch{/* The bounded fallback still retires the child. */}
+}
+
+function ownerGone():boolean{
+ // Match Bridge's managed-lifetime rule. Another Desktop instance can outlive this sidecar.
+ return managedParent?parentGone(managedParent):appHosts.length>0&&appHosts.every(parentGone);
+}
+
+function shuttingDown():boolean{
+ if(!ending&&ownerGone())stop();
+ return ending;
+}
+
+function closeBridge():Promise<void>|undefined{
+ const active=bridgeHandle;
+ bridgeHandle=undefined;
+ if(active)bridgeClosing=active.stop({dispose:true}).catch(()=>{});
+ return bridgeClosing;
+}
+
 function exitHost(code:number){
  if(exiting)return;
+ if(rollingBack){exitDeferred=true;return;}
  exiting=true;
  clearInterval(monitorTimer);
  if(reloadBridgeTimer){clearTimeout(reloadBridgeTimer);reloadBridgeTimer=undefined;}
  try{hostControlWatcher?.close();}catch{}
  hostControlWatcher=undefined;
- const activeBridge=bridgeHandle;
- bridgeHandle=undefined;
- if(!activeBridge){process.exit(code);return;}
+ const closing=closeBridge();
+ if(!closing){process.exit(code);return;}
  const forceExit=setTimeout(()=>process.exit(code),500);
- forceExit.unref();
- void activeBridge.stop().catch(()=>{}).finally(()=>{
+ void closing.finally(()=>{
   clearTimeout(forceExit);
   process.exit(code);
  });
@@ -198,15 +261,13 @@ function stop(code=0){
  if(reloadBridgeTimer){clearTimeout(reloadBridgeTimer);reloadBridgeTimer=undefined;}
  try{hostControlWatcher?.close();}catch{}
  hostControlWatcher=undefined;
- const activeBridge=bridgeHandle;
- bridgeHandle=undefined;
- if(activeBridge)void activeBridge.stop().catch(()=>{});
+ void closeBridge();
  const current=child;
  if(!current?.pid||!isChildAlive(current)){exitHost(code);return;}
- const pid=current.pid;
- try{emit({event:'quit',pid,hostPid:process.pid,at:Date.now()});}catch{/* The bounded fallback still retires the child. */}
+ requestQuit(current.pid);
  setTimeout(()=>{
-  if(process.platform==='win32')execFile('taskkill.exe',['/PID',String(pid),'/T','/F'],{windowsHide:true,timeout:3000},()=>exitHost(code));
+  if(!isChildAlive(current)){exitHost(code);return;}
+  if(process.platform==='win32')execFile(systemTool('taskkill.exe'),['/PID',String(current.pid),'/T','/F'],{windowsHide:true,timeout:3000},()=>exitHost(code));
   else{try{current.kill('SIGTERM');}catch{}setTimeout(()=>exitHost(code),500);}
  },3500);
 }
@@ -220,12 +281,12 @@ async function retireChild(proc:ChildProcess|undefined):Promise<void>{
   proc.once('exit',done);
   proc.once('error',done);
  });
- try{emit({event:'quit',pid,hostPid:process.pid,at:Date.now()});}catch{}
+ requestQuit(pid);
  await Promise.race([exited,delay(3500)]);
  if(isChildAlive(proc)){
   await new Promise<void>(resolve=>{
    if(process.platform==='win32'){
-    execFile('taskkill.exe',['/PID',String(pid),'/T','/F'],{windowsHide:true,timeout:3000},()=>resolve());
+    execFile(systemTool('taskkill.exe'),['/PID',String(pid),'/T','/F'],{windowsHide:true,timeout:3000},()=>resolve());
    }else{
     try{proc.kill('SIGTERM');}catch{}
     setTimeout(resolve,500).unref();
@@ -237,7 +298,9 @@ async function retireChild(proc:ChildProcess|undefined):Promise<void>{
  await delay(250);
 }
 
-async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:number|null;signal?:NodeJS.Signals|null}>{
+/** requireReady is for a freshly updated build: a process that is merely alive may be showing a startup error dialog. */
+async function spawnAndVerifyChild(requireReady=false):Promise<ChildStart>{
+ if(shuttingDown())return {ok:false,pid:null,cancelled:true};
  const proc=spawnChild();
  let earlyExit:{code:number|null;signal:NodeJS.Signals|null}|undefined;
  let spawnErr=false;
@@ -245,25 +308,26 @@ async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:n
  const onErr=()=>{spawnErr=true;};
  proc.once('exit',onExit);
  proc.once('error',onErr);
- const deadline=Date.now()+3000;
+ const deadline=Date.now()+(requireReady?READY_TIMEOUT_MS:3000);
  try{
   while(Date.now()<deadline){
-   if(ending)return {ok:false,pid:null};
+   if(shuttingDown())return {ok:false,pid:null,cancelled:true};
    if(spawnErr)return {ok:false,pid:null,code:1};
    if(earlyExit)return {ok:false,pid:null,code:earlyExit.code,signal:earlyExit.signal};
    const elapsed=Date.now()-childStartedAt;
    if(elapsed>=1200&&proc.pid){
     const runtime=read<any>(path.join(DATA,'runtime.json'),{});
     if(runtime?.pid===proc.pid&&Number(runtime.started)>=childStartedAt-1000){
+     registeredPid=proc.pid;
      return {ok:true,pid:proc.pid};
     }
-    if(elapsed>=2200&&isChildAlive(proc)){
+    if(!requireReady&&elapsed>=2200&&isChildAlive(proc)){
      return {ok:true,pid:proc.pid};
     }
    }
    await delay(80);
   }
-  if(!earlyExit&&!spawnErr&&isChildAlive(proc)&&proc.pid){
+  if(!requireReady&&!earlyExit&&!spawnErr&&isChildAlive(proc)&&proc.pid){
    return {ok:true,pid:proc.pid};
   }
   return {ok:false,pid:null,code:earlyExit?.code??1,signal:earlyExit?.signal??null};
@@ -271,6 +335,25 @@ async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:n
   proc.removeListener('exit',onExit);
   proc.removeListener('error',onErr);
  }
+}
+
+async function respawnChild(requireReady=false):Promise<ChildStart>{
+ bootId=nextBootId();
+ try{return await spawnAndVerifyChild(requireReady);}
+ catch{return {ok:false,pid:null,code:1};}
+}
+
+/** Runs after the caller got its answer; restarting stays true so the monitor cannot read the gap as a user quit. */
+async function recoverChild():Promise<void>{
+ for(const wait of [500,1000,2000]){
+  await delay(wait);
+  if(shuttingDown()||isChildAlive())break;
+  if((await respawnChild()).ok)break;
+ }
+ restarting=false;
+ if(ending){if(!isChildAlive())exitHost(exitCode);}
+ else if(isChildAlive())scheduleBridgeReload();
+ else stop(1);
 }
 
 function readUiStateFallback(version:string){
@@ -310,11 +393,12 @@ async function startOrReloadBridge():Promise<void>{
  bridgeHandle=undefined;
  if(previous){
   try{await previous.stop();}catch{}
+  if(ending)return;
  }
  const mod=loadModuleFresh<SettingsBridgeModule>('cdp-settings-bridge.js');
  if(!mod||typeof mod.startSettingsBridge!=='function')return;
  try{
-  bridgeHandle=mod.startSettingsBridge(settingsHost);
+  bridgeHandle=mod.startSettingsBridge({...settingsHost,setSourceDir:setSourceDirFromPage});
  }catch{}
 }
 
@@ -345,38 +429,53 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   if(path.resolve(root).toLowerCase()===path.resolve(check.sourceDir).toLowerCase()){
    return {ok:false,error:'來源目錄與目前安裝目錄相同，請直接使用「熱重啟桌寵」'};
   }
+  if(!check.hasChanges&&isChildAlive()){
+   return {ok:true,noChanges:true,changedFiles:[],bootId,buildHash:check.installedHash,childPid:child!.pid??null};
+  }
  }
  if(mode==='rollback'&&!updater.hasRollbackBackup(DATA)){
   return {ok:false,error:'找不到可供回退的上一版備份'};
  }
 
  restarting=true;
- let changedFiles:string[]|undefined;
+ // delay() does not hold the process, and stop() ends the monitor: without this a shutdown could end the host before a rollback.
+ const holdProcess=setInterval(()=>{},1000);
+ let changedFiles:string[]|undefined,restoredFiles:string[]|undefined;
  try{
   await retireChild(child);
+  if(shuttingDown())return {ok:false,error:'桌寵主管正在關閉'};
+  // Never sync under or launch beside a pet that is still running.
+  if(isChildAlive())return {ok:false,childPid:child!.pid??null,error:'桌寵沒有結束，未執行熱重啟或更新，請稍後再試'};
   if(mode==='update'){
    const synced=updater.syncFromSource(root,sourceDir,DATA);
    if(!synced.ok){
-    await spawnAndVerifyChild();
+    await respawnChild();
+    // Undoing the second sync away from an old build restores that whole build, including its bridge.
+    if(synced.newHash!==synced.previousHash)scheduleBridgeReload();
     return {ok:false,error:synced.error};
    }
    changedFiles=synced.changedFiles;
   }else if(mode==='rollback'){
    const restored=updater.rollbackFromBackup(root,DATA);
    if(!restored.ok){
-    await spawnAndVerifyChild();
+    await respawnChild();
     return {ok:false,error:restored.error};
    }
+   restoredFiles=restored.changedFiles;
   }
 
-  bootId=nextBootId();
-  const started=await spawnAndVerifyChild();
+  // Without copied files there is no new backup, so an automatic rollback would restore some older version.
+  const updated=mode==='update'&&!!changedFiles?.length;
+  const started=await respawnChild(updated);
+  if(started.cancelled)return {ok:false,error:updated?'桌寵主管正在關閉；新版檔案已安裝，但尚未確認能正常啟動':'桌寵主管正在關閉'};
   if(!started.ok){
-   if(mode==='update'){
-    await delay(250);
+   if(updated){
+    rollingBack=true;
+    if(isChildAlive())await retireChild(child);
+    if(isChildAlive())return {ok:false,rolledBack:false,childPid:child!.pid??null,error:'新版桌寵啟動異常且無法結束，尚未回退；請結束桌寵後使用「回退上一版」'};
     const rb=updater.rollbackFromBackup(root,DATA);
-    bootId=nextBootId();
-    const recovered=await spawnAndVerifyChild();
+    await delay(250);
+    const recovered=await respawnChild();
     const freshUpdater=getHotUpdater(true);
     scheduleBridgeReload();
     return {
@@ -385,10 +484,10 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
      bootId,
      buildHash:freshUpdater?.computeBuildHash(root)??'',
      childPid:recovered.ok?recovered.pid:null,
-     error:rb.ok?'新版桌寵啟動異常，已自動回退至上一版':'新版桌寵啟動異常，自動回退失敗',
+     error:rb.ok?'新版桌寵啟動異常，已自動回退至上一版':`新版桌寵啟動異常，自動回退失敗：${rb.error??'原因不明'}`,
     };
    }
-   return {ok:false,childPid:null,error:`桌寵啟動失敗（退出碼 ${started.code??'unknown'}）`};
+   return {ok:false,childPid:null,error:`桌寵啟動失敗（退出碼 ${started.code??'unknown'}），正在自動重試`};
   }
 
   const freshUpdater=getHotUpdater(true);
@@ -402,21 +501,93 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
    childPid:started.pid,
    ...(changedFiles?{changedFiles}:{}),
    ...(mode==='rollback'?{rolledBack:true}:{}),
+   ...(updater.needsHostRestart?.(changedFiles??restoredFiles??[])?{hostRestartRequired:true}:{}),
   };
  }catch(error){
+  if(!shuttingDown()&&!isChildAlive())await respawnChild();
   return {ok:false,error:(error as Error).message};
  }finally{
-  restarting=false;
+  lastHotCycleAt=Date.now();
+  installedStatus=undefined;
+  clearInterval(holdProcess);
+  rollingBack=false;
+  if(!ending&&!isChildAlive())void recoverChild();
+  else{
+   restarting=false;
+   // The exit event was ignored while restarting.
+   if(ending&&(exitDeferred||!isChildAlive()))exitHost(exitCode);
+  }
  }
+}
+
+function readInstalledStatus(updater:HotUpdaterModule){
+ // The age limit lets files changed outside this host show up.
+ if(!installedStatus||Date.now()-installedStatus.at>60000){
+  installedStatus={buildHash:updater.computeBuildHash(root),hasRollback:updater.hasRollbackBackup(DATA),at:Date.now()};
+ }
+ return installedStatus;
+}
+
+async function waitForResult(id:string,timeoutMs:number,expected=()=>true):Promise<any>{
+ const file=path.join(DATA,'command-results',`${id}.json`);
+ const deadline=Date.now()+timeoutMs;
+ while(Date.now()<deadline&&expected()){
+  if(fs.existsSync(file)){
+   const outcome=read<any>(file,null);
+   if(outcome&&typeof outcome==='object'){
+    try{fs.unlinkSync(file);}catch{}
+    return outcome;
+   }
+  }
+  await delay(30);
+ }
+}
+
+const sameDir=(a:string,b:string)=>a===b||!!a&&!!b&&path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase();
+
+/** The IDE page also runs code this plugin does not control, so only a person at the pet's own dialog may change what gets installed. */
+async function setSourceDirFromPage(sourceDir:string):Promise<{ok:boolean;sourceDir:string;error?:string}>{
+ const next=typeof sourceDir==='string'?sourceDir.trim():'';
+ const refuse=(error:string)=>({ok:false,sourceDir:next,error});
+ const updater=getHotUpdater();
+ const changed=!!updater&&!sameDir(next,updater.readUpdaterPrefs(DATA).sourceDir);
+ // An older build restored under this host never answers the confirmation, and has no path policy to apply first.
+ if(changed&&typeof updater.sourceDirPolicyError!=='function')return refuse('目前的桌寵版本無法確認這項變更，請在桌寵的設定視窗設定來源目錄，或重新啟動 Antigravity');
+ const problem=sourceDirProblem(next);
+ if(problem)return refuse(problem);
+ if(changed){
+  if(confirmingSourceDir)return refuse('已有來源目錄等待確認，請先處理桌寵的確認視窗');
+  const proc=child;
+  const available=()=>!ending&&!restarting&&proc===child&&isChildAlive(proc);
+  if(!available())return refuse('桌寵未啟動，無法確認，來源目錄未變更');
+  confirmingSourceDir=true;
+  try{
+   const id=randomUUID(),at=Date.now();
+   // An event, not an op: pages can send ops through sendCommand.
+   emit({event:'confirm-source-dir',id,pid:proc!.pid,hostPid:process.pid,at,expires:at+SOURCE_DIR_CONFIRM_MS,sourceDir:next});
+   const outcome=await waitForResult(id,SOURCE_DIR_CONFIRM_MS+2000,available);
+   if(!outcome?.ok)return refuse('沒有完成確認，來源目錄未變更');
+   if(outcome.result?.accepted!==true)return refuse('已取消，來源目錄未變更');
+  }catch{return refuse('無法開啟確認視窗，來源目錄未變更');}
+  finally{confirmingSourceDir=false;}
+ }
+ return settingsHost.setSourceDir(next);
+}
+
+function sourceDirProblem(dir:string):string{
+ if(!dir)return '';
+ const denied=getHotUpdater()?.sourceDirPolicyError?.(dir);
+ if(denied)return denied;
+ try{return fs.statSync(dir).isDirectory()?'':'來源路徑不是有效目錄';}
+ catch{return '來源目錄不存在';}
 }
 
 const settingsHost:SettingsBridgeHost={
  async getState(){
   const updater=getHotUpdater();
   const version=updater?updater.readPluginVersion(root):String(read<any>(path.join(root,'plugin.json'),{}).version??'0.0.0');
-  const buildHash=updater?updater.computeBuildHash(root):'';
+  const {buildHash,hasRollback}=updater?readInstalledStatus(updater):{buildHash:'',hasRollback:false};
   const sourceDir=updater?updater.readUpdaterPrefs(DATA).sourceDir:'';
-  const hasRollback=updater?updater.hasRollbackBackup(DATA):false;
   const pendingReceipts=updater?updater.countPendingReceipts(DATA):0;
   const running=isChildAlive();
   const uiState=readUiStateFallback(version);
@@ -446,34 +617,18 @@ const settingsHost:SettingsBridgeHost={
   if(!isChildAlive())return {ok:false,error:'桌寵目前未啟動，請先點擊「熱重啟桌寵」'};
   if(typeof op!=='string'||!op.trim())return {ok:false,error:'無效的指令名稱'};
   const id=randomUUID();
-  const resultPath=path.join(DATA,'command-results',`${id}.json`);
   try{emit({id,op:op.trim(),payload:payload??{},at:Date.now()});}
   catch(error){return {ok:false,error:`寫入指令失敗：${(error as Error).message}`};}
-  const timeoutMs=op==='export-diagnostics'?30000:4000;
-  const deadline=Date.now()+timeoutMs;
-  while(Date.now()<deadline){
-   if(fs.existsSync(resultPath)){
-    const outcome=read<any>(resultPath,null);
-    if(outcome&&typeof outcome==='object'){
-     try{fs.unlinkSync(resultPath);}catch{}
-     return {ok:Boolean(outcome.ok),result:outcome.result,error:typeof outcome.error==='string'?outcome.error:undefined};
-    }
-   }
-   await delay(30);
-  }
+  const outcome=await waitForResult(id,op==='export-diagnostics'?30000:4000);
+  if(outcome)return {ok:Boolean(outcome.ok),result:outcome.result,error:typeof outcome.error==='string'?outcome.error:undefined};
   return {ok:false,error:'等待桌寵回應逾時（4 秒）'};
  },
  async setSourceDir(sourceDir:string){
   const updater=getHotUpdater();
   if(!updater)return {ok:false,sourceDir:'',error:'找不到熱更新模組'};
   const trimmed=typeof sourceDir==='string'?sourceDir.trim():'';
-  if(trimmed){
-   try{
-    if(!fs.statSync(trimmed).isDirectory())return {ok:false,sourceDir:trimmed,error:'來源路徑不是有效目錄'};
-   }catch{
-    return {ok:false,sourceDir:trimmed,error:'來源目錄不存在'};
-   }
-  }
+  const problem=sourceDirProblem(trimmed);
+  if(problem)return {ok:false,sourceDir:trimmed,error:problem};
   const saved=updater.writeUpdaterPrefs(DATA,{sourceDir:trimmed});
   return {ok:true,sourceDir:saved.sourceDir};
  },
@@ -481,7 +636,9 @@ const settingsHost:SettingsBridgeHost={
   const updater=getHotUpdater(true);
   if(!updater)return {ok:false,sourceDir:'',installedHash:'',sourceHash:'',changedFiles:[],hasChanges:false,error:'找不到熱更新模組'};
   const target=(typeof sourceDir==='string'&&sourceDir.trim())?sourceDir.trim():updater.readUpdaterPrefs(DATA).sourceDir;
-  return updater.checkUpdate(root,target);
+  const check=updater.checkUpdate(root,target);
+  if(installedStatus&&check.installedHash!==installedStatus.buildHash)installedStatus=undefined;
+  return check;
  },
  async hotRestart(options?:{force?:boolean}){
   return performHotCycle('restart',options);
@@ -505,28 +662,33 @@ function pruneHostControlResults(now=Date.now()){
  }catch{}
 }
 
+function hostControlRequests():string[]{
+ try{return fs.readdirSync(hostControlDir).filter(n=>n.endsWith('.json')).slice(0,20);}
+ catch{return [];}
+}
+
 async function pollHostControl(){
  if(ending||hostControlBusy||!getHotUpdater())return;
- let names:string[];
- try{
-  if(!fs.existsSync(hostControlDir))return;
-  names=fs.readdirSync(hostControlDir).filter(n=>n.endsWith('.json')).slice(0,20);
- }catch{return;}
+ const names=hostControlRequests();
  if(!names.length)return;
  hostControlBusy=true;
+ let handled=false;
  try{
   for(const name of names){
    if(ending)return;
    const file=path.join(hostControlDir,name);
    const req=read<any>(file,null);
    try{fs.unlinkSync(file);}catch{continue;}
+   handled=true;
    if(!req||typeof req!=='object')continue;
    const id=typeof req.id==='string'&&/^[a-zA-Z0-9._-]{1,100}$/.test(req.id)?req.id:undefined;
    const action=typeof req.action==='string'?req.action:'';
    const p=req.payload&&typeof req.payload==='object'?req.payload:{};
    let res:any;
    try{
-    if(action==='host-status')res=await settingsHost.getState();
+    if(requestExpired(req.at))res={ok:false,code:'request-expired',error:'主管指令已逾時，未執行，請重新操作'};
+    else if(['hot-restart','hot-update','rollback'].includes(action)&&req.at<=lastHotCycleAt)res={ok:false,code:'request-superseded',error:'另一個熱重啟或更新剛完成，未重複執行'};
+    else if(action==='host-status')res=await settingsHost.getState();
     else if(action==='check-update')res=await settingsHost.checkUpdate(typeof p.sourceDir==='string'?p.sourceDir:undefined);
     else if(action==='set-source-dir')res=await settingsHost.setSourceDir(typeof p.sourceDir==='string'?p.sourceDir:'');
     else if(action==='hot-restart')res=await settingsHost.hotRestart({force:p.force===true});
@@ -544,6 +706,8 @@ async function pollHostControl(){
  }finally{
   hostControlBusy=false;
  }
+ // A watcher event that arrives while busy is dropped, so look once more after any progress.
+ if(handled)void pollHostControl();
 }
 
 function startHostControlWatcher(){
@@ -558,17 +722,18 @@ function startHostControlWatcher(){
 
 spawnChild();
 
-let appHosts:number[]=[];
-if(!managedParent&&process.platform==='win32')try{const result=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"@(Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Where-Object { $_.CommandLine -notmatch '--type=' } | Select-Object -ExpandProperty ProcessId) | ConvertTo-Json -Compress"],{encoding:'utf8',windowsHide:true,timeout:5000});const ids=JSON.parse(result);appHosts=(Array.isArray(ids)?ids:[ids]).filter(Number.isInteger);}catch{}
+if(!managedParent&&process.platform==='win32')appHosts=findAppHosts();
 
+let monitorTick=0;
 const monitorTimer=setInterval(()=>{
+ if(shuttingDown())return;
+ // While the watcher delivers requests and 'exit' reports the child, the file checks are only a backstop.
+ if(hostControlWatcher&&++monitorTick%5)return;
  void pollHostControl();
- if(!restarting){
-  const runtime=read<any>(path.join(DATA,'runtime.json'),{});
-  if(runtime.pid===null&&runtime.stopped>=childStartedAt){stop();return;}
- }
- // Match Bridge's managed-lifetime rule. Another Desktop instance can outlive this sidecar.
- if(managedParent?parentGone(managedParent):appHosts.length>0&&!appHosts.some(pid=>{try{process.kill(pid,0);return true;}catch{return false;}}))stop();
+ if(restarting)return;
+ const runtime=read<any>(path.join(DATA,'runtime.json'),{});
+ if(child?.pid&&runtime?.pid===child.pid)registeredPid=child.pid;
+ else if(quitRequestedPid!==child?.pid&&ownsStopRecord(runtime,{pid:child?.pid,startedAt:childStartedAt,registered:registeredPid===child?.pid}))stop(recordedExitCode(runtime));
 },400);
 
 startHostControlWatcher();

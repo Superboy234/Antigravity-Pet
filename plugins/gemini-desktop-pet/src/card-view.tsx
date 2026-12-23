@@ -1,5 +1,6 @@
 import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import type {QuestionView} from './bridge';
+import {activitySignature,expandTarget,hasNewQuestion,listVisibleActivities,newWheelGesture,pruneDismissed,questionKeys,replyTarget,rowsKey,stepWheel,withDraft,type WheelGesture} from './card-logic';
 import {Icon} from './icons';
 import {NoticeList,StatusIcon,useSwipeDismiss} from './notice-list';
 
@@ -48,18 +49,14 @@ const permissionChanged='此權限提示已變更，請查看原對話';
 const permissionUnknown='核准結果待確認，請在 Antigravity 查看';
 const permissionFailed='永久授權未完成，請查看原對話';
 
-const WHEEL_WINDOW_MS=180;
-const WHEEL_THRESHOLD_PX=32;
+const SNAP_SYNC_MS=300;
+const LAYOUT_RETRY_MS=1000;
 
 function permissionOptionClass(option:{id:string;text:string}):string|undefined{
   if(option.text==='拒絕'||option.id==='deny'||option.id==='reject')return 'perm-btn-deny';
   if(option.text==='僅允許這次'||option.id==='allow-once'||option.id==='allow')return 'perm-btn-allow';
   if(option.text==='永遠允許'||option.id==='allow-always')return 'perm-btn-always';
   return undefined;
-}
-
-function activitySignature(item:ActivityItem):string{
-  return [item.status,item.tool??'',item.caption??'',item.question?.id??''].join('|');
 }
 
 function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
@@ -107,9 +104,10 @@ function ExpandedActivityRow({
   const isLoading=['thinking','working'].includes(item.status);
   const caption=item.answering?'正在提交回答…'
     :item.opening?'正在開啟對話…'
+    :item.question?item.question.question||'需要處理'
     :item.tool??item.caption??labels[item.status]??'';
   const swipe=useSwipeDismiss({
-    enabled:!replyOpen,
+    enabled:!replyOpen&&!item.question,
     reduced,
     onDismiss:()=>onDismiss(item),
   });
@@ -127,7 +125,7 @@ function ExpandedActivityRow({
     data-dismissing={swipe.exiting?'true':undefined}
     style={swipe.style}
     {...swipe.handlers}>
-    <button
+    {!item.question&&<button
       type="button"
       className="activity-dismiss-float"
       aria-label="忽略此活動提示"
@@ -135,7 +133,7 @@ function ExpandedActivityRow({
       data-tip-pos="right"
       onClick={()=>onDismiss(item)}>
       <Icon name="close" size={11} strokeWidth={1.85}/>
-    </button>
+    </button>}
     <div className="activity-row-body">
       <button
         type="button"
@@ -151,7 +149,7 @@ function ExpandedActivityRow({
         </div>
       </button>
       <div className="activity-actions">
-        <button
+        {!item.question&&<button
           type="button"
           aria-label={replyOpen?'關閉追問輸入框':'追問回覆'}
           data-tip={replyOpen?'關閉':'追問'}
@@ -162,7 +160,7 @@ function ExpandedActivityRow({
             else onOpenReply(item.cid);
           }}>
           <Icon name="reply" size={14}/>
-        </button>
+        </button>}
         <button
           type="button"
           aria-label="前往對話"
@@ -188,18 +186,22 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const menuOpenedAt=useRef<number>(0);
   const wasMenuOpen=useRef<boolean>(false);
   const glassRaf=useRef<number>(0);
+  const snapRaf=useRef<number>(0);
   const listScrollTop=useRef(0);
-  const wheelState=useRef<{delta:number;lastAt:number}>({delta:0,lastAt:0});
+  const wheelState=useRef<WheelGesture>(newWheelGesture());
   const composing=useRef(false);
+  const layoutRetry=useRef<number|undefined>(undefined);
+  const [layoutAttempt,setLayoutAttempt]=useState(0);
 
   const [permissionFeedback,setPermissionFeedback]=useState<{id:string;cid:string;text:string}>();
   const [copiedCmd,setCopiedCmd]=useState(false);
   const [replyCid,setReplyCid]=useState<string|null>(null);
-  const [replyText,setReplyText]=useState('');
+  const [replyDrafts,setReplyDrafts]=useState<Record<string,string>>({});
   const [replySending,setReplySending]=useState(false);
   const [replyError,setReplyError]=useState('');
   const [dismissed,setDismissed]=useState<Record<string,string>>({});
-  const [stackExpanded,setStackExpanded]=useState(false);
+  // While expanded, the questions that were already pending when the user opened the list.
+  const [stackExpanded,setStackExpanded]=useState<string[]|null>(null);
 
   const copyTimer=useRef<number|undefined>(undefined);
   const menuOpen=Boolean(data.menuOpen??data.contextMenu);
@@ -217,19 +219,27 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   const visibleActivities=useMemo(()=>{
     if(data.miniOpen||menuOpen||rawActivities.length===0)return [] as ActivityItem[];
-    const urgent:ActivityItem[]=[];
-    const regular:ActivityItem[]=[];
-    for(const item of rawActivities){
-      if(item.question){
-        urgent.push(item);
-      }else if(dismissed[item.cid]!==activitySignature(item)){
-        regular.push(item);
-      }
-    }
-    return [...urgent,...regular];
+    return listVisibleActivities(rawActivities,dismissed);
   },[data.miniOpen,menuOpen,rawActivities,dismissed]);
+  const latestActivities=useRef(rawActivities);
+  latestActivities.current=rawActivities;
 
-  const activity=visibleActivities[0];
+  useEffect(()=>{
+    setDismissed(prev=>pruneDismissed(prev,rawActivities));
+  },[rawActivities]);
+
+  const canListActivities=!data.miniOpen&&!menuOpen&&!showNotices&&visibleActivities.length>1&&
+    !(stackExpanded&&hasNewQuestion(visibleActivities,stackExpanded));
+  const isExpandedActivityStack=canListActivities&&stackExpanded!==null;
+
+  // Keep the replied-to conversation in front so new events never unmount the text box.
+  const replyItem=replyTarget(visibleActivities,replyCid,isExpandedActivityStack);
+  const replyOpen=Boolean(replyItem);
+  const openReplyCid=useRef<string|undefined>(undefined);
+  openReplyCid.current=replyItem?.cid;
+  const replyText=replyCid?replyDrafts[replyCid]??'':'';
+
+  const activity=replyItem??visibleActivities[0];
   const question=activity?.question;
   const isPermission=Boolean(question);
   const isLoading=Boolean(activity&&!isPermission&&['thinking','working'].includes(activity.status));
@@ -247,24 +257,24 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     return count;
   },[visibleActivities,notices]);
 
-  // Collapse local activity stack automatically if <= 1 activity or switching to menu/mini/notices.
+  // Collapse local activity stack automatically if <= 1 activity, a new question arrives or switching to menu/mini/notices.
   useEffect(()=>{
-    if(data.miniOpen||menuOpen||showNotices||visibleActivities.length<=1){
-      setStackExpanded(false);
-    }
-  },[data.miniOpen,menuOpen,showNotices,visibleActivities.length]);
+    if(!canListActivities)setStackExpanded(null);
+  },[canListActivities]);
 
-  const isExpandedActivityStack=!data.miniOpen&&!menuOpen&&!showNotices&&stackExpanded&&visibleActivities.length>1;
-  const replyOpen=Boolean(replyCid&&visibleActivities.some(item=>item.cid===replyCid&&!item.question));
-
-  // Close inline reply if the target activity disappears or switches to menu/permission/mini.
+  // A freshly mounted list starts at the top without emitting a scroll event.
   useEffect(()=>{
-    if(!replyCid||menuOpen||data.miniOpen||!visibleActivities.some(item=>item.cid===replyCid&&!item.question)){
+    listScrollTop.current=0;
+    wheelState.current=newWheelGesture();
+  },[showNotices,isExpandedActivityStack]);
+
+  // Close inline reply (keeping its draft) if the target activity disappears, a question arrives or switching to menu/mini.
+  useEffect(()=>{
+    if(!replyOpen){
       setReplyCid(null);
-      setReplyText('');
       setReplyError('');
     }
-  },[replyCid,menuOpen,data.miniOpen,visibleActivities]);
+  },[replyOpen,replyCid]);
 
   // Keep cardWin focusability strictly synchronized with interactive states.
   const needsFocus=!data.miniOpen&&(menuOpen||replyOpen);
@@ -283,7 +293,9 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   useEffect(()=>()=>{
     clearTimeout(copyTimer.current);
+    clearTimeout(layoutRetry.current);
     cancelAnimationFrame(glassRaf.current);
+    cancelAnimationFrame(snapRaf.current);
     reportGlassRects([]);
     if(lastFocusable.current){
       lastFocusable.current=false;
@@ -351,13 +363,18 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     const focusInput=()=>{
       replyInputRef.current?.focus({preventScroll:true});
     };
-    const frame=requestAnimationFrame(focusInput);
+    const frame=requestAnimationFrame(()=>{
+      focusInput();
+      const input=replyInputRef.current;
+      input?.setSelectionRange(input.value.length,input.value.length);
+    });
     window.addEventListener('focus',focusInput);
     return ()=>{
+      composing.current=false;
       cancelAnimationFrame(frame);
       window.removeEventListener('focus',focusInput);
     };
-  },[replyOpen]);
+  },[replyOpen,replyCid,isExpandedActivityStack]);
 
   // Clear temporary permission feedback after 4.5s.
   useEffect(()=>{
@@ -376,10 +393,13 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   );
 
   const handleDismissItem=useCallback((item:ActivityItem)=>{
-    if(item.question)return;
-    const sig=activitySignature(item);
+    // A swipe commits before its exit ends; the item may have changed or gained a question since.
+    const current=latestActivities.current.find(row=>row.cid===item.cid)??item;
+    if(current.question)return;
+    const sig=activitySignature(current);
     setDismissed(prev=>({...prev,[item.cid]:sig}));
-    setReplyCid(current=>current===item.cid?null:current);
+    setReplyCid(cid=>cid===item.cid?null:cid);
+    setReplyDrafts(prev=>withDraft(prev,item.cid,''));
     setReplyError('');
     void run('dismiss-activity',{cid:item.cid}).catch(()=>{});
   },[]);
@@ -392,6 +412,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const activitySwipe=useSwipeDismiss({
     enabled:Boolean(activity&&!isPermission&&!replyOpen&&!isExpandedActivityStack),
     reduced,
+    resetKey:`${activity?.cid??''}|${question?.id??''}`,
     onDismiss:handleDismissFront,
   });
 
@@ -428,9 +449,10 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   };
 
   const handleCloseReply=useCallback(()=>{
+    const cid=openReplyCid.current;
+    if(cid)setReplyDrafts(prev=>withDraft(prev,cid,''));
     setReplyCid(null);
     setReplyError('');
-    setReplyText('');
   },[]);
 
   const handleOpenReply=useCallback((cid:string)=>{
@@ -444,17 +466,21 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     if(!text)return;
     setReplySending(true);
     setReplyError('');
+    // The form may close, or reopen for another conversation, before the result arrives.
+    const fail=(message:string)=>{
+      if(openReplyCid.current===targetCid)setReplyError(message);
+      else onError(Error(message));
+    };
     try{
       const result=await run('inline-reply',{conversationId:targetCid,text});
       if(result?.ok||result?.fallbackMini){
-        setReplyText('');
-        setReplyCid(null);
-        setReplyError('');
+        setReplyDrafts(prev=>withDraft(prev,targetCid,''));
+        setReplyCid(current=>current===targetCid?null:current);
       }else{
-        setReplyError(typeof result?.error==='string'&&result.error?result.error:'無法送出追問');
+        fail(typeof result?.error==='string'&&result.error?result.error:'無法送出追問');
       }
     }catch(err:any){
-      setReplyError(err?.message||'無法送出追問');
+      fail(err?.message||'無法送出追問');
     }finally{
       setReplySending(false);
     }
@@ -474,12 +500,10 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   },[onError]);
 
   const handleExpandStack=useCallback(()=>{
-    if(notices.length>0){
-      void run('toggle-notifications',{open:true}).catch(onError);
-    }else if(visibleActivities.length>1){
-      setStackExpanded(true);
-    }
-  },[notices.length,visibleActivities.length,onError]);
+    const target=expandTarget(visibleActivities.length,noticeCount);
+    if(target==='activities')setStackExpanded(questionKeys(visibleActivities));
+    else if(target==='notices')void run('toggle-notifications',{open:true}).catch(onError);
+  },[noticeCount,visibleActivities,onError]);
 
   // Codex wheel gesture: accumulate >=32px within 180ms to expand/collapse the stack.
   const handleWheel=(e:React.WheelEvent<HTMLDivElement>)=>{
@@ -487,21 +511,12 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     const canExpand=noticeCount>0||visibleActivities.length>1;
     if(!canExpand&&!notificationsOpen&&!stackExpanded)return;
     if(e.target instanceof Element&&e.target.closest('.activity-permission-command,.activity-inline-reply'))return;
-    const now=performance.now();
-    const state=wheelState.current;
-    if(now-state.lastAt>WHEEL_WINDOW_MS||Math.sign(e.deltaY)!==Math.sign(state.delta)){
-      state.delta=0;
-    }
-    state.lastAt=now;
-    state.delta+=e.deltaY;
-
-    if(!notificationsOpen&&!stackExpanded&&state.delta>=WHEEL_THRESHOLD_PX){
-      state.delta=0;
+    const step=stepWheel(wheelState.current,e.deltaY,performance.now(),notificationsOpen||stackExpanded!==null,listScrollTop.current);
+    if(step==='expand'){
       handleExpandStack();
-    }else if((notificationsOpen||stackExpanded)&&listScrollTop.current<=0&&state.delta<=-WHEEL_THRESHOLD_PX){
-      state.delta=0;
+    }else if(step==='collapse'){
       if(notificationsOpen)void run('toggle-notifications',{open:false}).catch(onError);
-      if(stackExpanded)setStackExpanded(false);
+      if(stackExpanded)setStackExpanded(null);
     }
   };
 
@@ -523,16 +538,23 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     const scrollBox=root.querySelector<HTMLElement>('.notice-sheet-list,.activity-expanded-list');
     const clipRect=scrollBox?scrollBox.getBoundingClientRect():null;
     const rects:GlassRect[]=[];
+    let pastClip=false;
     for(const node of root.querySelectorAll<HTMLElement>('[data-glass-id]')){
       const id=node.getAttribute('data-glass-id');
       if(!id||node.dataset.dismissing==='true')continue;
+      const inList=Boolean(scrollBox?.contains(node));
+      if(inList&&pastClip)continue;
       const raw=node.getBoundingClientRect();
+      if(inList&&clipRect&&raw.top>=clipRect.bottom){
+        pastClip=true;
+        continue;
+      }
       if(raw.width<=2||raw.height<=2)continue;
       let left=Math.max(0,raw.left);
       let top=Math.max(0,raw.top);
       let right=Math.min(boundW,raw.right);
       let bottom=Math.min(boundH,raw.bottom);
-      if(clipRect&&scrollBox&&scrollBox.contains(node)){
+      if(clipRect&&inList){
         left=Math.max(left,clipRect.left);
         top=Math.max(top,clipRect.top);
         right=Math.min(right,clipRect.right);
@@ -554,6 +576,22 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     glassRaf.current=requestAnimationFrame(syncGlassRects);
   },[syncGlassRects]);
 
+  // The snap-back moves the card for 240ms, so the native underlay has to be measured on every frame of it.
+  const latestSync=useRef(syncGlassRects);
+  latestSync.current=syncGlassRects;
+  const handleTransitionRun=(e:React.TransitionEvent<HTMLDivElement>)=>{
+    // React gives transitionrun a plain synthetic event without propertyName.
+    if(e.nativeEvent.propertyName!=='transform'||document.documentElement.dataset.material!=='dcomp')return;
+    if(!(e.target instanceof HTMLElement)||!e.target.dataset.glassId)return;
+    const deadline=performance.now()+SNAP_SYNC_MS;
+    const tick=()=>{
+      latestSync.current();
+      snapRaf.current=performance.now()<deadline?requestAnimationFrame(tick):0;
+    };
+    cancelAnimationFrame(snapRaf.current);
+    snapRaf.current=requestAnimationFrame(tick);
+  };
+
   useEffect(()=>{
     const onResize=()=>scheduleGlassSync();
     const onVisibilityChange=()=>{
@@ -565,8 +603,10 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     window.addEventListener('resize',onResize);
     document.addEventListener('visibilitychange',onVisibilityChange);
     const offVis=window.pet.on('visibility',(vis:boolean)=>{
-      if(!vis)reportGlassRects([]);
-      else{
+      if(!vis){
+        cancelAnimationFrame(snapRaf.current);
+        reportGlassRects([]);
+      }else{
         syncGlassRects();
         scheduleGlassSync();
       }
@@ -582,6 +622,12 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     scheduleGlassSync();
   },[activitySwipe.offset,activitySwipe.exiting,scheduleGlassSync]);
 
+  // Rows of different height can swap places without resizing anything the observer watches.
+  const contentKey=rowsKey(visibleActivities,showNotices?notices:[]);
+  useEffect(()=>{
+    scheduleGlassSync();
+  },[contentKey,scheduleGlassSync]);
+
   const reportLayout=useCallback((next:CardLayoutState)=>{
     const prev=lastLayout.current;
     if(prev&&prev.visible===next.visible&&prev.width===next.width&&prev.height===next.height&&prev.radius===next.radius){
@@ -589,6 +635,8 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     }
     lastLayout.current=next;
     void run('card-layout',next).then(()=>{
+      clearTimeout(layoutRetry.current);
+      layoutRetry.current=undefined;
       if(next.visible){
         syncGlassRects();
         scheduleGlassSync();
@@ -596,6 +644,8 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     }).catch(err=>{
       lastLayout.current=undefined;
       onError(err);
+      // One delayed retry per failure streak; the timer id stays set until a report succeeds.
+      layoutRetry.current??=window.setTimeout(()=>setLayoutAttempt(n=>n+1),LAYOUT_RETRY_MS);
     });
   },[onError,syncGlassRects,scheduleGlassSync]);
 
@@ -690,7 +740,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       observer.disconnect();
     };
   },[visible,targetWidth,radius,menuOpen,Boolean(activity),visibleActivities.length,totalStackCount,
-    isPermission,replyOpen,replyError,showNotices,isExpandedActivityStack,notices.length,error,
+    isPermission,replyOpen,replyError,showNotices,isExpandedActivityStack,notices.length,error,layoutAttempt,
     reportLayout,reportGlassRects,syncGlassRects]);
 
   const busy=Boolean(data.openingActivityCid||data.openingNoticeId);
@@ -698,7 +748,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   // When notices are expanded, hide a duplicate non-permission front activity if its cid is already shown in notices.
   const showFrontActivity=Boolean(
     !data.miniOpen&&!menuOpen&&!isExpandedActivityStack&&activity&&
-    (!showNotices||isPermission||!notices.some((n:any)=>n.cid===activity.cid))
+    (!showNotices||isPermission||replyOpen||!notices.some((n:any)=>n.cid===activity.cid))
   );
   const backLayers=(showFrontActivity&&!showNotices&&!replyOpen)?Math.min(2,Math.max(0,totalStackCount-1)):0;
   const frontCanExpand=backLayers>0&&!isPermission&&!replyOpen;
@@ -717,7 +767,11 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         disabled={replySending}
         onCompositionStart={()=>{composing.current=true;}}
         onCompositionEnd={()=>{composing.current=false;}}
-        onChange={e=>{setReplyText(e.target.value);if(replyError)setReplyError('');}}
+        onChange={e=>{
+          const text=e.target.value;
+          setReplyDrafts(prev=>withDraft(prev,targetCid,text));
+          if(replyError)setReplyError('');
+        }}
         onKeyDown={e=>{
           if(e.key==='Escape'){
             e.preventDefault();
@@ -751,6 +805,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     className="card-window-root"
     data-reduced-motion={reduced||undefined}
     data-mode={mode}
+    onTransitionRun={handleTransitionRun}
     onTransitionEnd={scheduleGlassSync}
     onWheel={handleWheel}>
     {!data.miniOpen&&menuOpen&&<div
@@ -795,13 +850,13 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         <section
           key={activity.cid}
           className={isPermission?'activity-card permission-card codex-glass glass':'activity-card codex-glass glass'}
-          data-glass-id={activitySwipe.exiting?undefined:'activity-front'}
+          data-glass-id={activitySwipe.exiting&&!isPermission?undefined:'activity-front'}
           data-glass-radius="32"
           data-loading={isLoading?'true':undefined}
           data-active-count={totalStackCount}
           data-stackable={frontCanExpand?'true':undefined}
           data-swiping={activitySwipe.swiping?'true':undefined}
-          data-dismissing={activitySwipe.exiting?'true':undefined}
+          data-dismissing={activitySwipe.exiting&&!isPermission?'true':undefined}
           style={!isPermission?activitySwipe.style:undefined}
           {...(!isPermission?activitySwipe.handlers:{})}>
           {!isPermission&&<button
@@ -908,7 +963,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
           data-glass-id="activity-collapse-pill"
           data-glass-radius="13"
           aria-label="收合清單"
-          onClick={()=>setStackExpanded(false)}>
+          onClick={()=>setStackExpanded(null)}>
           <Icon name="down" size={13}/>
           <span>收合</span>
         </button>

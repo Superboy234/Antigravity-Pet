@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useRef,useState} from 'react';
+import React,{memo,useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {noticeDestination,noticeTitle,type Notice,type PetState} from './core';
 import {Icon} from './icons';
 
@@ -19,13 +19,24 @@ const NO_SWIPE_SELECTOR='textarea,input,select,code,.activity-options,.activity-
 export interface SwipeDismissOptions {
   enabled:boolean;
   reduced?:boolean;
+  resetKey?:string;
   onDismiss:()=>void;
 }
 
-export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOptions){
+export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:SwipeDismissOptions){
   const [offset,setOffset]=useState(0);
   const [swiping,setSwiping]=useState(false);
   const [exiting,setExiting]=useState(false);
+  const [key,setKey]=useState(resetKey);
+  // Reset during render: the next card must never be committed, measured or animated from the old exit offset.
+  if(key!==resetKey){
+    setKey(resetKey);
+    setOffset(0);
+    setSwiping(false);
+    setExiting(false);
+  }
+  const keyRef=useRef(resetKey);
+  keyRef.current=resetKey;
   const onDismissRef=useRef(onDismiss);
   onDismissRef.current=onDismiss;
 
@@ -40,17 +51,34 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
     velocity:number;
   }|undefined>(undefined);
   const suppressClick=useRef(false);
-  const exitTimer=useRef<number|undefined>(undefined);
+  const pendingExit=useRef<{timer:number;key?:string;dismiss:()=>void}|undefined>(undefined);
 
-  useEffect(()=>()=>{
-    clearTimeout(exitTimer.current);
+  const flushExit=useCallback(()=>{
+    const pending=pendingExit.current;
+    if(!pending)return;
+    pendingExit.current=undefined;
+    clearTimeout(pending.timer);
+    pending.dismiss();
+    // A shared slot must not stay invisible when main keeps listing its item; a row without a key would flash back.
+    if(pending.key!==undefined&&pending.key===keyRef.current){
+      setOffset(0);
+      setExiting(false);
+    }
   },[]);
+
+  // A committed swipe still dismisses its own item when the row unmounts during the exit.
+  useEffect(()=>flushExit,[flushExit]);
+
+  useLayoutEffect(()=>{
+    drag.current=undefined;
+  },[resetKey]);
 
   useEffect(()=>{
     if(!enabled){
       drag.current=undefined;
       setSwiping(false);
       setOffset(0);
+      setExiting(false);
     }
   },[enabled]);
 
@@ -77,16 +105,14 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
         onDismissRef.current();
         return;
       }
+      flushExit();
       setExiting(true);
       setOffset(width+28);
-      clearTimeout(exitTimer.current);
-      exitTimer.current=window.setTimeout(()=>{
-        onDismissRef.current();
-      },SWIPE_EXIT_MS);
+      pendingExit.current={key:keyRef.current,dismiss:onDismissRef.current,timer:window.setTimeout(flushExit,SWIPE_EXIT_MS)};
     }else{
       setOffset(0);
     }
-  },[reduced]);
+  },[reduced,flushExit]);
 
   const handlers={
     onPointerDown:(e:React.PointerEvent<HTMLElement>)=>{
@@ -156,8 +182,11 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
 }
 
 interface NoticeRowProps {
-  notice:Notice;
-  state:PetState;
+  id:string;
+  kind:Notice['kind'];
+  caption:string;
+  destination:string;
+  title:string;
   opening:boolean;
   busy:boolean;
   reduced:boolean;
@@ -165,13 +194,13 @@ interface NoticeRowProps {
   onSyncGlass?:()=>void;
 }
 
-function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:NoticeRowProps){
-  const title=noticeTitle(state,notice)??'未命名對話';
-  const status=notice.kind==='done'?'已完成':notice.kind==='error'?'發生錯誤':'需要處理';
+// Primitive props only: every broadcast clones the notices, so memo has to compare by value.
+const NoticeRow=memo(function NoticeRow({id,kind,caption,destination,title,opening,busy,reduced,onAction,onSyncGlass}:NoticeRowProps){
+  const status=kind==='done'?'已完成':kind==='error'?'發生錯誤':'需要處理';
   const swipe=useSwipeDismiss({
     enabled:!opening,
     reduced,
-    onDismiss:()=>onAction('dismiss',{id:notice.id}),
+    onDismiss:()=>onAction('dismiss',{id}),
   });
 
   useEffect(()=>{
@@ -181,7 +210,7 @@ function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:Noti
   return <article
     className="notice-row card codex-glass glass"
     aria-label={status}
-    data-glass-id={swipe.exiting?undefined:`notice-${notice.id}`}
+    data-glass-id={swipe.exiting?undefined:`notice-${id}`}
     data-glass-radius="18"
     data-swiping={swipe.swiping?'true':undefined}
     data-dismissing={swipe.exiting?'true':undefined}
@@ -193,11 +222,11 @@ function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:Noti
       aria-label={`開啟對話：${title}`}
       aria-busy={opening}
       disabled={busy}
-      onClick={()=>onAction('navigate',{id:notice.id})}>
-      <StatusIcon status={notice.kind}/>
+      onClick={()=>onAction('navigate',{id})}>
+      <StatusIcon status={kind}/>
       <span className="card-copy">
         <strong>{title}</strong>
-        <span>{opening?'正在開啟對話…':notice.caption||status}</span>
+        <span>{opening?'正在開啟對話…':caption||status}</span>
       </span>
     </button>
     <div className="notice-row-actions">
@@ -208,7 +237,7 @@ function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:Noti
         data-tip="回覆"
         data-tip-pos="left"
         disabled={busy}
-        onClick={()=>onAction('chat',{cid:noticeDestination(notice)})}>
+        onClick={()=>onAction('chat',{cid:destination})}>
         <Icon name="reply" size={14}/>
       </button>
       <button
@@ -218,12 +247,12 @@ function NoticeRow({notice,state,opening,busy,reduced,onAction,onSyncGlass}:Noti
         data-tip="關閉"
         data-tip-pos="left"
         disabled={opening}
-        onClick={()=>onAction('dismiss',{id:notice.id})}>
+        onClick={()=>onAction('dismiss',{id})}>
         <Icon name="close" size={12} strokeWidth={1.85}/>
       </button>
     </div>
   </article>;
-}
+});
 
 export interface NoticeListProps {
   state:PetState;
@@ -242,9 +271,11 @@ export function NoticeList({
   state,openingId,busy,reduced=false,onScrollTopChange,onSyncGlass,onError,
 }:NoticeListProps){
   const {notices}=state;
+  const onErrorRef=useRef(onError);
+  onErrorRef.current=onError;
   const action=useCallback((op:string,p?:unknown)=>{
-    void window.pet.invoke(op,p).catch(onError);
-  },[onError]);
+    void window.pet.invoke(op,p).catch(error=>onErrorRef.current(error));
+  },[]);
 
   if(!notices.length)return null;
   const ordered=notices.slice().reverse();
@@ -278,8 +309,11 @@ export function NoticeList({
       {ordered.map(notice=>(
         <NoticeRow
           key={notice.id}
-          notice={notice}
-          state={state}
+          id={notice.id}
+          kind={notice.kind}
+          caption={notice.caption}
+          destination={noticeDestination(notice)}
+          title={noticeTitle(state,notice)??'未命名對話'}
           opening={openingId===notice.id}
           busy={busy}
           reduced={reduced}

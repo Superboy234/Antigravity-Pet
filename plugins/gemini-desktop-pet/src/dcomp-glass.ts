@@ -1,5 +1,5 @@
 import {type BrowserWindow,screen} from 'electron';
-import {spawn,type ChildProcess} from 'node:child_process';
+import {spawn,type ChildProcess,type SpawnOptions} from 'node:child_process';
 import fs from 'node:fs';
 import {DEFAULT_GLASS_PRESET,GLASS_PRESETS} from './glass';
 
@@ -34,8 +34,14 @@ function hwndToString(win:BrowserWindow):string{
 
 function sanitizeId(raw:unknown,fallback:string):string{
  if(typeof raw!=='string')return fallback;
- const clean=raw.replace(/[^a-zA-Z0-9._-]/g,'').slice(0,48);
+ // Keep the tail: long ids share their head and differ at the end (native-wait:<cid>:<timestamp>).
+ const clean=raw.replace(/[^a-zA-Z0-9._-]/g,'').slice(-48);
  return clean||fallback;
+}
+
+const FIXED_NOTICE_IDS=new Set(['notice-count-pill','notice-clear-pill']);
+function isRowId(raw:unknown):boolean{
+ return typeof raw==='string'&&(raw.startsWith('activity-row-')||raw.startsWith('notice-')&&!FIXED_NOTICE_IDS.has(raw));
 }
 
 function formatSetCommand(fullKey:string,c:CachedRectCmd):string{
@@ -51,37 +57,48 @@ function windowPhysOrigin(win:BrowserWindow,bounds:Electron.Rectangle,scale:numb
  }
 }
 
+const RETRY_DELAYS=[250,1000,4000,60000];
+const HEALTHY_MS=30000;
+const MAX_ROW_SLOTS=32;
+export type SpawnHelper=(exe:string,args:string[],options:SpawnOptions)=>ChildProcess;
+
 export class DcompGlassManager {
  private child?:ChildProcess;
  private ready=false;
  private disposed=false;
- private pendingLines:string[]=[];
  private stdoutBuf='';
  private activeKeys=new Map<string,Set<string>>();
  private lastSent=new Map<string,string>();
  private lastRectCmds=new Map<string,CachedRectCmd>();
  private lastWindowState=new Map<string,{physX:number;physY:number;scale:number}>();
  private ownerWindows=new Map<string,BrowserWindow>();
- private restarts:number[]=[];
+ private rowKeys=new Set<string>();
+ private failures=0;
+ private readyAt=0;
+ private cooldown?:NodeJS.Timeout;
+ readonly supported:boolean;
 
- constructor(private readonly exePath:string){}
-
- get supported():boolean{
-  return process.platform==='win32'&&fs.existsSync(this.exePath);
+ constructor(private readonly exePath:string,private readonly spawnHelper:SpawnHelper=spawn){
+  this.supported=process.platform==='win32'&&fs.existsSync(exePath);
  }
 
  start():boolean{
   if(this.disposed||!this.supported)return false;
-  if(this.child&&this.child.exitCode===null&&this.child.signalCode===null)return true;
+  if(this.child)return true;
+  if(this.cooldown)return false;
   try{
-   const proc=spawn(this.exePath,['--parent-pid',String(process.pid)],{
+   const proc=this.spawnHelper(this.exePath,['--parent-pid',String(process.pid)],{
     windowsHide:true,
     stdio:['pipe','pipe','ignore'],
    });
    this.child=proc;
    this.ready=false;
+   this.readyAt=0;
    this.stdoutBuf='';
+   // Pipe write failures surface asynchronously; the exit handler owns recovery.
+   proc.stdin?.on('error',()=>{});
    proc.stdout?.on('data',(chunk:Buffer)=>{
+    if(this.child!==proc)return;
     this.stdoutBuf+=chunk.toString('utf8');
     let nl:number;
     while((nl=this.stdoutBuf.indexOf('\n'))>=0){
@@ -90,40 +107,38 @@ export class DcompGlassManager {
      this.handleStdoutLine(line);
     }
    });
-   proc.on('error',()=>{
-    if(this.child===proc){this.child=undefined;this.ready=false;}
-   });
-   proc.on('exit',()=>{
-    if(this.child!==proc)return;
-    this.child=undefined;
-    this.ready=false;
-    if(this.disposed)return;
-    const now=Date.now();
-    this.restarts=this.restarts.filter(t=>now-t<30000);
-    if(this.restarts.length<3){
-     this.restarts.push(now);
-     const replay=[...this.lastSent.values()];
-     this.lastSent.clear();
-     if(replay.length){
-      this.start();
-      for(const line of replay)this.sendRaw(line);
-     }
-    }
-   });
+   proc.on('error',()=>this.helperLost(proc));
+   proc.on('exit',()=>this.helperLost(proc));
    return true;
   }catch{
+   this.helperLost(undefined);
    return false;
   }
+ }
+
+ private helperLost(proc:ChildProcess|undefined){
+  if(this.disposed||this.child!==proc)return;
+  this.child=undefined;
+  this.ready=false;
+  this.lastSent.clear();
+  if(this.readyAt&&Date.now()-this.readyAt>=HEALTHY_MS)this.failures=0;
+  this.readyAt=0;
+  const delay=RETRY_DELAYS[Math.min(this.failures++,RETRY_DELAYS.length-1)];
+  this.cooldown=setTimeout(()=>{
+   this.cooldown=undefined;
+   if(this.lastRectCmds.size)this.start();
+  },delay);
+  this.cooldown.unref();
  }
 
  private handleStdoutLine(line:string){
   if(!line)return;
   if(line==='READY'){
    this.ready=true;
-   if(this.pendingLines.length){
-    const queued=this.pendingLines.splice(0);
-    for(const q of queued)this.writeStdin(q);
-   }
+   this.readyAt=Date.now();
+   // A new helper has no slots: lastRectCmds already includes every move and hide made before READY.
+   this.lastSent.clear();
+   for(const [key,entry] of this.lastRectCmds)this.sendSet(key,entry);
    return;
   }
   if(line.startsWith('RAISE ')){
@@ -145,13 +160,30 @@ export class DcompGlassManager {
   try{stdin.write(line+'\n');}catch{}
  }
 
+ // Lines for a helper that is not ready are dropped; READY reconciles from lastRectCmds.
  private sendRaw(line:string){
-  if(this.disposed)return;
-  if(!this.child)this.start();
-  if(this.ready)this.writeStdin(line);
-  else{
-   if(this.pendingLines.length>200)this.pendingLines.shift();
-   this.pendingLines.push(line);
+  if(!this.disposed&&this.ready)this.writeStdin(line);
+ }
+
+ private sendSet(key:string,entry:CachedRectCmd){
+  if(!this.ready)return;
+  const cmd=formatSetCommand(key,entry);
+  if(this.lastSent.get(key)===cmd)return;
+  this.lastSent.set(key,cmd);
+  this.sendRaw(cmd);
+ }
+
+ private pruneOwners(){
+  for(const [hwnd,win] of this.ownerWindows)if(win.isDestroyed())this.ownerWindows.delete(hwnd);
+ }
+
+ // Rows scroll in and out, so departed ones stay hidden for reuse and only the oldest slots are destroyed.
+ private trimRowSlots(){
+  for(const key of this.rowKeys){
+   if(this.rowKeys.size<=MAX_ROW_SLOTS)return;
+   if(this.lastRectCmds.has(key))continue;
+   this.rowKeys.delete(key);
+   this.sendRaw(`REMOVE ${key}`);
   }
  }
 
@@ -163,7 +195,10 @@ export class DcompGlassManager {
    return;
   }
   const ownerHwnd=hwndToString(win);
-  if(ownerHwnd!=='0')this.ownerWindows.set(ownerHwnd,win);
+  if(ownerHwnd!=='0'&&this.ownerWindows.get(ownerHwnd)!==win){
+   this.pruneOwners();
+   this.ownerWindows.set(ownerHwnd,win);
+  }
   const bounds=win.getBounds();
   const display=screen.getDisplayMatching(bounds);
   const scale=display?.scaleFactor||1;
@@ -180,43 +215,26 @@ export class DcompGlassManager {
    const id=sanitizeId(r.id,String(i));
    const fullKey=`${cleanPrefix}:${id}`;
    nextKeys.add(fullKey);
-   const dipRect={
-    x:Math.round(bounds.x+r.x),
-    y:Math.round(bounds.y+r.y),
-    width:Math.max(1,Math.round(r.width)),
-    height:Math.max(1,Math.round(r.height)),
-   };
-   let phys:{x:number;y:number;width:number;height:number};
-   try{
-    phys=screen.dipToScreenRect(win,dipRect);
-   }catch{
-    phys={
-     x:Math.round(dipRect.x*scale),
-     y:Math.round(dipRect.y*scale),
-     width:Math.max(1,Math.round(dipRect.width*scale)),
-     height:Math.max(1,Math.round(dipRect.height*scale)),
-    };
-   }
+   if(isRowId(r.id)){this.rowKeys.delete(fullKey);this.rowKeys.add(fullKey);}
+   // Round each edge in physical pixels, as Chromium snaps the CSS box; whole-DIP rounding drifts at fractional DPI.
+   const physX=Math.round(origin.x+r.x*scale);
+   const physY=Math.round(origin.y+r.y*scale);
    const rawRadius=Number.isFinite(r.radius)?Math.max(0,r.radius):0;
-   const physW=Math.max(1,Math.round(phys.width));
-   const physH=Math.max(1,Math.round(phys.height));
+   const physW=Math.max(1,Math.round(origin.x+(r.x+r.width)*scale)-physX);
+   const physH=Math.max(1,Math.round(origin.y+(r.y+r.height)*scale)-physY);
    const physR=Math.min(Math.round(rawRadius*scale),Math.floor(Math.min(physW,physH)/2));
    const entry:CachedRectCmd={
     ownerHwnd,
-    physX:Math.round(phys.x),
-    physY:Math.round(phys.y),
+    physX,
+    physY,
     physW,
     physH,
     physR,
     sigma:clampedSigma,
     scaleStr,
    };
-   const cmd=formatSetCommand(fullKey,entry);
    this.lastRectCmds.set(fullKey,entry);
-   if(this.lastSent.get(fullKey)!==cmd){
-    this.lastSent.set(fullKey,cmd);
-    this.sendRaw(cmd);
-   }
+   this.sendSet(fullKey,entry);
   }
 
   const prevKeys=this.activeKeys.get(cleanPrefix);
@@ -229,8 +247,11 @@ export class DcompGlassManager {
     }
    }
   }
-  if(nextKeys.size)this.activeKeys.set(cleanPrefix,nextKeys);
-  else{
+  this.trimRowSlots();
+  if(nextKeys.size){
+   this.activeKeys.set(cleanPrefix,nextKeys);
+   if(!this.child)this.start();
+  }else{
    this.activeKeys.delete(cleanPrefix);
    this.lastWindowState.delete(cleanPrefix);
   }
@@ -260,7 +281,7 @@ export class DcompGlassManager {
    if(cached){
     cached.physX+=dx;
     cached.physY+=dy;
-    this.lastSent.set(key,formatSetCommand(key,cached));
+    if(this.ready)this.lastSent.set(key,formatSetCommand(key,cached));
    }
   }
   this.sendRaw(`MOVE_PREFIX ${cleanPrefix}: ${dx} ${dy}`);
@@ -277,7 +298,7 @@ export class DcompGlassManager {
     this.lastRectCmds.delete(k);
    }
    this.activeKeys.delete(cleanPrefix);
-   if(this.child)this.sendRaw(`HIDE_PREFIX ${cleanPrefix}:`);
+   this.sendRaw(`HIDE_PREFIX ${cleanPrefix}:`);
   }
  }
 
@@ -292,18 +313,22 @@ export class DcompGlassManager {
    }
    this.activeKeys.delete(cleanPrefix);
   }
-  if(this.child)this.sendRaw(`REMOVE_PREFIX ${cleanPrefix}:`);
+  for(const k of this.rowKeys)if(k.startsWith(`${cleanPrefix}:`))this.rowKeys.delete(k);
+  this.pruneOwners();
+  this.sendRaw(`REMOVE_PREFIX ${cleanPrefix}:`);
  }
 
  dispose(){
   if(this.disposed)return;
   this.disposed=true;
-  this.pendingLines=[];
+  clearTimeout(this.cooldown);
+  this.cooldown=undefined;
   this.activeKeys.clear();
   this.lastSent.clear();
   this.lastRectCmds.clear();
   this.lastWindowState.clear();
   this.ownerWindows.clear();
+  this.rowKeys.clear();
   const proc=this.child;
   this.child=undefined;
   this.ready=false;

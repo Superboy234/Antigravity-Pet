@@ -7,13 +7,30 @@ import {test} from 'node:test';
 import {NativeCompanion, isNativeScope, localCompanionSource, nativeCompanionForQa, openNativeCompanion, projectNativeTurns} from '../companion-native';
 import type {RpcClient} from '../context';
 import {createTestDirectory} from './scratch';
-import {COMPANION_VERSION, companionPrompts, isConversation, isDescription, isEventPage, isHistory, isReceipt} from '../companion-contract';
+import {COMPANION_VERSION, companionPrompts, isConversation, isDescription, isEventPage, isHistory, isReceipt, isRejectedSubmission} from '../companion-contract';
 import {BridgeClient} from '../client';
 import {BridgeServer} from '../server';
 import {BridgeService} from '../service';
 import {BRIDGE_VERSION} from '../version';
 import {COMPANION_APPROVAL_FILE, NATIVE_ADAPTER_VERSION, NATIVE_DESKTOP_2321, nativeAdapterFingerprint, nativeFileSha256,
-  readNativeApproval, type NativeCapability} from '../companion-approval';
+  managedDesktopIdentity, nativeDesktopIdentity,
+  readNativeApproval, matchesNativeDesktop, matchesQaDesktop, QA_DESKTOP_2400, type NativeCapability} from '../companion-approval';
+
+test('Desktop 2.40.0 requires three exact QA fingerprints and remains outside managed approval', () => {
+  assert.equal(matchesQaDesktop(QA_DESKTOP_2400), true);
+  assert.equal(matchesNativeDesktop(QA_DESKTOP_2400), false);
+  assert.equal(matchesQaDesktop(NATIVE_DESKTOP_2321), true);
+  for (const key of ['executable', 'asar', 'languageServer'] as const) {
+    assert.equal(matchesQaDesktop({...QA_DESKTOP_2400, [key]:NATIVE_DESKTOP_2321[key]}), false);
+  }
+  const dir = fs.realpathSync(createTestDirectory());
+  fs.writeFileSync(path.join(dir, COMPANION_APPROVAL_FILE), JSON.stringify({
+    schemaVersion:1, protocolVersion:COMPANION_VERSION, adapterVersion:NATIVE_ADAPTER_VERSION,
+    bridgeVersion:BRIDGE_VERSION, adapterSha256:nativeAdapterFingerprint(), desktop:QA_DESKTOP_2400,
+    evidence:{history:'a'.repeat(64)},
+  }));
+  assert.throws(() => readNativeApproval(dir, () => QA_DESKTOP_2400), /fingerprint-mismatch/);
+});
 
 const at = '2026-11-14T07:59:29Z';
 const log = (...rows: Record<string, unknown>[]) => rows.map((row, step_index) =>
@@ -33,6 +50,16 @@ test('native transcript keeps public text only and does not project a running ta
   assert.throws(() => projectNativeTurns(raw.slice(0,-3), true), /history-gap/);
   assert.throws(() => projectNativeTurns(log({...input('跳號'), step_index: 8},reply('回覆')), true), /history-gap/);
   assert.throws(() => projectNativeTurns(log(...first, {type:'SYSTEM_MESSAGE'}, reply('歸屬不明')), true), /history-gap/);
+});
+
+test('an unlisted App archive rejects the managed App before its executables are read', () => {
+  const resources = path.join(fs.realpathSync(createTestDirectory()), 'resources');
+  fs.mkdirSync(resources);
+  assert.throws(() => managedDesktopIdentity(resources), /ENOENT/);
+  fs.writeFileSync(path.join(resources, 'app.asar'), 'unlisted archive');
+  // Neither executable exists here, so reading one would report ENOENT.
+  assert.throws(() => managedDesktopIdentity(resources), /companion-native-fingerprint-mismatch/);
+  assert.throws(() => nativeDesktopIdentity(resources), /ENOENT/);
 });
 
 test('a corrupt or newer native snapshot disables only companion operations', async () => {
@@ -210,26 +237,29 @@ test('native QA adapter submits once to a bound CID and restores the same unknow
   assert.equal(page.completed.length, 1);
   assert.equal(page.completed[0].turn.trigger, 'native');
   assert.ok(!JSON.stringify(page).includes('private'));
-  const operationId = randomUUID();
+  const refused = randomUUID();
   routeProject = otherProject;
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
+  assert.equal((await adapter.handle(refused, 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
   routeProject = projectId;
   routedWorkspace = 'file:///C:/isolated/other';
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
   assert.equal(sends.length, 0);
   routedWorkspace = workspace;
   cloud = true;
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).code, 'companion-native-scope-mismatch');
   cloud = false;
   nowIdle = false;
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-turn-unresolved');
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).code, 'companion-turn-unresolved');
   nowIdle = true;
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-native-receipt-identity-missing');
-  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:operationId})).value, undefined);
+  const unidentified = randomUUID();
+  assert.equal((await adapter.handle(unidentified, 'backend.v1.turns.submit', ask)).code, 'companion-native-receipt-identity-missing');
+  assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:unidentified})).value,
+    {operationId:unidentified, rejectedBeforeDispatch:true, code:'companion-native-receipt-identity-missing'});
   assert.equal(sends.length, 0);
   trajectoryId = randomUUID();
   selectedModel = 1418;
-  assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-native-model-unavailable');
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.turns.submit', ask)).code, 'companion-native-model-unavailable');
+  const operationId = randomUUID();
   assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:operationId})).value, undefined);
   assert.equal(sends.length, 0);
   selectedModel = 246;
@@ -330,12 +360,13 @@ test('a Desktop turn starting during sampling cannot publish an unfinished reply
     persona:{tone:'warm', revision:1, instructions:''},
   };
   assert.equal((await adapter.handle(operationId, 'backend.v1.turns.submit', ask)).code, 'companion-turn-unresolved');
-  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:operationId})).value, undefined);
+  assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:operationId})).value,
+    {operationId, rejectedBeforeDispatch:true, code:'companion-turn-unresolved'});
   busy = false;
   unavailableAt = metadataReads + 4;
   const interrupted = randomUUID();
   assert.equal((await adapter.handle(interrupted, 'backend.v1.turns.submit', ask)).code, 'companion-native-state-unavailable');
-  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:interrupted})).value, undefined);
+  assert.ok(isRejectedSubmission((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id:interrupted})).value));
   unavailableAt = -1;
   waiting = true;
   transcript = transcript.trimEnd();
@@ -345,12 +376,14 @@ test('a Desktop turn starting during sampling cannot publish an unfinished reply
   assert.equal(listed.value[0].nativeCid,binding.cid);
   assert.equal(listed.value[0].busy,true);
   assert.equal(fs.readFileSync(file,'utf8'),before);
-  assert.equal((await events()).code,'companion-native-history-gap');
+  const busyEvents = await events();
+  assert.deepEqual(busyEvents.value,complete);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
   assert.equal((await adapter.handle(randomUUID(),'backend.v1.conversations.get',{id:binding.id})).code,
     'companion-native-history-gap');
   const duringApproval = randomUUID();
   assert.equal((await adapter.handle(duringApproval,'backend.v1.turns.submit',ask)).code,'companion-turn-unresolved');
-  assert.equal((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:duringApproval})).value,undefined);
+  assert.ok(isRejectedSubmission((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:duringApproval})).value));
   assert.equal(sends, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), before);
   waiting = false;
@@ -410,7 +443,7 @@ test('native synchronization waits for a stable step count and retains the previ
     metadataReads = 0;
     const operationId = randomUUID();
     assert.equal((await adapter.handle(operationId,'backend.v1.turns.submit',ask)).code,'companion-native-history-unavailable');
-    assert.equal((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:operationId})).value,undefined);
+    assert.ok(isRejectedSubmission((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:operationId})).value));
     assert.equal(sends,0);
     assert.equal(fs.readFileSync(file,'utf8'),baseline);
   }
@@ -419,7 +452,7 @@ test('native synchronization waits for a stable step count and retains the previ
   assert.equal((await events()).code,'companion-native-history-gap');
   const op = randomUUID();
   assert.equal((await adapter.handle(op,'backend.v1.turns.submit',ask)).code,'companion-native-history-gap');
-  assert.equal((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:op})).value,undefined);
+  assert.ok(isRejectedSubmission((await adapter.handle(randomUUID(),'backend.v1.operations.get',{id:op})).value));
   assert.equal(sends,0);
   assert.equal(fs.readFileSync(file,'utf8'),baseline);
   count = 5;
@@ -553,7 +586,8 @@ test('a disconnected QA peer cannot dispatch after native preparation returns', 
     persona: {tone: 'warm', revision: 1, instructions: ''},
   }, controller.signal);
   assert.equal(response.code, 'companion-client-disconnected');
-  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value, undefined);
+  assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value,
+    {operationId:id, rejectedBeforeDispatch:true, code:'companion-client-disconnected'});
 });
 
 test('a native first turn creates and registers only the configured project, keeping its original receipt on restart', async t => {
@@ -590,6 +624,7 @@ test('a native first turn creates and registers only the configured project, kee
               nativeCid = payload.cascadeId;
               assert.equal(payload.projectEnvConfig.projectId, projectId);
               assert.equal(payload.requestedModel, 246);
+              if (calls.filter(name => name === 'StartCascade').length > 1) throw Error('rpc-connection-failed');
               const saved = JSON.parse(fs.readFileSync(file, 'utf8')).operations[operationId];
               assert.equal(saved.candidateNativeCid, nativeCid);
               assert.equal(saved.phase, 'intent');
@@ -602,6 +637,7 @@ test('a native first turn creates and registers only the configured project, kee
             }
             case 'GetConversationMetadata':
               assert.equal(payload.conversationId, nativeCid);
+              if (fault === 'create-cut') return {};
               return {metadata:{projectId:fault === 'wrong-project' || !projectMatches ? randomUUID() : projectId,
                 workspaceUris:[fault === 'wrong-workspace' ? 'file:///C:/other' : workspace]}, numSteps:steps, trajectoryId};
             case 'JetboxWriteSummary':
@@ -677,7 +713,7 @@ test('a native first turn creates and registers only the configured project, kee
         assert.equal(fs.readFileSync(file, 'utf8'), interrupted);
         assert.deepEqual(mutations(), dispatched);
       }
-      const recoveredReceipt = firstMessageNotDispatched ? {...response, phase:'finished', status:'failed'} : response;
+      const recoveredReceipt = firstMessageNotDispatched || fault === 'create-cut' ? {...response, phase:'finished', status:'failed'} : response;
       assert.deepEqual((await lookup()).value, recoveredReceipt);
       assert.deepEqual((await restarted.handle(operationId, 'backend.v1.turns.submit', ask)).value, recoveredReceipt);
       assert.equal((await restarted.handle(operationId, 'backend.v1.turns.submit', {...ask,text:'不同內容'})).code, 'request-id-conflict');
@@ -686,8 +722,17 @@ test('a native first turn creates and registers only the configured project, kee
       assert.ok(Array.isArray(list));
       assert.equal(list.length, registered ? 1 : 0);
       if (!registered) {
-        assert.equal((await restarted.handle(randomUUID(), 'backend.v1.turns.submit', ask)).code, 'companion-turn-unresolved');
-        assert.deepEqual(mutations(), dispatched);
+        // The abandoned creation is never repeated. Only a new user operation starts another chat.
+        const nextId = randomUUID();
+        const next = (await restarted.handle(nextId, 'backend.v1.turns.submit', ask)).value;
+        assert.ok(isReceipt(next));
+        assert.equal(next.operationId, nextId);
+        assert.notEqual(next.candidateNativeCid, response.candidateNativeCid);
+        assert.deepEqual(mutations(), [...dispatched, 'StartCascade']);
+        const reopened = new NativeCompanion(file, scope, source);
+        assert.deepEqual((await reopened.handle(randomUUID(), 'backend.v1.operations.get', {id:operationId})).value, recoveredReceipt);
+        assert.deepEqual((await reopened.handle(operationId, 'backend.v1.turns.submit', ask)).value, recoveredReceipt);
+        assert.deepEqual(mutations(), [...dispatched, 'StartCascade']);
       } else {
         const [conversation] = list;
         assert.ok(isConversation(conversation));
@@ -877,11 +922,11 @@ test('native memory context is scoped to the bound project and stays separate fr
   assert.equal(calls.length, 0);
   const adapter = new NativeCompanion(file, scope, source);
   returnedWorkspace = pathToFileURL(path.join(path.dirname(file),'different')).href;
-  assert.equal((await adapter.handle(id,'backend.v1.turns.submit',ask)).code,'companion-native-scope-mismatch');
+  assert.equal((await adapter.handle(randomUUID(),'backend.v1.turns.submit',ask)).code,'companion-native-scope-mismatch');
   assert.ok(!calls.some(row=>row.method === 'SendUserCascadeMessage'));
   returnedWorkspace = workspace;
   returnedTrajectory = undefined;
-  assert.equal((await adapter.handle(id,'backend.v1.turns.submit',ask)).code,'companion-memory-context-unavailable');
+  assert.equal((await adapter.handle(randomUUID(),'backend.v1.turns.submit',ask)).code,'companion-memory-context-unavailable');
   assert.ok(!calls.some(row=>row.method === 'SendUserCascadeMessage'));
   returnedTrajectory = trajectoryId;
   const submitted = (await adapter.handle(id,'backend.v1.turns.submit',ask)).value;

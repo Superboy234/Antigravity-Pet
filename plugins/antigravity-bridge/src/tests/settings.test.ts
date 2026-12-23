@@ -63,3 +63,33 @@ test('summary inspection returns only explicit CID membership, never summaries o
  try{const rpc=new LocalRpc('127.0.0.1:'+(server.address() as any).port);assert.equal(await rpc.summaryPresent(cid),true);assert.equal(await rpc.summaryPresent('00000000-0000-4000-8000-000000000004'),false);}
  finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
+
+test('a send never replaces an unreadable live selection with other stored settings',async()=>{
+ const projectId='00000000-0000-4000-8000-000000000010';
+ let failures=0,reads=0,selected:any={};
+ const rpc={configured:true,selectedPreferences:async()=>{reads++;if(failures-->0)throw Error('native-snapshot-unavailable');return selected;},call:async(method:string)=>
+  method==='GetUserSettings'?{userSettings:{lastSelectedCascadeModel:246}}:method==='ReadProject'?{project:{id:projectId}}:
+   {userStatus:{cascadeModelConfigData:{clientModelConfigs:[{modelOrAlias:{model:246}}]}}}} as Parameters<typeof cascadeConfig>[0];
+ failures=2;await assert.rejects(cascadeConfig(rpc,undefined,{strict:true}),/^Error: selected-preferences-unavailable$/);assert.equal(reads,2);
+ failures=2;await assert.rejects(companionCascadeConfig(rpc,projectId),/^Error: selected-preferences-unavailable$/);
+ failures=1;selected={model:1418};assert.equal((await cascadeConfig(rpc,undefined,{strict:true})).plannerConfig.planModel,1418);
+ failures=0;selected={};assert.equal((await cascadeConfig(rpc,undefined,{strict:true})).plannerConfig.planModel,246);
+ reads=0;failures=1;assert.equal((await cascadeConfig(rpc)).plannerConfig.planModel,246);assert.equal(reads,1);
+ assert.equal((await cascadeConfig({configured:true,call:rpc.call},undefined,{strict:true})).plannerConfig.planModel,246);
+});
+
+test('first-frame reader accepts any chunking and rejects bad, oversized or truncated frames',async t=>{
+ const cid='00000000-0000-4000-8000-000000000003';
+ const frame=(raw:Buffer,size=raw.length,flag=0)=>{const header=Buffer.alloc(5);header[0]=flag;header.writeUInt32BE(size,1);return Buffer.concat([header,raw]);};
+ const body=Buffer.from(JSON.stringify({updates:{[cid]:{summary:'測'.repeat(1400000)}}})),small=Buffer.from(JSON.stringify({updates:{[cid]:{}}}));
+ let send:(res:http.ServerResponse)=>void=()=>{};
+ const server=http.createServer((req,res)=>{req.resume();req.once('end',()=>{res.writeHead(200,{'content-type':'application/connect+json'});send(res);});});
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});
+ const rpc=new LocalRpc('127.0.0.1:'+(server.address() as any).port);
+ const pieces=(data:Buffer,step:number)=>async(res:http.ServerResponse)=>{for(let i=0;i<data.length;i+=step){res.write(data.subarray(i,i+step));await new Promise(resolve=>setTimeout(resolve,step===1?2:0));}};
+ send=pieces(frame(body),65536);assert.equal(await rpc.summaryPresent(cid),true);
+ send=pieces(frame(small),1);assert.equal(await rpc.summaryPresent(cid),true);
+ send=res=>res.write(Buffer.concat([frame(small),Buffer.from('ignored trailing bytes')]));assert.equal(await rpc.summaryPresent(cid),true);
+ for(const bad of [frame(small,8*1024*1024+1),frame(small,small.length,2)]){send=res=>res.write(bad);await assert.rejects(rpc.summaryPresent(cid),/native-snapshot-unavailable/);}
+ send=res=>res.end(frame(small).subarray(0,-1));await assert.rejects(rpc.summaryPresent(cid),/native-snapshot-unavailable/);
+});

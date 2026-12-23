@@ -26,7 +26,11 @@ export class CompanionHost {
   }) {
     try {
       const dir = path.join(data, 'companion');
+      let stopped = false;
       const stopOnConflict = () => {
+        // Saving the draft on dispose can find the same conflict again.
+        if (stopped) return;
+        stopped = true;
         this.dispose();
         this.core = undefined;
         options.report();
@@ -36,8 +40,13 @@ export class CompanionHost {
       const memory = new MemoryService(fileRepository(path.join(dir, 'memory.json'), initialMemory, isMemoryState, stopOnConflict),
         text => createHash('sha256').update(text).digest('hex'));
       this.core = new CompanionCore(store, memory, connectCompanion(request), Date.now, randomUUID, options.changed, options.reaction);
+      let skipped = 0;
       this.timer = setInterval(() => {
-        if (!this.enabled && !options.visible() && !this.core?.hasPendingOperation && !this.core?.hasPendingMemoryRule) return;
+        const active = options.visible() || this.core?.hasPendingOperation || this.core?.hasPendingMemoryRule;
+        if (!this.enabled && !active) return;
+        // A hidden or locked pet shows no replies and starts no turns, so it only needs a slow poll.
+        if (!active && !options.idle().visible && ++skipped < 8) return;
+        skipped = 0;
         void this.poll().catch(options.report);
       }, 2000).unref();
     } catch { options.report(); }
@@ -55,7 +64,7 @@ export class CompanionHost {
   }
   interact() { this.core?.interact(); }
   touch(part: string) { void this.core?.touch(part, () => this.context()).catch(this.options.report); }
-  closeView() { this.editing = false; this.interact(); }
+  closeView() { this.editing = false; this.interact(); this.core?.saveDraft(); }
   dispose() { clearInterval(this.timer); this.core?.dispose(); }
   async invoke(op: string, raw: unknown) {
     const core = this.core;

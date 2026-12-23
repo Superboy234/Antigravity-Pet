@@ -2,7 +2,42 @@ import fs from 'node:fs';import path from 'node:path';import os from 'node:os';i
 export const NAME='gemini-desktop-pet';
 export const DATA=process.env.GEMINI_PET_DATA||path.join(os.homedir(),'.gemini/antigravity/sidecar_data',NAME,'companion/data');
 export function read<T>(file:string,fallback:T):T{try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}catch{return fallback;}}
-export function atomic(file:string,value:unknown){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.'+randomUUID()+'.tmp';fs.writeFileSync(tmp,JSON.stringify(value,null,2),'utf8');fs.renameSync(tmp,file);}
+export class UnreadableData extends Error {name='unreadable-data';}
+const waitCell=new Int32Array(new SharedArrayBuffer(4));
+export function pause(ms:number){
+ // The waits are a few tens of milliseconds, so spin where the embedder forbids Atomics.wait.
+ try{Atomics.wait(waitCell,0,0,ms);}catch{const end=performance.now()+ms;while(performance.now()<end);}
+}
+function retryLocked<T>(delays:number[],run:()=>T):T{
+ for(let attempt=0;;attempt++){
+  try{return run();}
+  catch(error){
+   if(process.platform!=='win32'||attempt>=delays.length||!['EPERM','EBUSY','EACCES'].includes((error as NodeJS.ErrnoException).code??''))throw error;
+   pause(delays[attempt]);
+  }
+ }
+}
+export function replaceFile(source:string,destination:string){retryLocked([10,20,40],()=>fs.renameSync(source,destination));}
+/** Missing files return undefined; I/O failures and damaged content throw separately. */
+export function readStrict(file:string):unknown{
+ let text:string;
+ try{text=retryLocked([10,20,40,80,160],()=>fs.readFileSync(file,'utf8'));}
+ catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+ try{return JSON.parse(text.replace(/^\uFEFF/,''));}
+ catch{throw new UnreadableData('資料檔內容無法解析，檔案已保留');}
+}
+/** Always throws when the replacement did not happen: receipt durability depends on it. */
+export function atomicText(file:string,text:string,sync=false){
+ fs.mkdirSync(path.dirname(file),{recursive:true});
+ const tmp=file+'.'+randomUUID()+'.tmp';
+ try{
+  const fd=fs.openSync(tmp,'wx');
+  try{fs.writeFileSync(fd,text,'utf8');if(sync)fs.fsyncSync(fd);}
+  finally{fs.closeSync(fd);}
+  replaceFile(tmp,file);
+ }catch(error){try{fs.unlinkSync(tmp);}catch{}throw error;}
+}
+export function atomic(file:string,value:unknown,sync=false){atomicText(file,JSON.stringify(value,null,2),sync);}
 export function emit(value:object){atomic(path.join(DATA,'inbox',randomUUID()+'.json'),value);}
 export function inboxBatch(dir:string) {
  let entries:string[];

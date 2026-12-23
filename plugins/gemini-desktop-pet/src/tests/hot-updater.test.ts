@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,6 +42,12 @@ function makeBasePluginFiles(tag:string):Record<string,string>{
   'ui/style.css':`/* style ${tag} */`,
   'ui/antigravity-settings-pane.js':`// pane ${tag}`,
   'src/sample.ts':`export const tag=${JSON.stringify(tag)};`,
+  'pet/bridge-sdk/client.js':`// client ${tag}`,
+  'pet/bridge-sdk/session.js':'// session',
+  'pet/bridge-sdk/protocol.js':'// protocol',
+  'pet/bridge-sdk/address.js':'// address',
+  'pet/bridge-sdk/companion-contract.js':'// contract',
+  'assets/character.json':'{}',
  };
 }
 
@@ -81,7 +89,12 @@ test('computeBuildHash is deterministic and ignores protected directories/files'
  assert.equal(isManagedRelativePath('assets/app-icon.ico'),true);
  assert.equal(isManagedRelativePath('platform/win/dcomp-underlay.cs'),true);
  assert.equal(isManagedRelativePath('platform/win/dcomp-underlay.exe'),true);
- assert.equal(isManagedRelativePath('assets/preview.png'),false);
+ assert.equal(isManagedRelativePath('assets/preview.png'),true);
+ assert.equal(isManagedRelativePath('pet/bridge-sdk/client.js'),true);
+ assert.equal(isManagedRelativePath('assets/gemini-v3-clean/idle-atlas.png'),true);
+ assert.equal(isManagedRelativePath('assets/gemini-v3-clean/idle-contact.jpg'),false);
+ assert.equal(isManagedRelativePath('assets/gemini-v3-clean/source/idle-atlas.png'),false);
+ assert.equal(isManagedRelativePath('pet/__pycache__/core.pyc'),false);
 });
 
 test('checkUpdate validates required built files and reports exact changedFiles',()=>{
@@ -93,7 +106,7 @@ test('checkUpdate validates required built files and reports exact changedFiles'
  const bad=checkUpdate(installed,source);
  assert.equal(bad.ok,false);
  assert.ok(bad.error&&bad.error.includes('dist/main.js'));
- assert.equal(REQUIRED_SOURCE_FILES.length,7);
+ assert.ok(REQUIRED_SOURCE_FILES.every(file=>bad.error!.includes(file)||file==='plugin.json'));
 
  // Identical source reports no changes.
  writeTree(source,makeBasePluginFiles('v1'));
@@ -187,9 +200,266 @@ test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
   {operationId:'e',status:'pending',phase:'intent',code:'awaiting-receipt',at:5},
  ]),'utf8');
  assert.equal(countPendingReceipts(dataDir),2);
+ // Damaged content may hide a pending send.
+ fs.writeFileSync(path.join(dataDir,'chat-receipts.json'),'[{"status":"pen');
+ assert.equal(countPendingReceipts(dataDir),1);
 
  writeUpdaterPrefs(dataDir,{sourceDir:'  C:\\example\\source  '});
  assert.deepEqual(readUpdaterPrefs(dataDir),{sourceDir:'C:\\example\\source'});
+});
+
+const prevDir=(dataDir:string)=>path.join(dataDir,'hot-backups/prev');
+const readText=(root:string,rel:string)=>fs.readFileSync(path.join(root,rel),'utf8');
+
+test('a sync without changes keeps the only rollback backup',()=>{
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));writeTree(source,makeBasePluginFiles('v2'));
+ const v1=computeBuildHash(installed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ const again=syncFromSource(installed,source,dataDir);
+ assert.equal(again.ok,true);
+ assert.deepEqual(again.changedFiles,[]);
+ assert.equal(rollbackFromBackup(installed,dataDir).restoredHash,v1);
+});
+
+test('SDK, character and atlas changes are detected, synced and rolled back exactly',()=>{
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ const atlas='assets/gemini-v3-clean/idle-atlas.png',kept='assets/gemini-v3-clean/look-atlas.png';
+ writeTree(installed,{...makeBasePluginFiles('v1'),[atlas]:'atlas-v1',[kept]:'same','pet/__pycache__/core.pyc':'cache'});
+ writeTree(source,{...makeBasePluginFiles('v1'),[atlas]:'atlas-v2',[kept]:'same',
+  'pet/bridge-sdk/client.js':'// client v2','pet/bridge-sdk/extra.js':'// extra',
+  'assets/character.json':JSON.stringify({apiVersion:2,atlases:[{image:atlas}]})});
+ const changed=['assets/character.json',atlas,'pet/bridge-sdk/client.js','pet/bridge-sdk/extra.js'];
+ assert.deepEqual(checkUpdate(installed,source).changedFiles,changed);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ assert.equal(readText(installed,atlas),'atlas-v2');
+ assert.equal(readText(installed,'pet/bridge-sdk/client.js'),'// client v2');
+ const manifest=JSON.parse(fs.readFileSync(path.join(prevDir(dataDir),'manifest.json'),'utf8'));
+ // The previous build refuses a backup whose files list names a path it does not manage.
+ assert.ok(manifest.files.every((rel:string)=>/^(plugin|package)\.json$|^(dist|ui|src)\//.test(rel)));
+ const restored=rollbackFromBackup(installed,dataDir);
+ assert.equal(restored.ok,true);
+ assert.deepEqual(restored.changedFiles,changed);
+ assert.equal(readText(installed,atlas),'atlas-v1');
+ assert.equal(readText(installed,kept),'same');
+ assert.equal(fs.existsSync(path.join(prevDir(dataDir),'files',kept)),false);
+ assert.equal(readText(installed,'pet/bridge-sdk/client.js'),'// client v1');
+ assert.equal(fs.existsSync(path.join(installed,'pet/bridge-sdk/extra.js')),false);
+ assert.equal(readText(installed,'pet/__pycache__/core.pyc'),'cache');
+});
+
+test('a backup written by the previous build is accepted and never prunes the SDK',()=>{
+ const installed=createTestDirectory(),dataDir=createTestDirectory();
+ const files=['dist/main.js','plugin.json'];
+ writeTree(installed,{...makeBasePluginFiles('v2'),'dist/added.js':'// added'});
+ writeTree(path.join(prevDir(dataDir),'files'),{'dist/main.js':'// main v1','plugin.json':'{"version":"0.3.24"}'});
+ writeTree(prevDir(dataDir),{'manifest.json':JSON.stringify({version:'0.3.24',buildHash:'x',backedUpAt:1,files,hashes:{}})});
+ assert.equal(hasRollbackBackup(dataDir),true);
+ assert.equal(rollbackFromBackup(installed,dataDir).ok,true);
+ assert.equal(readText(installed,'dist/main.js'),'// main v1');
+ assert.equal(fs.existsSync(path.join(installed,'dist/added.js')),false);
+ assert.equal(readText(installed,'pet/bridge-sdk/client.js'),'// client v2');
+ assert.equal(readText(installed,'assets/character.json'),'{}');
+});
+
+/** The updater that installed copies up to 0.3.25 run; kept with the local QA evidence, so it can be absent. */
+const OLD_UPDATER=path.resolve(__dirname,'../../../../.work/qa/perf-polish-20261223/before/tree/plugins/gemini-desktop-pet/dist/hot-updater.js');
+const isLegacy=(rel:string)=>/^(plugin|package)\.json$|^(dist|ui|src)\//.test(rel);
+const snapshot=(root:string)=>Object.fromEntries((fs.readdirSync(root,{recursive:true,withFileTypes:true}) as fs.Dirent[])
+ .filter(entry=>entry.isFile()).map(entry=>path.relative(root,path.join(entry.parentPath,entry.name)).replace(/\\/g,'/')).sort()
+ .map(rel=>[rel,readText(root,rel)]));
+
+/** What an old updater does: back up and replace its own scope, and record no scope. */
+function oldSync(installed:string,source:string,dataDir:string){
+ const before=Object.fromEntries(Object.entries(snapshot(installed)).filter(([rel])=>isLegacy(rel)));
+ const hashes=Object.fromEntries(Object.entries(before).map(([rel,text])=>[rel,createHash('sha256').update(text).digest('hex')]));
+ writeTree(path.join(prevDir(dataDir),'files'),before);
+ writeTree(prevDir(dataDir),{'manifest.json':JSON.stringify({version:'0.3.25',buildHash:'x',backedUpAt:1,files:Object.keys(before),hashes})});
+ for(const rel of Object.keys(before))fs.unlinkSync(path.join(installed,rel));
+ writeTree(installed,Object.fromEntries(Object.entries(snapshot(source)).filter(([rel])=>isLegacy(rel))));
+}
+
+function oldInstall(){
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ const idle='assets/gemini-v3-clean/idle-atlas.png',look='assets/gemini-v3-clean/look-atlas.png';
+ writeTree(installed,{...makeBasePluginFiles('v1'),[idle]:'atlas-v1',[look]:'same','dist/dropped.js':'// v1 only','pet/bridge-sdk/dropped.js':'// v1 only',
+  'mcp_config.json':'{"keep":1}'});
+ writeTree(source,{...makeBasePluginFiles('v2'),'plugin.json':'{"version":"0.3.26"}',[idle]:'atlas-v2',[look]:'same','dist/added.js':'// v2 only','pet/bridge-sdk/added.js':'// v2 only'});
+ return {installed,source,dataDir,look,original:snapshot(installed)};
+}
+
+for(const real of [true,false])test(`leaving an old build takes two syncs and still rolls back to it (${real?'real':'simulated'} old updater)`,{
+ skip:real&&!fs.existsSync(OLD_UPDATER)&&'the old build is not on this machine',
+},()=>{
+ const {installed,source,dataDir,look,original}=oldInstall();
+ const old=real?require(OLD_UPDATER):undefined;
+ if(old)assert.equal(old.syncFromSource(installed,source,dataDir).ok,true);
+ else oldSync(installed,source,dataDir);
+ assert.equal(readText(installed,'pet/bridge-sdk/client.js'),'// client v1');
+ const pending=checkUpdate(installed,source).changedFiles;
+ assert.ok(pending.length>0&&!pending.some(isLegacy));
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ assert.equal(checkUpdate(installed,source).hasChanges,false);
+ const manifest=JSON.parse(readText(prevDir(dataDir),'manifest.json'));
+ assert.equal(manifest.version,'0.3.25');
+ assert.ok(manifest.files.every(isLegacy)&&!manifest.extraFiles.some(isLegacy));
+ assert.deepEqual(manifest.keptFiles,[look]);
+ assert.equal(hasRollbackBackup(dataDir),true);
+ if(old)assert.equal(old.hasRollbackBackup(dataDir),true);
+ const restored=rollbackFromBackup(installed,dataDir);
+ assert.equal(restored.ok,true,restored.error??'');
+ assert.equal(restored.restoredHash,manifest.buildHash);
+ assert.deepEqual(snapshot(installed),original);
+});
+
+test('a failed second sync restores the complete old build',t=>{
+ const {installed,source,dataDir,original}=oldInstall();
+ oldSync(installed,source,dataDir);
+ const copy=fs.copyFileSync;
+ t.mock.method(fs,'copyFileSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  if(String(from)===path.join(source,'pet/bridge-sdk/client.js'))throw Error('disk');
+  copy(from,to);
+ });
+ const failed=syncFromSource(installed,source,dataDir);
+ assert.equal(failed.ok,false);
+ assert.match(failed.error??'',/已還原舊版/);
+ assert.notEqual(failed.newHash,failed.previousHash);
+ assert.deepEqual(snapshot(installed),original);
+});
+
+test('the installed build is backed up when the old backup is damaged or the source moved on',()=>{
+ for(const change of ['damaged','missing','rebuilt']){
+  const {installed,source,dataDir}=oldInstall();
+  oldSync(installed,source,dataDir);
+  const file=path.join(prevDir(dataDir),'files/ui/style.css');
+  if(change==='damaged')fs.truncateSync(file);
+  else if(change==='missing')fs.unlinkSync(file);
+  else writeTree(source,{'dist/main.js':'// main v3'});
+  const before=snapshot(installed);
+  assert.equal(syncFromSource(installed,source,dataDir).ok,true,change);
+  assert.equal(JSON.parse(readText(prevDir(dataDir),'manifest.json')).version,'0.3.26',change);
+  assert.equal(rollbackFromBackup(installed,dataDir).ok,true,change);
+  assert.deepEqual(snapshot(installed),before,change);
+ }
+});
+
+test('a source whose character names an unavailable image is refused',()=>{
+ const installed=createTestDirectory(),source=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,{...makeBasePluginFiles('v2'),'assets/other/idle.png':'art','assets/character.json':'{"image":"assets/other/idle.png"}'});
+ assert.match(checkUpdate(installed,source).error??'',/assets\/other\/idle\.png/);
+ writeTree(installed,{'assets/other/idle.png':'art'});
+ assert.equal(checkUpdate(installed,source).ok,true);
+});
+
+test('every runtime file dist requires outside dist is managed',()=>{
+ const dist=path.join(__dirname,'..'),root=path.dirname(dist);
+ const outside=new Set<string>();
+ for(const name of fs.readdirSync(dist,{recursive:true}) as string[]){
+  if(!name.endsWith('.js')||name.startsWith('tests'))continue;
+  const file=path.join(dist,name);
+  for(const match of fs.readFileSync(file,'utf8').matchAll(/require\("(\.[^"]+)"\)/g)){
+   const target=path.relative(root,path.resolve(path.dirname(file),match[1]!)).replace(/\\/g,'/');
+   if(!target.startsWith(path.basename(dist)+'/'))outside.add(target.endsWith('.js')?target:target+'.js');
+  }
+ }
+ assert.ok(outside.has('pet/bridge-sdk/client.js'));
+ for(const rel of outside)assert.equal(isManagedRelativePath(rel),true,rel);
+});
+
+test('a damaged backup is refused before anything is changed',()=>{
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));writeTree(source,makeBasePluginFiles('v2'));
+ syncFromSource(installed,source,dataDir);
+ const v2=computeBuildHash(installed);
+ fs.truncateSync(path.join(prevDir(dataDir),'files/ui/style.css'));
+ const result=rollbackFromBackup(installed,dataDir);
+ assert.equal(result.ok,false);
+ assert.match(result.error??'',/ui\/style\.css/);
+ assert.equal(computeBuildHash(installed),v2);
+});
+
+test('a source that changes or disappears during the sync leaves the old version installed',t=>{
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));writeTree(source,makeBasePluginFiles('v2'));
+ const v1=computeBuildHash(installed);
+ const copy=fs.copyFileSync;
+ const mocked=t.mock.method(fs,'copyFileSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  copy(from,to);
+  if(String(from)===path.join(source,'dist/main.js'))fs.appendFileSync(to,' rebuilt');
+ });
+ const mixed=syncFromSource(installed,source,dataDir);
+ mocked.mock.restore();
+ assert.equal(mixed.ok,false);
+ assert.match(mixed.error??'',/已還原舊版/);
+ assert.equal(computeBuildHash(installed),v1);
+
+ const readFile=fs.readFileSync;
+ t.mock.method(fs,'readFileSync',(file:any,...rest:any[])=>{
+  if(String(file)===path.join(source,'dist/renderer.js'))throw Object.assign(Error('locked'),{code:'EBUSY'});
+  return (readFile as any)(file,...rest);
+ });
+ assert.equal(syncFromSource(installed,source,dataDir).ok,false);
+ assert.equal(checkUpdate(installed,source).ok,false);
+});
+
+test('a briefly locked file is retried even after a slow copy',t=>{
+ const plugin=createTestDirectory(),source=createTestDirectory(),data=createTestDirectory();
+ writeTree(plugin,makeBasePluginFiles('old'));writeTree(source,makeBasePluginFiles('new'));
+ const rename=fs.renameSync,copy=fs.copyFileSync;let failures=2,slow=true;
+ t.mock.method(fs,'copyFileSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  if(slow){slow=false;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2100);}
+  copy(from,to);
+ });
+ t.mock.method(fs,'renameSync',(from:fs.PathLike,to:fs.PathLike)=>{
+  if(String(to)===path.join(plugin,'ui/style.css')&&failures-->0)throw Object.assign(Error('locked'),{code:'EBUSY'});
+  rename(from,to);
+ });
+ const result=syncFromSource(plugin,source,data);
+ assert.equal(result.ok,true,result.error??'');assert.equal(slow,false);assert.ok(failures<=0);
+});
+
+test('network, device and relative source directories are refused',()=>{
+ const plugin=createTestDirectory();writeTree(plugin,makeBasePluginFiles('v1'));
+ for(const dir of ['\\\\server\\share','//server/share','\\\\?\\C:\\x','\\??\\C:\\x'])assert.match(checkUpdate(plugin,dir).error!,/網路或裝置/);
+ assert.match(checkUpdate(plugin,'plugins/x').error!,/絕對路徑/);
+});
+
+test('rollback skips an unchanged running helper and reports a locked file without stopping halfway',{
+ skip:process.platform!=='win32',timeout:90000,
+},async()=>{
+ const installed=createTestDirectory(),source=createTestDirectory(),dataDir=createTestDirectory();
+ const helper='platform/win/dcomp-underlay.exe';
+ for(const [root,tag] of [[installed,'v1'],[source,'v2']]){
+  writeTree(root,{...makeBasePluginFiles(tag),[helper]:''});
+  fs.copyFileSync(process.execPath,path.join(root,helper));
+ }
+ const v1=computeBuildHash(installed);
+ const running=spawn(path.join(installed,helper),['-e','setInterval(()=>{},1000)'],{windowsHide:true,stdio:'ignore'});
+ try{
+  await once(running,'spawn');
+  assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+  const restored=rollbackFromBackup(installed,dataDir);
+  assert.equal(restored.error,undefined);
+  assert.equal(restored.ok,true);
+  assert.equal(restored.restoredHash,v1);
+
+  // Now the helper itself differs and stays locked: everything else must still be restored.
+  assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+  const backup=path.join(prevDir(dataDir),'files',helper);
+  fs.writeFileSync(backup,'helper-v0');
+  const manifestFile=path.join(prevDir(dataDir),'manifest.json');
+  const manifest=JSON.parse(fs.readFileSync(manifestFile,'utf8'));
+  delete manifest.hashes[helper];
+  fs.writeFileSync(manifestFile,JSON.stringify(manifest));
+  const partial=rollbackFromBackup(installed,dataDir);
+  assert.equal(partial.ok,false);
+  assert.match(partial.error??'',/dcomp-underlay\.exe/);
+  assert.equal(readText(installed,'ui/style.css'),'/* style v1 */');
+  assert.match(readText(installed,'plugin.json'),/v1/);
+ }finally{
+  if(running.exitCode===null&&running.signalCode===null){running.kill();await once(running,'exit');}
+ }
 });
 
 test('host.js enforces pending receipt guard, supports hotRestart, and auto-rolls back crashing hotUpdate',{
@@ -204,7 +474,7 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
  fs.mkdirSync(distDir,{recursive:true});
 
  // Copy real compiled host.js, io.js, hot-updater.js into temp pluginDir.
- for(const file of ['host.js','io.js','hot-updater.js']){
+ for(const file of ['host.js','host-support.js','io.js','hot-updater.js']){
   fs.copyFileSync(path.join(__dirname,'..',file),path.join(distDir,file));
  }
 
@@ -242,7 +512,7 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
     fs.writeFileSync(lockPath,'1');
     (async()=>{
      const waitReady=async()=>{
-      for(let i=0;i<500;i++){
+      for(let i=0;i<600;i++){
        const s=await host.getState();
        if(s.running && s.uiState && s.uiState.tag==='GOOD')return s;
        await new Promise(r=>setTimeout(r,40));
@@ -301,10 +571,12 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
  });
  // Build sourceBad with crashing main.js and hostile sidecar/mcp templates.
  writeTree(sourceBad,{
+  ...makeBasePluginFiles('bad'),
   'plugin.json':JSON.stringify({id:'gemini-desktop-pet',version:'0.3.26'}),
   'package.json':JSON.stringify({name:'gemini-desktop-pet',version:'0.3.26'}),
   'dist/main.js':mockMainBad,
   'dist/host.js':fs.readFileSync(path.join(distDir,'host.js'),'utf8'),
+  'dist/host-support.js':fs.readFileSync(path.join(distDir,'host-support.js'),'utf8'),
   'dist/io.js':fs.readFileSync(path.join(distDir,'io.js'),'utf8'),
   'dist/hot-updater.js':fs.readFileSync(path.join(distDir,'hot-updater.js'),'utf8'),
   'dist/renderer.js':'// renderer v2',

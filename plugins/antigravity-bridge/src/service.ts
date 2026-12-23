@@ -23,14 +23,18 @@ export interface Platform {
 export class BridgeService {
  readonly events:EventHub;readonly contexts:ContextStore;private journal:OperationJournal;private nativeReady=false;private appHash:string|undefined;private verified=new Set<string>();private locks=new Set<string>();
  constructor(private data:string,private rpc:RpcClient=new LocalRpc(),private platform?:Platform,private validation=false,private fingerprint=installedFingerprint){this.events=new EventHub(data);this.contexts=new ContextStore(rpc,platform?.prepareImage?.bind(platform),platform?.prepareVideo?.bind(platform));this.journal=new OperationJournal(data);}
- private closed=false;private refreshing=false;
+ private closed=false;private refreshing=false;private probeRetries=0;private probeTimer:NodeJS.Timeout|undefined;
  async initialize(){this.appHash=await this.fingerprint();if(this.closed)return;this.platform?.setDesktopFingerprint?.(this.appHash);this.events.start();await this.refreshNative();}
  async refreshNative(){
+  this.contexts.prune();
   if(!this.rpc.configured||this.closed||this.refreshing)return;
-  this.refreshing=true;
+  this.refreshing=true;clearTimeout(this.probeTimer);
   try{const projects=await this.rpc.call('ListProjects',{},5000);if(this.closed)return;this.nativeReady=Array.isArray(projects.projectIds);this.events.setHealth('native-rpc',this.nativeReady,this.nativeReady?'read-contract-confirmed':'invalid-project-response');}
   catch{if(!this.closed){this.nativeReady=false;this.events.setHealth('native-rpc',false,'unavailable');}}
   finally{this.refreshing=false;}
+  if(this.closed)return;
+  if(this.nativeReady)this.probeRetries=0;
+  else if(this.probeRetries<3){this.probeTimer=setTimeout(()=>void this.refreshNative(),1000*2**this.probeRetries++);this.probeTimer.unref();}
  }
  private get desktopScopedProfile(){return desktopScopedProfileForFingerprint(this.appHash);}
  private get scopedDesktop(){return this.appHash===DESKTOP_230_HASH||!!this.desktopScopedProfile;}
@@ -39,9 +43,10 @@ export class BridgeService {
  capabilities():Capabilities{
   const profile=this.desktopScopedProfile,desktop230=this.appHash===DESKTOP_230_HASH,desktop229=this.appHash===DESKTOP_229_HASH;
   const appVersion=desktopVersionForFingerprint(this.appHash)??'unverified';
-  const proof=read<any>(path.join(this.data,profile?.proofFile??(desktop230?DESKTOP_230_PROOF:'validated-capabilities.json')),{});
-  const matching=(desktop229||this.scopedDesktop)&&proof?.appHash===this.appHash&&proof.appVersion===appVersion&&
-   proof.bridgeVersion===(this.scopedDesktop?BRIDGE_VERSION:'0.3.0')&&proof.apiVersion===1&&Array.isArray(proof.capabilities);
+  const proofFile=profile?.proofFile??(desktop230?DESKTOP_230_PROOF:desktop229?'validated-capabilities.json':undefined);
+  const proof=proofFile?read<any>(path.join(this.data,proofFile),{}):undefined;
+  const matching=!!proof&&proof.appHash===this.appHash&&proof.appVersion===appVersion&&
+   proof.bridgeVersion===(desktop229?'0.3.0':BRIDGE_VERSION)&&proof.apiVersion===1&&Array.isArray(proof.capabilities);
   this.verified=new Set(matching?(profile?desktop231VerifiedCapabilities(proof):
    desktop230?DESKTOP_230_CAPABILITIES.filter(name=>proof.capabilities.includes(name)):proof.capabilities):[]);
   const qaScope=process.env.AGY_BRIDGE_PIPE_SCOPE;
@@ -213,7 +218,8 @@ export class BridgeService {
    if(!this.platform)throw Error('navigation-unavailable');
    const allowHistory=cid!==undefined&&this.appHash===DESKTOP_229_HASH;
    const appVersion=desktopVersionForFingerprint(this.appHash);
-   const readProject=cid!==undefined&&this.nativeReady&&(allowHistory||appVersion==='2.34.0'||appVersion==='2.35.1')
+   const supportsProjectNavigation=appVersion==='2.34.0'||appVersion==='2.35.1'||appVersion==='2.35.2'||appVersion==='2.40.0';
+   const readProject=cid!==undefined&&this.nativeReady&&(allowHistory||supportsProjectNavigation)
     ?async()=>{try{const route=await conversationRoute(this.rpc,cid,1000);return route.invalidWorkspace?undefined:route.projectId;}catch{return undefined;}}
     :undefined;
    return result(r.id,'confirmed','navigation-confirmed',await this.platform.open(cid,readProject,allowHistory));
@@ -247,7 +253,7 @@ export class BridgeService {
    selectedProject=await localProject(this.rpc,projectId);
    workspaceUris=selectedProject.workspaceUris;
   }
-  const nativeConfig=await cascadeConfig(this.rpc,projectId);
+  const nativeConfig=await cascadeConfig(this.rpc,projectId,{strict:true});
   if(!Number.isInteger(nativeConfig?.plannerConfig.planModel))throw Error('selected-model-unavailable');
    const context=await this.contexts.prepare(owner,input.contextIds,this.fileExtensions(),this.legacyValidation?undefined:this.verified,{
     cid,projectId:projectId??OUTSIDE_PROJECT,workspaceUris,cascadeConfig:nativeConfig,
@@ -273,18 +279,22 @@ export class BridgeService {
    if(create){checkpoint('creating');createAttempted=true;const created=await startConversation(this.rpc,randomUUID(),nativeConfig.plannerConfig.planModel,projectId);if(!UUID.test(created.cascadeId??''))return result(id,'unknown','created-cid-unconfirmed');cid=created.cascadeId;checkpoint('created',cid);
     const route=await verifyCreatedRoute(this.rpc,created.cascadeId,created.projectEnvInfo?.workspaceUris,projectId,selectedProject?.workspaceUris);
     if(route.code)return result(id,'unknown',route.code,{cid});
-    await registerConversation(this.rpc,created.cascadeId,input.text,route.workspaceUris,projectId);
+    await registerConversation(this.rpc,created.cascadeId,input.text,route.workspaceUris,projectId,{annotationOptional:true});
    }
    if(this.closed)throw Error('bridge-stopping');
    checkpoint('sending',cid);messageAttempted=true;
    try{await this.rpc.call('SendUserCascadeMessage',{cascadeId:cid,cascadeConfig:nativeConfig,items:[...context.items,{text:input.text}],...(media.length?{media}:{})},40000);}catch{return result(id,'unknown','send-result-unknown',{cid});}
    return result(id,'confirmed','accepted-by-antigravity',{cid});
-  }catch(e){if(createAttempted)return cid?result(id,'unknown','created-send-unconfirmed',{cid}):result(id,'unknown','create-result-unknown');throw e;}
+  }catch(e){if(createAttempted)return cid?result(id,'unknown','created-send-unconfirmed',{cid}):result(id,'unknown','create-result-unknown');
+   // Neither StartCascade nor SendUserCascadeMessage was reached, so a timeout here leaves nothing in doubt.
+   if(!messageAttempted&&/timeout|result-unknown/.test((e as Error).message))return result(id,'failed','pre-send-unavailable');
+   throw e;
+  }
   finally{
    // An unconfirmed send may already reference these artifacts.
    if(!messageAttempted&&stagedUris.size)await Promise.allSettled([...stagedUris].map(async uri=>this.rpc.call('DeleteMediaArtifact',{uri},1500)));
    this.locks.delete(key);
   }
  }
- close(){this.closed=true;this.events.close();}
+ close(){this.closed=true;clearTimeout(this.probeTimer);this.events.close();}
 }

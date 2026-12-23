@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {initial,apply,reconcileActivity,markUnconfirmed,preferred,acknowledge,PetEvent} from '../core';
+import {initial,apply,expireStaleActivity,reconcileActivity,markUnconfirmed,preferred,acknowledge,PetEvent} from '../core';
 const a='00000000-0000-4000-8000-000000000001',b='00000000-0000-4000-8000-000000000002',c='00000000-0000-4000-8000-000000000003';
 const event=(cid:string,id:string,at:number,name:string,extra:Partial<PetEvent>={}):PetEvent=>({version:1,cid,id,at,event:name,source:'hook',...extra});
 
@@ -56,4 +56,20 @@ test('recovered nonterminal state does not claim live activity, and a late Stop 
  assert.equal(s.conversations[a].lifecycleAt,3000);
  assert.equal(s.conversations[a].state,'thinking');
  assert.deepEqual(s.notices.map(n=>[n.id,n.kind]),[['late-stop','done']]);
+});
+
+test('a turn whose Stop never arrived expires without a notice and the next hook revives it',()=>{
+ const hour=3600000,now=100*hour,s=initial();
+ const start=event(a,'start',now-hour-1,'PreInvocation');
+ apply(s,start);apply(s,event(b,'fresh',now-hour,'PreInvocation'));apply(s,event(c,'background',now-hour-1,'Stop',{fullyIdle:false}));
+ assert.equal(expireStaleActivity(s,now),true);
+ assert.deepEqual([a,b,c].map(id=>s.conversations[id].state),['unknown','thinking','working']);
+ assert.equal(s.notices.length,0);assert.equal(expireStaleActivity(s,now),false);
+ // A bridge snapshot replays the same hook; the old turn expires again.
+ assert.equal(reconcileActivity(s,start),true);assert.equal(s.conversations[a].state,'thinking');
+ assert.equal(expireStaleActivity(s,now),true);assert.equal(s.conversations[a].state,'unknown');
+ apply(s,event(a,'progress',now,'PostToolUse'));assert.equal(s.conversations[a].state,'thinking');
+ assert.equal(expireStaleActivity(s,now),false);
+ apply(s,event(b,'public',now,'PublicProgress',{source:'public-transcript',public:'text'}));
+ assert.equal(expireStaleActivity(s,now+hour),true);assert.equal(s.conversations[b].state,'thinking');assert.equal(s.conversations[c].state,'unknown');
 });

@@ -1,6 +1,16 @@
 import {contextBridge,ipcRenderer,webUtils} from 'electron';
 const allowed=new Set(['state','layout','proximity','dragging','drag-cancel','outside','visibility']);
-function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:unknown)=>void){
+// Sent before the first frame that uses them. A frame with an unknown revision was meant for another document.
+let shared:{revision:number;constants:object}|undefined;
+ipcRenderer.on('pet:constants',(_,value)=>{shared=value;});
+function complete(frame:unknown,revision?:number){
+ if(revision===undefined)return frame;
+ return shared?.revision===revision?{...shared.constants,...frame as object}:undefined;
+}
+/** The page may explain why nothing fits; a plain number stays silent. */
+type Capacity=number|{slots:number;code?:string};
+const room=(value:Capacity)=>typeof value==='number'?{slots:value,code:undefined}:value;
+function onFileTransfer(capacity:(source:'drop'|'paste')=>Capacity,report:(value:unknown)=>void){
  let busy=false,disposed=false;
  const inComposer=(event:Event)=>event.target instanceof Element&&!!event.target.closest('.mini-input');
  const receive=async(event:ClipboardEvent|DragEvent)=>{
@@ -10,10 +20,12 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:u
   const data=event instanceof ClipboardEvent?event.clipboardData:event.dataTransfer;
   const files=Array.from(data?.files??[]);
   if(!files.length)return;
+  // Office copies a picture of the selection next to its text. The text is what was meant.
+  if(source==='paste'&&data?.getData('text/plain').trim()&&!files.some(file=>webUtils.getPathForFile(file)))return;
   event.preventDefault();
   if(busy)return;
-  const slots=Math.max(0,Math.min(5,capacity(source)));
-  if(!slots)return;
+  const available=room(capacity(source)),slots=Math.max(0,Math.min(5,available.slots));
+  if(!slots){if(available.code)report({busy:false,items:[],code:available.code});return;}
   busy=true;
   report({busy:true});
   const items=[];
@@ -39,7 +51,9 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:u
  const dragOver=(event:DragEvent)=>{
   if(event.isTrusted&&inComposer(event)&&event.dataTransfer?.types.includes('Files')){
    event.preventDefault();
-   event.dataTransfer.dropEffect=capacity('drop')>0?'copy':'none';
+   // A refusal with a reason still accepts the drop, so that receive() can show it.
+   const {slots,code}=room(capacity('drop'));
+   event.dataTransfer.dropEffect=slots>0||code?'copy':'none';
   }
  };
  document.addEventListener('dragover',dragOver,true);
@@ -53,7 +67,8 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:u
  };
 }
 contextBridge.exposeInMainWorld('pet',{
- invoke:(operation:string,payload?:unknown)=>ipcRenderer.invoke('pet:invoke',operation,payload),
+ // Local paths may only come from a trusted drop or paste, handled above.
+ invoke:(operation:string,payload?:unknown)=>operation==='attach-transfer'?Promise.reject(Error('Unsupported operation')):ipcRenderer.invoke('pet:invoke',operation,payload),
  onFileTransfer,
- on:(name:string,callback:(value:unknown)=>void)=>{if(!allowed.has(name))throw Error('Unsupported event');const handler=(_:unknown,value:unknown)=>callback(value);ipcRenderer.on('pet:'+name,handler);return()=>ipcRenderer.removeListener('pet:'+name,handler);}
+ on:(name:string,callback:(value:unknown)=>void)=>{if(!allowed.has(name))throw Error('Unsupported event');const handler=(_:unknown,value:unknown,revision?:number)=>{const next=name==='state'?complete(value,revision):value;if(name!=='state'||next!==undefined)callback(next);};ipcRenderer.on('pet:'+name,handler);return()=>ipcRenderer.removeListener('pet:'+name,handler);}
 });

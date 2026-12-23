@@ -8,7 +8,10 @@ import {MiniView,type TransferState} from './mini-view';
 import type {FileTransferSource} from './bridge';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
+import type {TransferRoom} from './panel-logic';
 import type {Character} from './core';
+import {silhouetteRows,unmeasuredMask,type CharacterMask} from './character-render';
+import {animationsHidden,IdleActionTimer,useErrorBanner} from './renderer-lifecycle';
 import {overlayRow,scaleRect,type Rect} from './geometry';
 
 declare global {
@@ -16,7 +19,7 @@ declare global {
     pet:{
       invoke:(op:string,p?:any)=>Promise<any>;
       on:(name:string,cb:(p:any)=>void)=>()=>void;
-      onFileTransfer:(capacity:(source:FileTransferSource)=>number,report:(value:TransferState)=>void)=>()=>void;
+      onFileTransfer:(capacity:(source:FileTransferSource)=>TransferRoom,report:(value:TransferState)=>void)=>()=>void;
     };
   }
 }
@@ -62,6 +65,7 @@ const round2=(v:number)=>Math.round(v*100)/100;
 const PROXIMITY_ENTER_PX=40;
 const PROXIMITY_LEAVE_PX=56;
 const CONTROLS_COLLAPSE_MS=300;
+const REGION_RETRY_MS=1000;
 
 function distanceToRect(x:number,y:number,r:Rect):number{
   const dx=Math.max(r.x-x,0,x-(r.x+r.width));
@@ -96,16 +100,23 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   const [focused,setFocused]=useState(false);
   const [dragging,setDragging]=useState(false);
   const [tipKey,setTipKey]=useState('');
-  const [mask,setMask]=useState<{id:string;bounds:Rect|null;rows:Rect[]}>();
+  const [mask,setMask]=useState<CharacterMask&{id:string}>();
+  const [maskPass,setMaskPass]=useState(0);
+  const [particleKey,setParticleKey]=useState('');
+  const [dockClosing,setDockClosing]=useState(false);
 
   const stageRef=useRef<HTMLDivElement>(null);
   const leaveTimer=useRef<number|undefined>(undefined);
   const nearRef=useRef(false);
   const focusedRef=useRef(false);
   const wasMiniOpen=useRef(false);
+  const maskIncomplete=useRef(false);
+  const maskReported=useRef('');
   const lastRegions=useRef<GlassRegion[]>([]);
   const lastGlassRects=useRef<GlassRect[]|undefined>(undefined);
   const lastDragDockKey=useRef<string>('');
+  const syncRegionsRef=useRef<()=>void>(()=>{});
+  const regionRetry=useRef<number|undefined>(undefined);
 
   const d=data.layout;
   const p:Rect=d.pet;
@@ -134,7 +145,9 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   const showBubble=Boolean(data.companionEnabled&&data.companionBubble&&!hasActivity&&!notificationsOpen&&!dragging&&!menuOpen&&!data.miniOpen);
   const bubbleTop=Math.min(visiblePet.y,toolbar.y);
   const placeBubbleBelow=bubbleTop-Math.max(area.y,0)<100;
+  const bubbleBox=overlayRow(area,innerWidth,center,220);
   const errorBox=overlayRow(area,innerWidth,center,330);
+  const errorTop=Math.max(0,Math.min(toolbar.y+46,area.y+area.height-84,innerHeight-84));
 
   const cancelCollapse=useCallback(()=>{
     if(leaveTimer.current!==undefined){
@@ -185,13 +198,18 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
     const offProximity=api.on('proximity',handleProximity);
     const offDragging=api.on('dragging',setDragging);
     const offVisibility=api.on('visibility',(vis:boolean)=>{
-      if(!vis)reportGlassRects([]);
+      if(!vis){reportGlassRects([]);return;}
+      syncRegionsRef.current();
+      // Showing the pet also retries its failed atlases, whose frames the measured region might clip.
+      if(maskIncomplete.current){setMask(undefined);setMaskPass(n=>n+1);}
     });
     return ()=>{
       offProximity();
       offDragging();
       offVisibility();
       cancelCollapse();
+      clearTimeout(regionRetry.current);
+      regionRetry.current=undefined;
       reportGlassRects([]);
     };
   },[handleProximity,cancelCollapse,reportGlassRects]);
@@ -207,21 +225,27 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   useEffect(()=>{
     let canceled=false;
     const character:Character=data.character;
+    maskIncomplete.current=false;
     async function measure(){
-      const {bounds,rows}=await characterMask(character).catch(err=>{
+      const measured=await characterMask(character,data.action,()=>canceled).catch(err=>{
         if(!canceled)onError(err);
-        return {bounds:null,rows:[]};
+        return {...unmeasuredMask,complete:true};
       });
-      if(canceled)return;
-      await run('character-bounds',{id:character.id,bounds});
-      if(!canceled)setMask({id:character.id,bounds,rows});
+      if(canceled||!measured)return;
+      maskIncomplete.current=!measured.complete;
+      if(!measured.complete&&maskReported.current!==character.id){
+        maskReported.current=character.id;
+        onError(Error('角色圖集載入失敗'));
+      }
+      await run('character-bounds',{id:character.id,bounds:measured.bounds,complete:measured.complete});
+      if(!canceled)setMask({id:character.id,bounds:measured.bounds,rows:measured.rows});
     }
     void measure().catch(err=>{if(!canceled)onError(err);});
     return ()=>{canceled=true;};
-  },[data.character.id]);
+  },[data.character.id,maskPass]);
 
-  const silhouette=useMemo(()=>!compactBar&&mask?.id===data.character.id&&mask
-    ?mask.rows.map(row=>scaleRect(p,row)):[],[mask,compactBar,data.character.id,p.x,p.y,p.width,p.height]);
+  const silhouette=useMemo(()=>compactBar?[]
+    :silhouetteRows(mask,data.character.id).map(row=>scaleRect(p,row)),[mask,compactBar,data.character.id,p.x,p.y,p.width,p.height]);
 
   const dragDockKey=`${controlsOpen}:${toolbarSide??''}:${noticeCount>0||notificationsOpen}:${compactBar}`;
 
@@ -290,13 +314,15 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
     }
     if(!sameRegions(lastRegions.current,rects)){
       lastRegions.current=rects;
-      run('regions',rects).catch(e=>{
+      run('regions',rects).then(()=>{regionRetry.current=undefined;},e=>{
         lastRegions.current=[];
         onError(e);
+        if(regionRetry.current===undefined)regionRetry.current=window.setTimeout(()=>syncRegionsRef.current(),REGION_RETRY_MS);
       });
     }
     syncGlassRects();
   },[silhouette,onError,syncGlassRects]);
+  syncRegionsRef.current=syncRegions;
 
   useLayoutEffect(()=>{
     syncRegions();
@@ -314,17 +340,21 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   },[syncRegions,controlsOpen,compactBar,dragging,data.miniOpen,noticeCount,notificationsOpen,tipKey,
     toolbar.x,toolbar.y,toolbar.width,toolbar.height,toolbarSide,
     p.x,p.y,p.width,p.height,visiblePet.x,visiblePet.y,visiblePet.width,visiblePet.height,
-    showBubble,data.companionBubble,placeBubbleBelow,bubbleTop,error]);
+    showBubble,data.companionBubble,placeBubbleBelow,bubbleTop,bubbleBox.left,bubbleBox.width,
+    error,errorBox.left,errorBox.width,errorTop,particleKey,dockClosing]);
 
-  useEffect(()=>{
-    if(!data.state.settings.idleActions||data.state.settings.reducedMotion)return;
-    const timer=setInterval(()=>{
-      if(document.hidden||count||!data.state.settings.visible)return;
-      const ids=['wave','stretch','look'].filter(id=>data.character.actions[id]);
-      if(ids.length)run('action',{id:ids[Math.floor(Math.random()*ids.length)]}).catch(()=>{});
-    },Math.max(15,data.state.settings.idleFrequency??45)*1000);
-    return ()=>clearInterval(timer);
-  },[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible,data.character.actions]);
+  const [idleActions]=useState(()=>new IdleActionTimer(
+    id=>void run('action',{id}).catch(()=>{}),
+    ()=>document.hidden||matchMedia('(prefers-reduced-motion: reduce)').matches,
+  ));
+  useEffect(()=>idleActions.update({
+    enabled:Boolean(data.state.settings.idleActions)&&!reduced,
+    seconds:data.state.settings.idleFrequency,
+    active:count,
+    visible:Boolean(data.state.settings.visible),
+    character:data.character,
+  }));
+  useEffect(()=>()=>idleActions.stop(),[idleActions]);
 
   useEffect(()=>{
     if(dragging)cancelCollapse();
@@ -360,7 +390,7 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
       e.stopPropagation();
       run('menu-close').catch(onError);
     }}>
-    {!compactBar&&<PetView data={data} dragging={dragging} onError={onError}/>}
+    {!compactBar&&<PetView data={data} dragging={dragging} onError={onError} onParticlesChange={setParticleKey}/>}
     {!data.miniOpen&&<PetArcControls
       open={controlsOpen}
       compactBar={compactBar}
@@ -376,7 +406,9 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
       onError={onError}
       onFocusWithinChange={handleFocusWithin}
       onHoverChange={handleProximity}
-      onTipChange={setTipKey}/>}
+      onTipChange={setTipKey}
+      reduced={reduced}
+      onClosingChange={setDockClosing}/>}
     {showBubble&&<aside
       className="pet-caption codex-glass glass"
       role="status"
@@ -386,7 +418,7 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
       data-glass-id="pet-caption"
       data-glass-radius="18"
       style={{
-        ...overlayRow(area,innerWidth,center,220),
+        ...bubbleBox,
         ...(placeBubbleBelow?{top:toolbar.y+46}:{bottom:innerHeight-bubbleTop+5}),
       }}>
       {data.companionBubble}
@@ -399,7 +431,7 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
       data-glass-radius="16"
       className="error codex-glass glass"
       role="alert"
-      style={{...errorBox,top:Math.max(0,Math.min(toolbar.y+46,area.y+area.height-84,innerHeight-84))}}>
+      style={{...errorBox,top:errorTop}}>
       {error}
       <button type="button" aria-label="關閉提示" onClick={clear}><Icon name="close"/></button>
     </div>}
@@ -408,14 +440,16 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
 
 function App(){
   const [data,setData]=useState<any>();
-  const [error,setError]=useState('');
+  const {error,onError,clear}=useErrorBanner();
+  const [windowVisible,setWindowVisible]=useState<boolean>();
 
   useEffect(()=>{
     const off=api.on('state',setData);
     const layout=api.on('layout',v=>setData((d:any)=>d?{...d,layout:v}:d));
-    void run('snapshot').then(initial=>setData((current:any)=>current??initial)).catch(()=>setError('無法讀取桌寵狀態'));
-    return ()=>{off();layout();};
-  },[]);
+    void run('snapshot').then(initial=>setData((current:any)=>current??initial)).catch(()=>onError(Error('無法讀取桌寵狀態')));
+    const visibility=view==='card'?api.on('visibility',setWindowVisible):undefined;
+    return ()=>{off();layout();visibility?.();};
+  },[onError]);
 
   const font=data?.fonts?.font??data?.state?.settings?.font;
   const fontSize=data?.state?.settings?.fontSize;
@@ -435,9 +469,36 @@ function App(){
     if(fontSize)document.documentElement.style.setProperty('--size',fontSize+'px');
   },[loaded,font,fontSize]);
 
+  const reducedMotion=Boolean(data?.state?.settings?.reducedMotion);
+  useLayoutEffect(()=>{
+    document.documentElement.toggleAttribute('data-reduced-motion',reducedMotion);
+  },[reducedMotion]);
+
+  // The card window is never throttled, so its endless shimmer has to be paused by hand.
+  const pauseAnimations=view==='card'&&animationsHidden(windowVisible,data?.state?.settings?.visible);
+  useLayoutEffect(()=>{
+    document.documentElement.toggleAttribute('data-window-hidden',pauseAnimations);
+  },[pauseAnimations]);
+
+  // Opening the menu focuses its first item by script; only real key use may show the focus ring.
+  const cardMenuOpen=view==='card'&&Boolean(data?.menuOpen??data?.contextMenu);
+  useEffect(()=>{
+    if(!cardMenuOpen)return;
+    const root=document.documentElement;
+    const keyboard=(e:KeyboardEvent)=>{
+      if(['ArrowUp','ArrowDown','Home','End','Tab'].includes(e.key))root.toggleAttribute('data-keyboard',true);
+    };
+    const pointer=()=>root.removeAttribute('data-keyboard');
+    document.addEventListener('keydown',keyboard,true);
+    document.addEventListener('pointerdown',pointer,true);
+    return ()=>{
+      document.removeEventListener('keydown',keyboard,true);
+      document.removeEventListener('pointerdown',pointer,true);
+      pointer();
+    };
+  },[cardMenuOpen]);
+
   if(!data)return null;
-  const onError=(e:any)=>setError(e?.message??'操作失敗');
-  const clear=()=>setError('');
 
   return <>
     {view==='card'

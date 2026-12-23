@@ -19,7 +19,10 @@ export interface MemoryState {
   processed: string[];
   forgotten: string[];
   suppressed: string[];
+  suppressedAt?: Record<string, number>;
 }
+const RULE_ENTRIES = 16;
+const isDigest = (key: unknown) => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key);
 export const initialMemory = (): MemoryState => ({version: 1, cursor: 0, entries: [], processed: [], forgotten: [], suppressed: []});
 function isMemoryText(text: unknown): text is string {
   return isText(text, 240) && !!text.trim();
@@ -36,7 +39,8 @@ export function isMemoryState(v: unknown): v is MemoryState {
     (v.epoch === undefined || isId(v.epoch)) && isIndex(v.cursor) &&
     Array.isArray(v.entries) && v.entries.every(isMemory) && new Set(v.entries.map(m => m.id)).size === v.entries.length &&
     Array.isArray(v.processed) && v.processed.every(isId) && Array.isArray(v.forgotten) && v.forgotten.every(isId) &&
-    Array.isArray(v.suppressed) && v.suppressed.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key));
+    Array.isArray(v.suppressed) && v.suppressed.every(isDigest) &&
+    (v.suppressedAt === undefined || isRecord(v.suppressedAt) && Object.entries(v.suppressedAt).every(([key, at]) => isDigest(key) && isIndex(at)));
 }
 
 /** Retains explicit first-person preferences and requests to remember. */
@@ -61,14 +65,19 @@ const preferencePrefix = /^我(?:很|最)?(?:不喜歡|喜歡|偏好)\s*/u;
 export function restoreMemorySnapshot(current: MemoryState, backup: MemoryState, digest: (text: string) => string): MemoryState {
   const forgotten = new Set([...current.forgotten, ...backup.forgotten]);
   const suppressed = new Set([...current.suppressed, ...backup.suppressed]);
+  const suppressedAt = {...current.suppressedAt};
+  for (const [key, at] of Object.entries(backup.suppressedAt ?? {})) suppressedAt[key] = Math.max(at, suppressedAt[key] ?? 0);
   const entries = current.entries.filter(entry => !forgotten.has(entry.source.turnId));
   const ids = new Set(current.entries.map(entry => entry.id));
   const sources = new Set(current.entries.map(entry => entry.source.turnId));
   const texts = new Set(entries.map(entry => normalized(entry.text)));
+  // A relearned backup entry coexists with its suppression. Only a later or undated deletion in the current file blocks it.
+  const blocked = (key: string) => current.suppressed.includes(key) &&
+    (current.suppressedAt?.[key] ?? Infinity) > (backup.suppressedAt?.[key] ?? -1);
   for (const entry of backup.entries) {
     const source = entry.source.turnId;
     const text = normalized(entry.text);
-    if (ids.has(entry.id) || sources.has(source) || texts.has(text) || forgotten.has(source) || suppressed.has(digest(text))) continue;
+    if (ids.has(entry.id) || sources.has(source) || texts.has(text) || forgotten.has(source) || blocked(digest(text))) continue;
     entries.push(entry);
     ids.add(entry.id);
     sources.add(source);
@@ -76,6 +85,7 @@ export function restoreMemorySnapshot(current: MemoryState, backup: MemoryState,
   }
   return {...current, revision:Math.max(current.revision ?? 0, backup.revision ?? 0) + 1,
     entries: structuredClone(entries), forgotten: [...forgotten], suppressed: [...suppressed],
+    ...(Object.keys(suppressedAt).length ? {suppressedAt} : {}),
     processed: [...new Set([...current.processed, ...backup.processed])]};
 }
 
@@ -107,14 +117,17 @@ const localIndex: MemoryIndex = {
 };
 
 export class MemoryService {
-  constructor(private store: Repository<MemoryState>, private digest: (text: string) => string, private index = localIndex) {}
+  constructor(private store: Repository<MemoryState>, private digest: (text: string) => string, private index = localIndex,
+    private clock: () => number = Date.now) {}
   get state() { return this.store.get(); }
   assertCurrent() {
     this.store.assertCurrent();
   }
+  // The rule contract holds a bounded list, so the newest memories take precedence.
+  ruleEntries() { return this.state.entries.slice(-RULE_ENTRIES); }
   ruleSnapshot(): MemoryRuleSnapshot {
     this.assertCurrent();
-    const entries = this.state.ruleSync?.enabled === false ? [] : this.state.entries.map(({kind, text}) => ({kind, text}));
+    const entries = this.state.ruleSync?.enabled === false ? [] : this.ruleEntries().map(({kind, text}) => ({kind, text}));
     const snapshot = {revision:this.state.revision ?? 0, entries};
     if (!isMemoryRuleSnapshot(snapshot)) throw Error('companion-memory-rule-too-large');
     return snapshot;
@@ -154,6 +167,17 @@ export class MemoryService {
     }
     return [...recalled.values()];
   }
+  // Replayed turns predate the deletion. Only a later explicit request to remember overrides it.
+  private isSuppressed(state: MemoryState, {text, kind}: Pick<Memory, 'text' | 'kind'>, at: number) {
+    const key = this.digest(normalized(text));
+    const since = state.suppressedAt?.[key];
+    return state.suppressed.includes(key) && (kind !== 'user-statement' || since === undefined || at <= since);
+  }
+  private suppress(state: MemoryState, text: string) {
+    const key = this.digest(normalized(text));
+    if (!state.suppressed.includes(key)) state.suppressed.push(key);
+    state.suppressedAt = {...state.suppressedAt, [key]: this.clock()};
+  }
   consume(page: CompanionEventPage, enabled: boolean, resumeAfter?: number) {
     const prior = this.state;
     if (page.epoch === prior.epoch && page.cursor <= prior.cursor) return;
@@ -168,7 +192,7 @@ export class MemoryService {
       const learned = candidate(turn.text);
       if (!learned || !isMemoryText(learned.text) || next.forgotten.includes(turn.id) || next.entries.some(entry =>
         entry.id === turn.id || normalized(entry.text) === normalized(learned.text)) ||
-        next.suppressed.includes(this.digest(normalized(learned.text)))) continue;
+        this.isSuppressed(next, learned, turn.at)) continue;
       next.entries.push({...learned, id: turn.id, revision: 1, source: {conversationId, turnId: turn.id}});
     }
     next.processed = [...processed];
@@ -179,7 +203,7 @@ export class MemoryService {
     const next = structuredClone(this.state);
     const entry = next.entries.find(row => row.id === id);
     if (!entry || !isMemoryText(text)) throw Error('請輸入有效的記憶內容');
-    if (normalized(text) !== normalized(entry.text)) next.suppressed.push(this.digest(normalized(entry.text)));
+    if (normalized(text) !== normalized(entry.text)) this.suppress(next, entry.text);
     if (text.trim() !== entry.text && next.ruleSync?.enabled) next.ruleSync.revoking = true;
     entry.text = text.trim();
     entry.revision++;
@@ -196,7 +220,7 @@ export class MemoryService {
       next.forgotten.push(row.source.turnId);
       return false;
     });
-    next.suppressed.push(this.digest(text));
+    this.suppress(next, text);
     if (next.ruleSync?.enabled) next.ruleSync.revoking = true;
     next.revision = (next.revision ?? 0) + 1;
     this.store.put(next);

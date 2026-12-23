@@ -111,9 +111,15 @@ const receipt = object({
 });
 export const isReceipt = (value: unknown): value is Value<typeof receipt> =>
   receipt(value) && (value.status !== 'confirmed' || value.phase === 'finished');
+/** Proof from this Bridge process that a submit ended before anything was stored or dispatched. */
+export const isRejectedSubmission = object({
+  operationId: isId, rejectedBeforeDispatch: (value: unknown): value is true => value === true, code: text(100),
+}, true);
+export type RejectedSubmission = Value<typeof isRejectedSubmission>;
 export const isConversation = object({
   id: isId, containerId: isId, nativeCid: optional(isId),
   title: text(80), updatedAt: isIndex, pending: optional(isId), busy: optional(boolean),
+  unavailable: optional(boolean),
 });
 export const isTurn = object({
   id: isId, sequence: isIndex, at: isIndex, text: isText, reply: isText, trigger: isTrigger,

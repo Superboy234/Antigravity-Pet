@@ -36,6 +36,13 @@
   const MIN_SCALE_PCT = 50;
   const MAX_SCALE_PCT = 180;
   const SLIDER_THROTTLE_MS = 80;
+  const SLIDER_REPEAT_MS = 500;
+  const CLOSED_SCAN_MS = 150;
+  const SELECT_HOLD_MS = 30000;
+  const HOT_ACTION_TIMEOUT_MS = 60000;
+  // The host waits up to 60 s for the confirmation dialog in the pet window.
+  const SOURCE_DIR_TIMEOUT_MS = 65000;
+  const OFFLINE_AFTER_FAILURES = 2;
 
   const FONT_SANS = '"Google Sans", "Noto Sans TC", "Microsoft JhengHei UI", sans-serif';
   const FONT_CODE = '"Cascadia Code", "Noto Sans TC", "Microsoft JhengHei UI", monospace';
@@ -121,7 +128,12 @@
     boundSidebarClick: null,
     scanTimer: null,
     delayedScanTimer: null,
+    observerScanTimer: null,
     pollTimer: null,
+    pollInFlight: false,
+    unreachableCount: 0,
+    offline: false,
+    selectHoldUntil: 0,
     toastTimer: null,
     watchUntil: 0,
     reqSeq: 0,
@@ -161,7 +173,7 @@
         };
         window.__gp_last_hot_notice = Object.assign({}, state.hotNotice, { expiresAt: Date.now() + 15000 });
         delete window.__gp_pending_hot_action;
-      } else if (Date.now() - Number(pendingHot.at || 0) > 60000) {
+      } else if (Date.now() - Number(pendingHot.at || 0) > 90000) {
         delete window.__gp_pending_hot_action;
       }
     }
@@ -370,11 +382,11 @@
   }
 
   function isHostRunning() {
-    return Boolean(state.hostState && state.hostState.running && !state.hostState.restarting);
+    return Boolean(!state.offline && state.hostState && state.hostState.running && !state.hostState.restarting);
   }
 
   function isHostRestarting() {
-    return Boolean((state.hostState && state.hostState.restarting) || state.busyHotAction);
+    return Boolean((!state.offline && state.hostState && state.hostState.restarting) || state.busyHotAction);
   }
 
   // ---------- CDP Binding RPC ----------
@@ -396,14 +408,14 @@
       }
       const binding = window[BINDING_NAME];
       if (typeof binding !== 'function') {
-        resolve({ ok: false, error: '尚未連線至 Gemini 桌寵 CDP 橋接器' });
+        resolve({ ok: false, unreachable: true, error: '尚未連線至 Gemini 桌寵 CDP 橋接器' });
         return;
       }
       state.reqSeq += 1;
       const reqId = `gp-${Date.now()}-${state.reqSeq}`;
       const timer = setTimeout(() => {
         state.pendingReqs.delete(reqId);
-        resolve({ ok: false, error: '橋接請求逾時，請稍後再試' });
+        resolve({ ok: false, unreachable: true, error: '橋接請求逾時，請稍後再試' });
       }, timeoutMs);
       state.pendingReqs.set(reqId, { resolve, timer });
       try {
@@ -1367,7 +1379,7 @@
     const running = isHostRunning();
     if (dot) {
       dot.setAttribute('data-status', restarting ? 'restarting' : running ? 'running' : 'stopped');
-      dot.setAttribute('aria-label', restarting ? '背景熱重啟中' : running ? '運行中' : '未啟動');
+      dot.setAttribute('aria-label', restarting ? '背景熱重啟中' : running ? '運行中' : state.offline ? '離線' : '未啟動');
     }
     if (verEl) {
       const version = (state.hostState && state.hostState.version) || meta.version || '';
@@ -1392,14 +1404,40 @@
   }
 
   // ---------- Remote Actions ----------
+  function updateRefreshButton() {
+    const pane = document.getElementById(PANE_ID);
+    const btn = pane && pane.querySelector('[data-gp-act="refresh"]');
+    if (btn) btn.disabled = state.loading;
+  }
+
+  function trackReachability(res) {
+    if (!res || !res.unreachable) {
+      state.unreachableCount = 0;
+      const recovered = state.offline;
+      state.offline = false;
+      return recovered;
+    }
+    // A hot action restarts the host side on purpose, so missed replies meanwhile are expected.
+    if (state.busyHotAction) return false;
+    state.unreachableCount += 1;
+    if (state.offline || state.unreachableCount < OFFLINE_AFTER_FAILURES) return false;
+    state.offline = true;
+    return true;
+  }
+
   async function loadState({ silent = false } = {}) {
-    if (state.disposed) return;
+    if (state.disposed) return false;
     if (!silent) {
       state.loading = true;
+      updateRefreshButton();
     }
     const res = await callBridge('getState', {}, 8000);
-    state.loading = false;
-    if (state.disposed) return;
+    if (!silent) {
+      state.loading = false;
+      updateRefreshButton();
+    }
+    if (state.disposed) return false;
+    const reachabilityChanged = trackReachability(res);
     if (res && typeof res === 'object' && res.ok) {
       state.hostState = res;
       if (!state.sourceDirDirty && typeof res.sourceDir === 'string') {
@@ -1409,20 +1447,26 @@
       if (state.tabOpen && !isEditingSensitiveControl()) {
         renderPane();
       }
-    } else if (!silent) {
-      showToast((res && res.error) || '讀取狀態失敗', 'err', 3500);
-      if (state.tabOpen) renderPane();
+      return true;
     }
+    if (reachabilityChanged) updateNavStatusIndicator();
+    if (!silent) showToast((res && res.error) || '讀取狀態失敗', 'err', 3500);
+    if (state.tabOpen && (!silent || !isEditingSensitiveControl())) renderPane();
+    return false;
   }
 
   function isEditingSensitiveControl() {
     if (state.draggingField) return true;
+    if (Date.now() < state.selectHoldUntil) return true;
+    for (const slot of state.sliderThrottle.values()) {
+      if (slot.inFlight || slot.pendingPatch) return true;
+    }
     const active = document.activeElement;
     if (active && active.id === 'gp-source-dir-input') return true;
     return false;
   }
 
-  async function commitConfigure(patch, { silentToast = false, rerender = true } = {}) {
+  async function commitConfigure(patch, { silentToast = false, rerender = true, fromSlider = false } = {}) {
     const presetSpec = typeof patch.glassPreset === 'string' ? findGlassPresetById(patch.glassPreset) : null;
     if (state.hostState && typeof state.hostState === 'object') {
       if (presetSpec) {
@@ -1456,11 +1500,13 @@
     if (rerender && state.tabOpen && !state.draggingField) {
       renderPane();
     }
-    const res = await callBridge('configure', patch, 8000);
-    if (state.disposed) return res;
+    const slot = fromSlider ? null : sliderSlotForPatch(patch);
+    if (!fromSlider) for (const other of state.sliderThrottle.values()) other.sentKey = '';
+    const res = await (slot ? sendInSliderTurn(slot, patch) : callBridge('configure', patch, 8000));
+    if (state.disposed || !res) return res;
     if (res && res.ok) {
       if (!silentToast) showToast('已套用設定', 'ok', 1800);
-      if (rerender && !state.draggingField) {
+      if (rerender && !state.draggingField && !(slot && (slot.inFlight || slot.pendingPatch))) {
         void loadState({ silent: true });
       }
     } else {
@@ -1470,44 +1516,111 @@
     return res;
   }
 
-  function scheduleThrottledConfigure(key, patch, immediate = false) {
+  function sliderSlotForPatch(patch) {
+    if ('glassTransparency' in patch || 'glassPreset' in patch) return getSliderSlot('glass');
+    return 'size' in patch ? getSliderSlot('scale') : null;
+  }
+
+  // A preset, reset or stepper click replaces any unsent slider value, waits its turn in the slot and holds back later
+  // slider values until it settles. Of several waiting clicks only the last is sent; the skipped ones resolve to null.
+  async function sendInSliderTurn(slot, patch) {
+    if (slot.timer) clearTimeout(slot.timer);
+    slot.timer = null;
+    slot.pendingPatch = null;
+    slot.announce = false;
+    const previous = slot.inFlight;
+    const seq = ++slot.commitSeq;
+    const turn = (async () => {
+      if (previous) await previous;
+      return state.disposed || seq !== slot.commitSeq ? null : callBridge('configure', patch, 8000);
+    })();
+    slot.inFlight = turn;
+    const res = await turn;
+    if (slot.inFlight === turn) {
+      slot.inFlight = null;
+      pumpSliderSlot(slot);
+    }
+    return res;
+  }
+
+  async function sendSliderSlot(slot) {
+    if (slot.timer) clearTimeout(slot.timer);
+    slot.timer = null;
+    const patch = slot.pendingPatch;
+    slot.pendingPatch = null;
+    slot.urgent = false;
+    slot.sentKey = JSON.stringify(patch);
+    slot.ackedQuietly = false;
+    slot.lastSentAt = Date.now();
+    const turn = commitConfigure(patch, { silentToast: true, rerender: false, fromSlider: true });
+    slot.inFlight = turn;
+    const res = await turn;
+    if (state.disposed || slot.inFlight !== turn) return;
+    slot.inFlight = null;
+    if (!res || !res.ok) {
+      slot.sentKey = '';
+      if (!slot.pendingPatch) slot.announce = false;
+    } else if (!slot.pendingPatch) {
+      if (slot.announce) showToast('已套用設定', 'ok', 1800);
+      else slot.ackedQuietly = true;
+      slot.announce = false;
+    }
+    slot.ackedAt = Date.now();
+    pumpSliderSlot(slot);
+  }
+
+  // At most one configure per slider is outstanding: the host applies queued commands in no guaranteed order.
+  function pumpSliderSlot(slot) {
+    if (state.disposed || slot.inFlight || !slot.pendingPatch) return;
+    const elapsed = Date.now() - slot.lastSentAt;
+    if (slot.urgent || elapsed >= SLIDER_THROTTLE_MS) {
+      void sendSliderSlot(slot);
+    } else if (!slot.timer) {
+      slot.timer = setTimeout(() => {
+        slot.timer = null;
+        pumpSliderSlot(slot);
+      }, Math.max(16, SLIDER_THROTTLE_MS - elapsed));
+    }
+  }
+
+  function getSliderSlot(key) {
     let slot = state.sliderThrottle.get(key);
     if (!slot) {
-      slot = { lastSentAt: 0, timer: null, pendingPatch: null };
+      slot = {
+        lastSentAt: 0,
+        timer: null,
+        pendingPatch: null,
+        inFlight: null,
+        urgent: false,
+        sentKey: '',
+        announce: false,
+        ackedAt: 0,
+        ackedQuietly: false,
+        commitSeq: 0,
+      };
       state.sliderThrottle.set(key, slot);
     }
-    if (immediate) {
-      if (slot.timer) {
-        clearTimeout(slot.timer);
-        slot.timer = null;
-      }
-      const next = patch || slot.pendingPatch;
+    return slot;
+  }
+
+  function scheduleThrottledConfigure(key, patch, immediate = false) {
+    const slot = getSliderSlot(key);
+    // pointerup and change both report the released value; the window stays short because the pet can change it on its own.
+    const recentlySent = slot.inFlight || Date.now() - slot.ackedAt < SLIDER_REPEAT_MS;
+    if (recentlySent && JSON.stringify(patch) === slot.sentKey) {
       slot.pendingPatch = null;
-      if (next) {
-        slot.lastSentAt = Date.now();
-        void commitConfigure(next, { silentToast: false, rerender: false });
+      if (immediate && slot.inFlight) {
+        slot.announce = true;
+      } else if (immediate && slot.ackedQuietly) {
+        slot.ackedQuietly = false;
+        showToast('已套用設定', 'ok', 1800);
       }
       return;
     }
     slot.pendingPatch = patch;
-    const elapsed = Date.now() - slot.lastSentAt;
-    if (elapsed >= SLIDER_THROTTLE_MS && !slot.timer) {
-      const next = slot.pendingPatch;
-      slot.pendingPatch = null;
-      slot.lastSentAt = Date.now();
-      void commitConfigure(next, { silentToast: true, rerender: false });
-      return;
-    }
-    if (!slot.timer) {
-      slot.timer = setTimeout(() => {
-        slot.timer = null;
-        if (state.disposed || !slot.pendingPatch) return;
-        const next = slot.pendingPatch;
-        slot.pendingPatch = null;
-        slot.lastSentAt = Date.now();
-        void commitConfigure(next, { silentToast: true, rerender: false });
-      }, Math.max(16, SLIDER_THROTTLE_MS - elapsed));
-    }
+    slot.urgent = immediate;
+    slot.announce = immediate;
+    pumpSliderSlot(slot);
   }
 
   async function runPetCommand(op, payload, successMsg) {
@@ -1531,7 +1644,8 @@
     }
     state.savingSourceDir = true;
     renderPane();
-    const res = await callBridge('setSourceDir', { sourceDir: dir }, 8000);
+    showToast('請在桌寵的視窗確認來源目錄', 'info', 6000);
+    const res = await callBridge('setSourceDir', { sourceDir: dir }, SOURCE_DIR_TIMEOUT_MS);
     state.savingSourceDir = false;
     if (state.disposed) return;
     if (res && res.ok) {
@@ -1578,6 +1692,24 @@
     updateNavStatusIndicator();
     renderPane();
 
+    // The bridge only updates from the saved directory, so an unsaved draft is stored first.
+    if (action === 'hotUpdate' && dir && dir !== ((state.hostState && state.hostState.sourceDir) || '')) {
+      showToast('請在桌寵的視窗確認來源目錄', 'info', 6000);
+      const saved = await callBridge('setSourceDir', { sourceDir: dir }, SOURCE_DIR_TIMEOUT_MS);
+      if (state.disposed) return;
+      if (!saved || !saved.ok) {
+        state.busyHotAction = '';
+        state.hotNotice = { kind: 'err', title: '操作未完成', detail: (saved && saved.error) || '儲存來源目錄失敗' };
+        showToast(state.hotNotice.detail, 'err', 3800);
+        updateNavStatusIndicator();
+        renderPane();
+        return;
+      }
+      state.sourceDirDraft = saved.sourceDir || dir;
+      state.sourceDirDirty = false;
+      if (state.hostState) state.hostState.sourceDir = state.sourceDirDraft;
+    }
+
     try {
       window.__gp_pending_hot_action = {
         action,
@@ -1589,8 +1721,7 @@
       // Ignore marker failure
     }
 
-    const params = action === 'hotUpdate' ? { sourceDir: dir || undefined, force } : { force };
-    const res = await callBridge(action, params, 30000);
+    const res = await callBridge(action, { force }, HOT_ACTION_TIMEOUT_MS);
     if (state.disposed) return;
 
     state.busyHotAction = '';
@@ -1612,15 +1743,22 @@
       const isAutoRollback = action === 'hotUpdate' && Boolean(res.rolledBack);
       const title = isAutoRollback
         ? '更新啟動異常，已自動回退至上一版'
-        : action === 'hotUpdate'
-          ? '背景同步並熱更新完成'
-          : action === 'rollback'
-            ? '已回退至上一版並完成背景熱重啟'
-            : '背景熱重啟完成';
+        : res.noChanges
+          ? '已是最新版本，桌寵未重啟'
+          : action === 'hotUpdate'
+            ? '背景同步並熱更新完成'
+            : action === 'rollback'
+              ? '已回退至上一版並完成背景熱重啟'
+              : '背景熱重啟完成';
       state.hotNotice = {
         kind: isAutoRollback ? 'warn' : 'ok',
         title,
-        detail: formatActionDetail(res) || '桌寵與設定頁已在背景重新就緒',
+        detail: res.noChanges
+          ? '需要重啟時，請使用「背景熱重啟」'
+          : [
+              res.hostRestartRequired ? '部分更新要重新啟動 Antigravity 後才會生效' : '',
+              formatActionDetail(res) || '桌寵與設定頁已在背景重新就緒',
+            ].filter(Boolean).join(' · '),
       };
       try {
         window.__gp_last_hot_notice = Object.assign({}, state.hotNotice, { expiresAt: Date.now() + 15000 });
@@ -1679,6 +1817,35 @@
     );
   }
 
+  function captureFocus(pane) {
+    const active = document.activeElement;
+    if (!active || active === pane || !pane.contains(active)) return null;
+    if (active.id) {
+      const id = active.id;
+      const isText = active.type === 'text';
+      const start = isText ? active.selectionStart : null;
+      const end = isText ? active.selectionEnd : null;
+      return () => {
+        const next = document.getElementById(id);
+        if (!next) return;
+        next.focus({ preventScroll: true });
+        if (isText) next.setSelectionRange(start, end);
+      };
+    }
+    for (const attr of ['data-gp-act', 'data-gp-cmd', 'data-gp-glass-preset', 'data-gp-play-action']) {
+      const value = active.getAttribute(attr);
+      if (value === null) continue;
+      return () => {
+        for (const el of pane.querySelectorAll(`[${attr}]`)) {
+          if (el.getAttribute(attr) !== value) continue;
+          el.focus({ preventScroll: true });
+          return;
+        }
+      };
+    }
+    return null;
+  }
+
   function renderPane() {
     const pane = document.getElementById(PANE_ID);
     if (!pane || state.disposed) return;
@@ -1720,7 +1887,7 @@
     const avatarUri = getAvatarDataUri();
     const glassEngineCode = getGlassEngineCode();
     const glassEngineLabel = formatGlassEngineLabel(glassEngineCode);
-    const busyAnyHot = Boolean(state.busyHotAction);
+    const busyAnyHot = Boolean(state.busyHotAction) || state.offline;
     const controlsDisabled = busyAnyHot || !running;
 
     const statusKey = restarting ? 'restarting' : running ? 'running' : 'stopped';
@@ -1728,7 +1895,7 @@
       ? `<span class="gp-pill gp-pill-warn"><span class="gp-spinner"></span>背景熱重啟中…</span>`
       : running
         ? `<span class="gp-pill gp-pill-ok"><span class="gp-dot"></span>運行中 · PID ${escHtml(childPid ?? '—')}</span>`
-        : `<span class="gp-pill gp-pill-muted"><span class="gp-dot"></span>未啟動</span>`;
+        : `<span class="gp-pill gp-pill-muted"><span class="gp-dot"></span>${state.offline ? '離線' : '未啟動'}</span>`;
 
     const cr = state.checkResult;
     const installedHashDisplay = (cr && cr.ok && cr.installedHash) || buildHash;
@@ -1761,7 +1928,13 @@
         `<div class="gp-banner-actions"><button type="button" class="gp-btn gp-btn-sm" data-gp-act="dismiss-notice">關閉</button></div>` +
         `</div>`;
     }
-    if (!running && !restarting && state.hostState) {
+    if (state.offline && !restarting) {
+      topNoticeHtml +=
+        `<div class="gp-banner gp-banner-warn">` +
+        `<div><div class="gp-banner-title">桌寵背景服務已離線</div>` +
+        `<div class="gp-banner-desc">目前無法連線至桌寵背景服務，以下為最後一次讀取的狀態；恢復連線後會自動更新。</div></div>` +
+        `</div>`;
+    } else if (!running && !restarting && state.hostState) {
       topNoticeHtml +=
         `<div class="gp-banner gp-banner-warn">` +
         `<div><div class="gp-banner-title">桌寵目前未啟動</div>` +
@@ -1815,14 +1988,14 @@
         `</div>`;
     }
 
-    pane.innerHTML = `
+    const html = `
       <div class="gp-wrap">
         <div class="gp-page-head">
           <div class="gp-page-head-left">
             <h2 class="gp-page-title">Gemini 桌寵</h2>
             <div id="gp-toast-slot"></div>
           </div>
-          <button type="button" class="gp-btn" data-gp-act="refresh"${state.loading ? ' disabled' : ''}>刷新狀態</button>
+          <button type="button" class="gp-btn" data-gp-act="refresh">刷新狀態</button>
         </div>
 
         <!-- Hero Card (Codex Pets Settings Style + Star-Cat Avatar) -->
@@ -2257,6 +2430,15 @@
       </div>
     `;
 
+    // Cached on the element, not in state: a reopened dialog gets a new empty pane.
+    if (pane.__gpHtml !== html) {
+      const restoreFocus = captureFocus(pane);
+      pane.innerHTML = html;
+      pane.__gpHtml = html;
+      updateRefreshButton();
+      if (restoreFocus) restoreFocus();
+    }
+
     updateHeaderFeedback();
     pane.scrollTop = prevScroll;
     window.__gp_settings_scroll_top = pane.scrollTop;
@@ -2273,6 +2455,18 @@
       if (target && target.matches && target.matches('input[type="range"]')) {
         state.draggingField = target.id || 'range';
       }
+      holdForSelect(target);
+    });
+
+    // An open dropdown is detached by a re-render, and closing it without a choice fires no event, hence the time limit.
+    const holdForSelect = (target) => {
+      if (target && target.tagName === 'SELECT') state.selectHoldUntil = Date.now() + SELECT_HOLD_MS;
+    };
+    pane.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Tab' && ev.key !== 'Shift') holdForSelect(ev.target);
+    });
+    pane.addEventListener('focusout', () => {
+      state.selectHoldUntil = 0;
     });
 
     const endDragForSlider = (target) => {
@@ -2308,6 +2502,7 @@
     pane.addEventListener('input', (ev) => {
       const target = ev.target;
       if (!target) return;
+      pane.__gpHtml = null;
 
       if (target.id === 'gp-source-dir-input') {
         state.sourceDirDraft = target.value;
@@ -2381,6 +2576,8 @@
     pane.addEventListener('change', (ev) => {
       const target = ev.target;
       if (!target) return;
+      pane.__gpHtml = null;
+      state.selectHoldUntil = 0;
 
       if (target.matches && target.matches('input[type="range"]')) {
         endDragForSlider(target);
@@ -2459,7 +2656,9 @@
 
       switch (act) {
         case 'refresh':
-          void loadState({ silent: false }).then(() => showToast('狀態已刷新', 'ok', 1600));
+          void loadState({ silent: false }).then((ok) => {
+            if (ok) showToast('狀態已刷新', 'ok', 1600);
+          });
           break;
         case 'dismiss-notice':
           state.hotNotice = null;
@@ -2471,6 +2670,7 @@
         case 'reset-glass': {
           const slider = document.getElementById('gp-glass-slider');
           if (slider) {
+            pane.__gpHtml = null;
             slider.value = String(DEFAULT_GLASS_TRANSPARENCY);
             const pct =
               ((DEFAULT_GLASS_TRANSPARENCY - MIN_GLASS_TRANSPARENCY) /
@@ -2544,8 +2744,16 @@
       void loadState({ silent: true });
       if (!state.pollTimer) {
         state.pollTimer = setInterval(() => {
-          if (!state.disposed && state.tabOpen && document.visibilityState === 'visible') {
-            void loadState({ silent: true });
+          if (state.disposed || !state.tabOpen) return;
+          if (state.activeDlg && !state.activeDlg.isConnected) {
+            tryMountInSettingsModal();
+            if (!state.tabOpen) return;
+          }
+          if (document.visibilityState === 'visible' && !state.pollInFlight) {
+            state.pollInFlight = true;
+            void loadState({ silent: true }).finally(() => {
+              state.pollInFlight = false;
+            });
           }
         }, 5000);
       }
@@ -2731,9 +2939,17 @@
             }
             return;
           }
-          if (Date.now() < state.watchUntil || document.querySelector('[data-testid="settings-sidebar"]')) {
+          if (Date.now() < state.watchUntil) {
             scheduleScan(60);
+            return;
           }
+          // Separate from scanTimer so it never delays a click scan, and not re-armed so streaming cannot postpone it.
+          if (state.observerScanTimer) return;
+          state.observerScanTimer = setTimeout(() => {
+            state.observerScanTimer = null;
+            if (state.disposed || state.activeDlg) return;
+            if (document.querySelector('[data-testid="settings-sidebar"]')) tryMountInSettingsModal();
+          }, CLOSED_SCAN_MS);
         })
       : null;
 
@@ -2747,6 +2963,7 @@
     state.disposed = true;
     if (state.scanTimer) clearTimeout(state.scanTimer);
     if (state.delayedScanTimer) clearTimeout(state.delayedScanTimer);
+    if (state.observerScanTimer) clearTimeout(state.observerScanTimer);
     if (state.pollTimer) clearInterval(state.pollTimer);
     if (state.toastTimer) clearTimeout(state.toastTimer);
     for (const slot of state.sliderThrottle.values()) {

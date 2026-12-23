@@ -7,7 +7,8 @@ import {BridgeService} from '../service';
 import type {RpcClient} from '../context';
 import {BRIDGE_VERSION,DESKTOP_231_CAPABILITIES,DESKTOP_231_HASH,DESKTOP_231_PROOF,
  DESKTOP_2312_HASH,DESKTOP_2312_PROOF,DESKTOP_2321_HASH,DESKTOP_2321_PROOF,DESKTOP_2340_HASH,DESKTOP_2340_PROOF,
- DESKTOP_2340_ZH_CN_HASH,DESKTOP_2340_ZH_CN_PROOF,DESKTOP_2351_HASH,DESKTOP_2351_PROOF,desktopVersionForFingerprint} from '../version';
+ DESKTOP_2340_ZH_CN_HASH,DESKTOP_2340_ZH_CN_PROOF,DESKTOP_2351_HASH,DESKTOP_2351_PROOF,
+ DESKTOP_2352_HASH,DESKTOP_2400_HASH,desktopScopedProfileForFingerprint,desktopVersionForFingerprint} from '../version';
 import {createTestDirectory} from './scratch';
 
 for(const {appVersion,appHash,proofName} of [
@@ -52,8 +53,42 @@ for(const {appVersion,appHash,proofName} of [
  assert.equal(desktopVersionForFingerprint(appHash.slice(1)+'0'),undefined);
 });
 
+test('navigation on newer builds resolves the destination project and falls back for incomplete metadata',async()=>{
+ for(const appHash of [DESKTOP_2352_HASH,DESKTOP_2400_HASH,'f'.repeat(64)]){
+  const cid=randomUUID(),projectId=randomUUID();
+  let valid=true,lookups=0;
+  const rpc:RpcClient={configured:true,async call(method,params){
+   if(method==='ListProjects')return {projectIds:[projectId]} as any;
+   assert.equal(method,'GetConversationMetadata');
+   assert.deepEqual(params,{conversationId:cid});
+   lookups++;
+   return {metadata:valid?{projectId}:{projectId:'invalid'}} as any;
+  }};
+  const platform={available:()=>true,foreground:async()=>{},observe:async()=>({}),
+   async open(target?:string,readProject?:()=>Promise<string|undefined>,history?:boolean){
+    assert.equal(target,cid);
+    assert.equal(history,false);
+    assert.equal(await readProject?.(),valid&&appHash!=='f'.repeat(64)?projectId:undefined);
+    return {observedAt:Date.now()};
+   }};
+  const service=new BridgeService(createTestDirectory(),rpc,platform,false,async()=>appHash);
+  try{
+   await service.initialize();
+   for(valid of [true,false]){
+    const response=await service.handle({apiVersion:1,id:randomUUID(),op:'navigation.open',params:{cid}},'fixture');
+    assert.equal(response.status,'confirmed');
+   }
+   assert.equal(lookups,appHash==='f'.repeat(64)?0:2);
+   assert.equal(service.capabilities().capabilities['chat.send'].state,'unavailable');
+  }finally{service.close();}
+ }
+});
+
 test('validation mode keeps a new or missing Desktop fingerprint outside the legacy capability gates',async()=>{
- for(const appHash of [DESKTOP_2340_HASH, DESKTOP_2340_ZH_CN_HASH, 'c'.repeat(64), undefined]){
+ for(const [appHash,expectedVersion] of [
+  [DESKTOP_2340_HASH,'2.34.0'],[DESKTOP_2340_ZH_CN_HASH,'2.34.0'],
+  [DESKTOP_2352_HASH,'2.35.2'],[DESKTOP_2400_HASH,'2.40.0'],['c'.repeat(64),'unverified'],[undefined,'unverified']
+ ] as const){
   const data=createTestDirectory();
   fs.writeFileSync(path.join(data,DESKTOP_2321_PROOF),JSON.stringify({apiVersion:1,bridgeVersion:BRIDGE_VERSION,
    appVersion:'2.32.1',appHash:DESKTOP_2321_HASH,capabilities:DESKTOP_231_CAPABILITIES}));
@@ -67,9 +102,11 @@ test('validation mode keeps a new or missing Desktop fingerprint outside the leg
   try{
    await service.initialize();
    const {appVersion,capabilities}=service.capabilities();
-   assert.equal(appVersion,appHash===DESKTOP_2340_HASH||appHash===DESKTOP_2340_ZH_CN_HASH?'2.34.0':'unverified');
+   assert.equal(appVersion,expectedVersion);
+   if(expectedVersion!=='2.34.0')assert.equal(desktopScopedProfileForFingerprint(appHash),undefined);
+   assert.equal(capabilities['projects.list'].state,'available');
    assert.equal(capabilities.events.state,'available');
-   for(const name of ['chat.send','chat.createOutside','activity.read','question.answer','context.file','context.folder'] as const)
+   for(const name of ['chat.send','chat.createOutside','activity.read','question.answer','permission.answer','context.file','context.folder'] as const)
     assert.notEqual(capabilities[name].state,'available',name);
    for(const [op,params,expected] of [
     ['chat.create',{text:'fixture'},'background-create-unverified'],

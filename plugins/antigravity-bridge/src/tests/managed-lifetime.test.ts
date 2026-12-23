@@ -45,6 +45,7 @@ test('Windows managed replacement binds only after the orphan releases its pipe'
  const data = createTestDirectory('managed-');
  const scope = randomUUID();
  const managers:ChildProcess[] = [];
+ const bridgePids: number[] = [];
  const clients:BridgeClient[] = [];
  const endpoints:http.Server[] = [];
  const runtimeFile = path.join(data,'runtime.json');
@@ -82,6 +83,7 @@ test('Windows managed replacement binds only after the orphan releases its pipe'
   let pid = 0;
   const failures:string[] = [];
   manager.on('message',(message:{pid:number; failed?:string}) => {
+   bridgePids.push(message.pid);
    if (message.failed) failures.push(message.pid + ' exit ' + message.failed);
    else pid = message.pid;
   });
@@ -137,5 +139,12 @@ test('Windows managed replacement binds only after the orphan releases its pipe'
   for (const client of clients) client.close();
   for (const manager of managers) if (manager.exitCode === null && manager.signalCode === null) manager.kill();
   await Promise.all(endpoints.map(endpoint => new Promise<void>(resolve => endpoint.close(() => resolve()))));
+  await waitUntil(() => bridgePids.every(pid => {
+   try { process.kill(pid, 0); return false; }
+   catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    return true;
+   }
+  }), 'managed Bridge still running after its manager exited');
  }
 });

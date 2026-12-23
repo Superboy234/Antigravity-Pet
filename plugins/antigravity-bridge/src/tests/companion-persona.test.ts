@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import {workspaceMemoryRule, workspacePersona} from '../companion-persona';
 import {NativeCompanion} from '../companion-native';
-import {isDescription, isWrittenPersona, type MemoryRuleSnapshot} from '../companion-contract';
+import {isDescription, isRejectedSubmission, isWrittenPersona, type MemoryRuleSnapshot} from '../companion-contract';
 import type {RpcClient} from '../context';
 import {createTestDirectory} from './scratch';
 
@@ -123,6 +123,54 @@ test('project persona is versioned, leaves existing workspace rules intact, and 
   assert.throws(() => workspacePersona(rpc, projectId, uri, workspace, state), /scope-mismatch/);
 });
 
+test('a deleted managed rule can be written again without replacing a file created meanwhile', async t => {
+  const qa = fs.realpathSync(createTestDirectory());
+  const workspace = path.join(qa, 'workspace');
+  fs.mkdirSync(workspace);
+  const uri = pathToFileURL(workspace).href, projectId = randomUUID();
+  const rpc = projectRpc(projectId, () => uri, {id:randomUUID(), folderUri:pathToFileURL(qa).href});
+  const rules = path.join(workspace, '.agents/rules');
+  const cases = [
+    {file:path.join(rules, 'gemini-pet-companion.md'), kind:'persona', state:path.join(qa, 'persona.json'),
+      open:() => workspacePersona(rpc, projectId, uri, qa, path.join(qa, 'persona.json')),
+      value:(revision: number) => ({revision, tone:'quiet' as const, instructions:'先聽我說。'})},
+    {file:path.join(rules, 'gemini-pet-memory.md'), kind:'memory-rule', state:path.join(qa, 'memory.json'),
+      open:() => workspaceMemoryRule(rpc, projectId, uri, qa, path.join(qa, 'memory.json')),
+      value:(revision: number) => ({revision, entries:[]})},
+  ];
+  for (const {file, kind, state, open, value} of cases) {
+    const apply = (revision: number) => open().apply(value(revision) as never);
+    await apply(2);
+    fs.rmSync(path.join(workspace, '.agents'), {recursive:true});
+    await assert.rejects(apply(1), new RegExp(`companion-${kind}-version-conflict`));
+    assert.equal(fs.existsSync(file), false);
+    assert.ok(isWrittenPersona(await apply(2)));
+    assert.ok(open().isRevisionWritten(2));
+    fs.unlinkSync(file);
+    assert.ok(isWrittenPersona(await apply(3)));
+    assert.ok(open().isRevisionWritten(3));
+
+    fs.unlinkSync(file);
+    const rename = fs.renameSync, link = fs.linkSync;
+    const beforeCheck = t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+      rename(source, target);
+      if (target === state) fs.writeFileSync(file, 'user rule');
+    });
+    try {await assert.rejects(apply(3), /file-conflict/);} finally {beforeCheck.mock.restore();}
+    assert.equal(fs.readFileSync(file, 'utf8'), 'user rule');
+    await assert.rejects(apply(4), /file-conflict/);
+    fs.unlinkSync(file);
+    const afterCheck = t.mock.method(fs, 'linkSync', (source: fs.PathLike, target: fs.PathLike) => {
+      fs.writeFileSync(target, 'late user rule');
+      link(source, target);
+    });
+    try {await assert.rejects(apply(3), /EEXIST/);} finally {afterCheck.mock.restore();}
+    assert.equal(fs.readFileSync(file, 'utf8'), 'late user rule');
+    fs.unlinkSync(file);
+    assert.ok(isWrittenPersona(await apply(3)));
+  }
+});
+
 test('persona writes and status require a complete inventory without another project mounting the rule directory', async () => {
   const qa = fs.realpathSync(createTestDirectory());
   const workspace = path.join(qa, 'companion');
@@ -219,7 +267,7 @@ test('native persona requires an idle bound project and a matching written versi
   desktopStartsDuringRuleCheck = true;
   const interrupted = randomUUID();
   assert.equal((await submit(interrupted)).code, 'companion-turn-unresolved');
-  assert.equal((await native.handle(randomUUID(), 'backend.v1.operations.get', {id:interrupted})).value, undefined);
+  assert.ok(isRejectedSubmission((await native.handle(randomUUID(), 'backend.v1.operations.get', {id:interrupted})).value));
   assert.equal(sent, false);
   desktopStartsDuringRuleCheck = false;
   idle = true;
@@ -313,7 +361,7 @@ test('isolated memory rule recovers a revision interrupted before replacement an
   const changed = randomUUID();
   assert.equal((await submit(changed,2)).code, 'companion-memory-rule-not-written');
   assert.equal(dispatches,0);
-  for (const id of [stale,changed]) assert.equal((await native.handle(randomUUID(),'backend.v1.operations.get',{id})).value,undefined);
+  for (const id of [stale,changed]) assert.ok(isRejectedSubmission((await native.handle(randomUUID(),'backend.v1.operations.get',{id})).value));
   tamper = false;
   fs.writeFileSync(managed,current);
   other.folderUri = uri;

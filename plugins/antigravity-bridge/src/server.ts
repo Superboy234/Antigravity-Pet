@@ -1,5 +1,5 @@
 import {BRIDGE_VERSION} from './version';
-import net from 'node:net';import fs from 'node:fs';import path from 'node:path';import {randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';import {setTimeout as delay} from 'node:timers/promises';import {pipeAddress,bridgeData} from './address';import {atomic,privateDirectory,diagnostic,pruneDiagnostics} from './storage';import {BridgeService} from './service';import {WindowsPlatform} from './platform';import {LocalRpc} from './rpc';import {API_VERSION,MAX_FRAME_BYTES,UUID,isRequest,result} from './protocol';
+import net from 'node:net';import fs from 'node:fs';import path from 'node:path';import {randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';import {setTimeout as delay} from 'node:timers/promises';import {pipeAddress,bridgeData} from './address';import {atomic,privateDirectory,diagnostic,pruneDiagnostics,pruneTemporary} from './storage';import {BridgeService} from './service';import {WindowsPlatform} from './platform';import {LocalRpc} from './rpc';import {API_VERSION,MAX_FRAME_BYTES,UUID,isRequest,result} from './protocol';
 import {isCompanionOperation} from './companion-contract';
 import {CompanionRouter,describe,mockFile} from './companion-backend';
 import {nativeCompanionForManaged,nativeCompanionForQa} from './companion-native';
@@ -102,6 +102,16 @@ export class BridgeServer {
   })();
  }
 }
+const startupCodes=new Set(['startup-acl-tool','startup-pipe-in-use','startup-data-unwritable','startup-initialize-failed']);
+// Only fixed codes leave this function: raw messages can contain the data path.
+export function startupFailureCode(error:unknown){
+ const {message,code,syscall,status}=(error??{}) as {message?:string;code?:string;syscall?:string;status?:unknown};
+ if(message&&startupCodes.has(message))return message;
+ if(message==='current-user-sid-unavailable'||typeof status==='number'||syscall?.startsWith('spawnSync'))return 'startup-acl-tool';
+ if(code==='EADDRINUSE')return 'startup-pipe-in-use';
+ if(syscall!=='listen'&&['EACCES','EPERM','ENOSPC','EROFS'].includes(code??''))return 'startup-data-unwritable';
+ return 'startup-failed';
+}
 function parentGone(pid:number){try{process.kill(pid,0);return false;}catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}}
 async function main(){
  const managed=!!process.env.ANTIGRAVITY_LS_ADDRESS,managerPid=managed&&process.platform==='win32'?process.ppid:undefined;
@@ -129,20 +139,20 @@ async function main(){
  const recordStop=(code:number)=>atomic(runtimeFile,{pid:null,version:BRIDGE_VERSION,stopped:Date.now(),exitCode:code});
  const stop=async(reason?:string)=>{
   if(stopping)return;stopping=true;
-  clearInterval(parentTimer);clearInterval(timer);clearInterval(healthTimer);clearInterval(retentionTimer);
+  clearInterval(parentTimer);clearInterval(timer);clearInterval(healthTimer);clearInterval(retentionTimer);platform.dispose();
   try{
    // Commit the old owner's status before releasing the pipe to a new owner.
    await server.close(()=>{recordStop(0);if(reason)diagnostic(data,'bridge',reason);});
    process.exit(0);
   }catch{process.exit(1);}
  };
- process.once('exit',code=>{if(!stopping)recordStop(code);});
+ process.once('exit',code=>{platform.dispose();if(!stopping)recordStop(code);});
  process.once('uncaughtException',error=>{diagnostic(data,'bridge','uncaught-'+error.name.toLowerCase());process.exit(2);});
  process.once('unhandledRejection',()=>{diagnostic(data,'bridge','unhandled-rejection');process.exit(2);});
  process.once('SIGINT',()=>void stop());process.once('SIGTERM',()=>void stop());
  // RPC can fail transiently. Only a missing launch parent retires this child.
  if(managerPid){parentTimer=setInterval(()=>{if(parentGone(managerPid))void stop('managed-parent-exited');},2000);parentTimer.unref();}
- await service.initialize();if(stopping)return;
+ await service.initialize().catch(()=>{throw Error('startup-initialize-failed');});if(stopping)return;
  let observing=false;
  timer=setInterval(async()=>{
   if(observing||!platform.available())return;
@@ -158,7 +168,12 @@ async function main(){
   }finally{observing=false;}
  },2500);
  timer.unref();diagnostic(data,'bridge','ready');
- pruneDiagnostics(data);retentionTimer=setInterval(()=>pruneDiagnostics(data),3600000);retentionTimer.unref();
+ pruneTemporary([data,path.join(data,'inbox')]);pruneDiagnostics(data);retentionTimer=setInterval(()=>pruneDiagnostics(data),3600000);retentionTimer.unref();
  healthTimer=setInterval(()=>void service.refreshNative(),15000);healthTimer.unref();
 }
-if(require.main===module)main().catch(()=>{process.stderr.write('Bridge startup failed; existing listener and state preserved.\n');process.exitCode=1;});
+if(require.main===module)main().catch(error=>{
+ const code=startupFailureCode(error);
+ process.exitCode=1;
+ process.stderr.write('Bridge startup failed ('+code+'); existing listener and state preserved.\n');
+ try{diagnostic(bridgeData(),'bridge',code);}catch{/* The data directory itself can be the failure. */}
+});

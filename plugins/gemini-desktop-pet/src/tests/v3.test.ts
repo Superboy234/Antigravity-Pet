@@ -36,9 +36,28 @@ test('a stale or reordered foreground observation cannot suppress a new notice',
  view.accept({observedAt:4750,ok:true},4750);
  assert.equal(view.confirmedAt(4750),undefined);
  view.accept(sample(a,4800),4800);
- assert.equal(view.current(7800),undefined);
+ assert.equal(view.current(8299),a);
+ assert.equal(view.current(8300),undefined);
  view.reset();
  assert.equal(view.current(4800),undefined);
+});
+test('samples delivered up to a second late leave no gap, and the view still expires when they stop',()=>{
+ const view=new ForegroundTracker();
+ for(let at=10000;at<=30000;at+=2500){
+  if(at>10000)assert.equal(view.current(at+999),a);
+  view.accept({ok:true,foreground:true,cid:a,observedAt:at},at+1000);assert.equal(view.current(at+1000),a);
+ }
+ assert.equal(view.current(33500),undefined);
+});
+test('tracking stays on one task while it runs and moves on when it ends, is excluded or becomes uncertain',()=>{
+ const s=initial(),c='3f0c35b1-3f57-4a0a-8f6e-0a4f0f6f7a11';
+ apply(s,event());apply(s,event({cid:b}));assert.equal(s.trackedCid,a);
+ apply(s,event({event:'Stop',fullyIdle:true}));
+ for(let i=0;i<3;i++)for(const cid of [b,c]){apply(s,event({cid,event:'PostToolUse'}));assert.equal(preferred(s)?.cid,b);}
+ apply(s,event({cid:b,event:'PreToolUse',tool:'ask_user'}));apply(s,event({cid:c,event:'PostToolUse'}));assert.equal(s.trackedCid,b);
+ apply(s,event({cid:b,event:'Stop',fullyIdle:true}));apply(s,event({cid:c,event:'PostToolUse'}));assert.equal(preferred(s)?.cid,c);
+ s.conversations[c].state='unknown';apply(s,event({cid:a}));assert.equal(preferred(s)?.cid,a);
+ s.settings.excluded=[a];apply(s,event({cid:b}));assert.equal(s.trackedCid,b);
 });
 test('global and event notification controls never cancel or hide work',()=>{
  const s=initial();s.settings.notifications=false;apply(s,event({event:'Stop',fullyIdle:true}));assert.equal(s.notices.length,0);assert.equal(s.conversations[a].state,'done');

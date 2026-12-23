@@ -1,16 +1,25 @@
 """A uv Windows Python trampoline can outlive its managed parent relationship.
 Exit when the launcher dies so an orphan cannot retain the singleton lock.
 """
-import ctypes,os
-from PySide6.QtCore import QTimer
-def watch_parent(app):
-    if os.name!='nt':return None
-    k=ctypes.WinDLL('kernel32',use_last_error=True)
-    k.OpenProcess.argtypes=[ctypes.c_ulong,ctypes.c_int,ctypes.c_ulong];k.OpenProcess.restype=ctypes.c_void_p
-    k.WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong];k.CloseHandle.argtypes=[ctypes.c_void_p]
-    h=k.OpenProcess(0x100000,False,os.getppid())
-    if not h:return None
-    timer=QTimer(app)
-    timer.timeout.connect(lambda:app.exit(0) if k.WaitForSingleObject(h,0)==0 else None)
-    timer.start(500);app.aboutToQuit.connect(lambda:k.CloseHandle(h))
-    return timer
+import ctypes,os,threading
+from PySide6.QtCore import QObject,Qt,Signal
+class Parent(QObject):
+    died=Signal()
+    def __init__(self,app,pid=None):
+        super().__init__(app);self.app=app;self.k=self.h=None
+        if os.name!='nt':return
+        self.k=k=ctypes.WinDLL('kernel32',use_last_error=True)
+        k.OpenProcess.argtypes=[ctypes.c_ulong,ctypes.c_int,ctypes.c_ulong];k.OpenProcess.restype=ctypes.c_void_p
+        k.WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong]
+        self.h=k.OpenProcess(0x100000,False,pid or os.getppid())
+    def gone(self):return bool(self.h) and self.k.WaitForSingleObject(self.h,0)==0
+    def watch(self):
+        if not self.h:return
+        self.died.connect(self.stop,Qt.ConnectionType.QueuedConnection)
+        # The handle stays open until process exit because this thread waits on it.
+        threading.Thread(target=self.wait,daemon=True).start()
+    def wait(self):
+        if self.k.WaitForSingleObject(self.h,0xFFFFFFFF)==0:
+            try:self.died.emit()
+            except RuntimeError:pass
+    def stop(self):self.app.exit(0)

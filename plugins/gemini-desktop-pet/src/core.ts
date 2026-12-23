@@ -177,11 +177,72 @@ export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
     e.tool?`工具：${e.tool.slice(0,140)}`:e.public?e.public.replace(/\s+/g,' ').slice(0,180):c.state==='done'?'工作已完成':c.state==='error'?'工作發生錯誤':'思考中';
   if(['error','waiting'].includes(c.state)&&previous!==c.state){c.attentionAt=e.at;if(foregroundCid===c.cid)c.handledAt=e.at;}
   if(previous!==c.state)addNotice(s,c,e.at,e.id,foregroundCid);
-  if(!s.trackedCid&&['working','thinking'].includes(c.state))s.trackedCid=c.cid;
+  if(e.source==='hook'&&['working','thinking'].includes(c.state)){
+   const tracked=s.trackedCid?s.conversations[s.trackedCid]:undefined;
+   if(!tracked||!['working','thinking','waiting'].includes(tracked.state)||s.settings.excluded.includes(tracked.cid))s.trackedCid=c.cid;
+  }
   c.history=[...c.history,{at:e.at,text:c.caption,source:e.source}].slice(-40);return true;
+}
+/** A reconnect replays missed events. Old results stay in the list only, and a wait must still be open. */
+export function toastExpired(s:PetState,notice:Notice,now=Date.now()){
+ if(notice.kind!=='waiting')return now-notice.at>60000;
+ const current=s.conversations[notice.cid]?.state;
+ return current!==undefined&&!['waiting','unknown'].includes(current);
 }
 export function notificationIds(s:PetState,cid:string){return s.notices.filter(n=>n.cid===cid).map(n=>n.id);}
 export function acknowledge(s:PetState,cid:string,ids:string[]){const selected=new Set(ids);const cleared=s.notices.filter(n=>n.cid===cid&&selected.has(n.id));const current=s.conversations[cid];if(current&&cleared.length)current.handledAt=Math.max(current.handledAt??0,...cleared.map(n=>n.at));s.notices=s.notices.filter(n=>n.cid!==cid||!selected.has(n.id));const c=s.conversations[cid];if(c)c.unread=s.notices.some(n=>n.cid===cid);}
+/** An explicit dismissal, or seeing the conversation in the App, settles what it shows now but not anything newer. */
+export function markHandled(s:PetState,cid:string){
+ const c=s.conversations[cid];if(!c||!['waiting','error'].includes(c.state))return false;
+ const at=Math.max(c.at,c.attentionAt??0);
+ if(at<=(c.handledAt??0))return false;
+ c.handledAt=at;return true;
+}
+export function acknowledgeViewed(s:PetState,cid:string,at:number){
+ const seen=new Map<string,string[]>();
+ for(const n of s.notices)if(noticeDestination(n)===cid&&n.at<=at)seen.set(n.cid,[...seen.get(n.cid)??[],n.id]);
+ for(const [source,ids] of seen)acknowledge(s,source,ids);
+ const c=s.conversations[cid];
+ // Without notifications there is no notice to clear, yet an unseen error would still hold the pet.
+ return !!c&&Math.max(c.at,c.attentionAt??0)<=at&&markHandled(s,cid)||seen.size>0;
+}
+/** state is the last known one; an uncertain spell in between is not a change. */
+export interface ActivityDismissal {at:number;state:Activity;}
+export function dismissActivity(s:PetState,cid:string,now=Date.now()):ActivityDismissal{
+ const c=s.conversations[cid];
+ const ids=notificationIds(s,cid);
+ if(ids.length)acknowledge(s,cid,ids);
+ markHandled(s,cid);
+ return {at:Math.max(now,c?.at??0,c?.attentionAt??0),state:c?.state??'unknown'};
+}
+/** A native wait never advances at, and one first seen from an unknown state has no attentionAt either. */
+export const activityAt=(c:Conversation)=>c.state==='waiting'?Math.max(c.at,c.attentionAt??0):c.at;
+/** Call after every update of c. A dismissed card returns for a new turn or a new wait, error or result, not for each step of the same turn. */
+export function dismissalEnds(c:Conversation,dismissal:ActivityDismissal,turnStarted=false){
+ if(turnStarted)return true;
+ const previous=dismissal.state;
+ if(c.state==='unknown')return false;
+ dismissal.state=c.state;
+ if(['waiting','error','done'].includes(c.state))
+  return c.state!==previous||c.state!=='done'&&(c.attentionAt??0)>dismissal.at;
+ // Work after a settled turn is a new one, even without its start hook. A hook error can be a failed step in the middle of a turn.
+ return ['working','thinking'].includes(c.state)&&(['done','idle'].includes(previous)||previous==='error'&&c.source==='native-summary');
+}
+export function pruneByConversation(s:PetState,...maps:Map<string,unknown>[]){
+ for(const map of maps)for(const cid of map.keys())if(!s.conversations[cid])map.delete(cid);
+}
+const THINKING_EXPIRY=3600000,WORKING_EXPIRY=2*3600000;
+/** For periods without native activity reads, when nothing else can retire a turn whose Stop never arrived.
+ * Kept out of reconcileActivity: a bridge replay restores the old state, and callers expire it again. */
+export function expireStaleActivity(s:PetState,now=Date.now()){
+ let changed=false;
+ for(const c of Object.values(s.conversations)){
+  const limit=c.source!=='hook'?undefined:c.state==='thinking'?THINKING_EXPIRY:c.state==='working'?WORKING_EXPIRY:undefined;
+  if(limit===undefined||now-Math.max(c.at,c.lifecycleAt??0,c.progressAt??0)<=limit)continue;
+  c.state='unknown';c.caption='狀態待確認';changed=true;
+ }
+ return changed;
+}
 export function pruneConversations(s:PetState,now=Date.now()){
  const pinned=new Set(s.notices.flatMap(n=>[n.cid,noticeDestination(n)]));
  if(s.trackedCid)pinned.add(s.trackedCid);
@@ -191,20 +252,30 @@ export function pruneConversations(s:PetState,now=Date.now()){
 }
 const rank:Record<Activity,number>={waiting:0,error:1,working:2,thinking:2,unknown:3,done:4,idle:5};
 export function activities(s:PetState):Conversation[]{return Object.values(s.conversations).filter(c=>!s.settings.excluded.includes(c.cid)).sort((a,b)=>rank[a.state]-rank[b.state]||b.at-a.at);}
-export function preferred(s:PetState,all=activities(s)):Conversation|undefined{
- const urgent=all.find(c=>['waiting','error'].includes(c.state)&&(c.attentionAt??c.at)>(c.handledAt??0));
+export const ERROR_TTL=3600000;
+const unhandled=(c:Conversation)=>(c.attentionAt??c.at)>(c.handledAt??0);
+export const attentionNeeded=(c:Conversation,now=Date.now())=>c.state==='waiting'||c.state==='error'&&now-c.at<=ERROR_TTL&&unhandled(c);
+/** When the next error stops needing attention by age alone. */
+export function errorExpiry(s:PetState,now=Date.now()){
+ let next:number|undefined;
+ for(const c of Object.values(s.conversations))
+  if(c.state==='error'&&attentionNeeded(c,now)&&!s.settings.excluded.includes(c.cid))next=Math.min(next??Infinity,c.at+ERROR_TTL);
+ return next;
+}
+export function preferred(s:PetState,all=activities(s),now=Date.now()):Conversation|undefined{
+ const urgent=all.find(c=>attentionNeeded(c,now)&&unhandled(c));
  if(urgent)return urgent;
  return all.find(c=>c.cid===s.trackedCid&&['working','thinking','unknown'].includes(c.state))??
-  all.find(c=>['working','thinking','unknown'].includes(c.state))??all[0];
+  all.find(c=>['working','thinking','unknown'].includes(c.state))??all.find(c=>c.state!=='error');
 }
 // Keep this projection local to a synchronous update. Conversation objects are mutable.
-export function activitySummary(s:PetState){
+export function activitySummary(s:PetState,now=Date.now()){
  const all=activities(s);
  const active=all.filter(row=>['thinking','working','waiting','unknown'].includes(row.state));
  // Unknown activities have a card but do not prevent the pet's idle actions.
  const activeCount=active.reduce((count,row)=>row.state==='unknown'?count:count+1,0);
- const needsAttention=all.some(row=>row.state==='waiting'||row.state==='error');
- return {primary:preferred(s,all),active,activeCount,needsAttention};
+ const needsAttention=all.some(row=>attentionNeeded(row,now));
+ return {primary:preferred(s,all,now),active,activeCount,needsAttention};
 }
 export interface ActionSpec {frames:number[];fps:number;loop:boolean;blinkFrame?:number;durationMs?:number;frameDurationsMs?:number[];motion?:'breathe'|'think'|'work'|'wait'|'done'|'error'|'drag'|'wave'|'celebrate'|'stretch'|'look';}
 import {validHitRegions,type HitRegion} from './companion/presentation';
@@ -228,6 +299,8 @@ export class ActionScheduler {
   setSpeed(speed:number,now=Date.now()){if(!Number.isFinite(speed)||speed<.5||speed>1.5)throw Error('動畫速度不合法');if(this.current&&this.current.until>now)this.current.until=now+(this.current.until-now)*this.speed/speed;this.speed=speed;}
   setActivity(state:Activity){this.activity=state;if(state==='waiting'||state==='error')this.current=undefined;}
   listActions(){return Object.keys(this.character.actions);}
+  /** For the idle timer, which has nobody to tell why an action did not play. An undeclared id still throws. */
+  playIdleAction(id:string,now=Date.now()){this.resolve(now);if(Object.hasOwn(this.character.actions,id)&&(this.current||['waiting','error'].includes(this.activity)))return false;this.playAction(id,now);return true;}
   playAction(id:string,now=Date.now()) {this.resolve(now);if(!Object.hasOwn(this.character.actions,id))throw Error('角色未宣告此動作');const a=this.character.actions[id];if(['waiting','error'].includes(this.activity))throw Error('優先顯示待處理狀態');if(this.current)throw Error('特殊動作播放中');this.current={id,until:now+Math.min(10000,a.durationMs??a.frameDurationsMs?.reduce((sum,n)=>sum+n,0)??a.frames.length/a.fps*1000)/this.speed,instance:++this.sequence};}
   resolve(now=Date.now()){if(this.current&&this.current.until<=now)this.current=undefined;const id=this.current?.id??(this.activity==='unknown'?'idle':this.activity);return this.character.actions[id]?id:this.character.fallback;}
 }

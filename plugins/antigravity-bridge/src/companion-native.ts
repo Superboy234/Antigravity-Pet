@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {COMPANION_VERSION, PAGE_SIZE, companionPrompts, isId, isIndex, isRecord, isReceipt, isTurn, isTurnInput, isText, isPersonaApplication, isMemoryRuleApplication, isUserTrigger,
-  type CompanionDescription, type CompanionOperation, type CompanionReceipt, type CompanionTurn, type TurnInput} from './companion-contract';
+import {COMPANION_VERSION, PAGE_SIZE, TEXT_LIMIT, companionPrompts, isId, isIndex, isRecord, isReceipt, isTurn, isTurnInput, isText, isPersonaApplication, isMemoryRuleApplication, isUserTrigger,
+  type CompanionDescription, type CompanionOperation, type CompanionReceipt, type CompanionTurn, type RejectedSubmission, type TurnInput} from './companion-contract';
 import {result} from './protocol';
 import {atomic} from './storage';
 import type {RpcClient} from './context';
@@ -12,7 +12,7 @@ import {conversationRoute, localProject, localWorkspaceUris, sameLocalWorkspaces
 import {registerConversation, startConversation, verifyCreatedRoute} from './conversation-create';
 import {companionCascadeConfig} from './settings';
 import {PROACTIVE_PERSONA_CONTEXT_LABEL, proactivePersonaContext, workspaceMemoryRule, workspacePersona} from './companion-persona';
-import {matchesNativeDesktop, nativeDesktopIdentity, readNativeApproval, type NativeApproval, type NativeCapability} from './companion-approval';
+import {managedDesktopIdentity, matchesQaDesktop, nativeDesktopIdentity, readNativeApproval, type NativeApproval, type NativeCapability} from './companion-approval';
 
 interface Binding {cid: string; id: string; title: string}
 export interface NativeCompanionScope {
@@ -22,7 +22,7 @@ export interface NativeCompanionScope {
 type FailedNativeTurn = {inputStep: number; errorStep: number; clientMessageId?: string; inTranscript?: true};
 interface NativeSample {
   idle: boolean; transcript: string; trajectoryId?: string; stepCount?: number; failedTurns?: FailedNativeTurn[];
-  activityOnly?: true;
+  activityOnly?: true; unavailable?: true;
 }
 type NativeInspectMode = 'read' | 'list' | 'send';
 interface NativeSource {
@@ -33,6 +33,7 @@ interface NativeSource {
   inputIds?(binding: Binding, trajectoryId: string, steps: number[]): Promise<Map<number, string>>;
 }
 type ProjectedTurn = {inputStep: number; replyStep: number; text: string; reply: string; at: number};
+type StoppedTurn = {inputStep: number; closedStep: number};
 type RecordedTurn = CompanionTurn & {inputStep: number; replyStep: number};
 type RecordedMessage = {
   id: string; trajectoryId: string; firstStep: number; textDigest: string; withMemory?: true;
@@ -40,7 +41,7 @@ type RecordedMessage = {
 };
 type RecordedOperation = CompanionReceipt & {
   digest: string; message?: RecordedMessage; firstMessageNotDispatched?: true; reservedTitle?: string;
-  nativeFailureStep?: number;
+  nativeFailureStep?: number; nativeStoppedStep?: number; createMissing?: true;
 };
 type SourceCheckpoint = {trajectoryId?: string; stepCount: number};
 interface NativeState {
@@ -58,12 +59,24 @@ const isRecordedMessage = (value: unknown): value is RecordedMessage => isRecord
   (value.personaRevision === undefined || isIndex(value.personaRevision));
 const nativeHistoryLimit = 4 * 1024 * 1024;
 const bindingLimit = 32;
+const omittedStepLimit = 512;
+const rejectedLimit = 256;
+const listFaultBudget = 3000;
+// Stored turns are compared with a fresh projection, so this marker must stay unchanged.
+const shortenedMarker = '\n\n（內容過長，以下省略）';
 const transcriptLines = (raw: string) => raw ? raw.trimEnd().split('\n') : [];
 const proactivePersonaReference = `@[${PROACTIVE_PERSONA_CONTEXT_LABEL}]`;
 
 function companionNativeText(text: string, trigger?: CompanionTurn['trigger']) {
   return trigger === 'proactive' && text.startsWith(proactivePersonaReference)
     ? text.slice(proactivePersonaReference.length) : text;
+}
+
+function shorten(text: string) {
+  if (text.length <= TEXT_LIMIT) return text;
+  let end = TEXT_LIMIT - shortenedMarker.length;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return text.slice(0, end) + shortenedMarker;
 }
 
 function parsePublicRow(line: string): Record<string, unknown> & {step_index: number} {
@@ -84,7 +97,7 @@ function failureCandidates(raw: string, stepCount: number) {
   const gap = () => Error('companion-native-history-gap');
   const recordGap = (end: number) => {
     const omitted = end - next;
-    if (omitted < 0 || end > stepCount || omitted % 2 !== 0 || candidates.length * 2 + omitted > PAGE_SIZE) throw gap();
+    if (omitted < 0 || end > stepCount || omitted % 2 !== 0 || omitted > omittedStepLimit) throw gap();
     while (next < end) {
       candidates.push({inputStep:next,errorStep:next+1});
       next += 2;
@@ -97,7 +110,6 @@ function failureCandidates(raw: string, stepCount: number) {
         previous?.step_index === next-1 && (previous.type === 'USER_INPUT' || previous.type === 'USER_MESSAGE') &&
         previous.source === 'USER_EXPLICIT' && previous.status === 'DONE') {
       candidates.push({inputStep:next-1,errorStep:next,inTranscript:true});
-      if (candidates.length*2 > PAGE_SIZE) throw gap();
     }
     previous = row;
     next++;
@@ -178,6 +190,18 @@ function readTranscript(root: string, cid: string): string | undefined {
 
 export function localCompanionSource(rpc: RpcClient, projectId: string, transcript: (cid: string) => string | undefined,
   expectedWorkspace?: string, memoryContext?: true): NativeSource {
+  const verifiedFailures = new Map<string, {trajectoryId: string; turns: FailedNativeTurn[]}>();
+  async function failuresOf(cid: string, trajectoryId: string, candidates: FailedNativeTurn[]) {
+    const cached = verifiedFailures.get(cid);
+    const known = new Map(cached?.trajectoryId === trajectoryId ? cached.turns.map(turn => [turn.inputStep, turn]) : []);
+    const unverified = candidates.filter(({inputStep}) => !known.has(inputStep));
+    if (unverified.length) {
+      for (const turn of await verifyFailedNativeTurns(rpc, cid, trajectoryId, unverified)) known.set(turn.inputStep, turn);
+    }
+    const turns = candidates.map(candidate => ({...candidate, clientMessageId:known.get(candidate.inputStep)!.clientMessageId}));
+    verifiedFailures.set(cid, {trajectoryId, turns});
+    return turns;
+  }
   async function scopedProject() {
     const project = await localProject(rpc, projectId);
     if (!project.workspaceUris.length || expectedWorkspace && !sameLocalWorkspaces(project.workspaceUris, [expectedWorkspace])) {
@@ -198,7 +222,7 @@ export function localCompanionSource(rpc: RpcClient, projectId: string, transcri
       return await conversationRoute(rpc, cid, 2500);
     } catch (error) {
       if (error instanceof Error && error.message === 'conversation-not-found') {
-        throw Error('companion-native-history-unavailable');
+        throw Error('companion-native-history-unavailable', {cause:error});
       }
       throw error;
     }
@@ -232,8 +256,8 @@ export function localCompanionSource(rpc: RpcClient, projectId: string, transcri
       if (!raw || !route.trajectoryId || beforeState === 'working' || beforeState === 'waiting') {
         throw Error('companion-native-history-gap');
       }
-      failedTurns = await verifyFailedNativeTurns(rpc,binding.cid,route.trajectoryId,candidates);
-    }
+      failedTurns = await failuresOf(binding.cid,route.trajectoryId,candidates);
+    } else verifiedFailures.delete(binding.cid);
     // A valid prefix can be stale even when all the rows it contains parse.
     const after = await readRoute(binding.cid);
     assertRoute(after);
@@ -317,7 +341,7 @@ export function nativeCompanionForQa(data: string, rpc: RpcClient, env = process
       !/^companion-native-qa-[a-f0-9]{32}$/.test(scope) || path.basename(data) !== 'bridge' ||
       path.basename(path.dirname(data)) !== scope || !inside(data) || !inside(profile) || !inside(resources) ||
       fs.realpathSync(data) !== data) throw Error('companion-native-isolation-required');
-  if (!matchesNativeDesktop(nativeDesktopIdentity(resources))) {
+  if (!matchesQaDesktop(nativeDesktopIdentity(resources))) {
     throw Error('companion-native-fingerprint-mismatch');
   }
   const relativeManagedData = managedData && path.relative(path.join(profile, '.gemini/antigravity/sidecar_data'), fs.realpathSync(managedData));
@@ -361,7 +385,7 @@ export function nativeCompanionForManaged(data: string, rpc: RpcClient, env = pr
     const managedData = path.join(profile, '.gemini/antigravity/sidecar_data/antigravity-bridge/bridge/data');
     if (path.resolve(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR!) !== managedData || data !== managedData ||
         fs.realpathSync(data) !== data) throw Error('companion-native-isolation-required');
-    return nativeDesktopIdentity(path.join(profile, 'AppData/Local/Programs/Antigravity/resources'));
+    return managedDesktopIdentity(path.join(profile, 'AppData/Local/Programs/Antigravity/resources'));
   });
   if (!approval) return;
   const config = path.join(data, 'companion-scope.json');
@@ -395,25 +419,30 @@ export function nativeCompanionForManaged(data: string, rpc: RpcClient, env = pr
 }
 
 /** Only explicit user input and public planner replies enter the projection. */
-export function projectNativeTurns(raw: string, idle: boolean, throughStep?: number, failedTurns: FailedNativeTurn[] = []): ProjectedTurn[] {
+export function projectNativeTurns(raw: string, idle: boolean, storedReplies: ReadonlySet<number> = new Set(),
+  failedTurns: FailedNativeTurn[] = [], stopped: StoppedTurn[] = []): ProjectedTurn[] {
   const invalid = () => Error('companion-native-history-gap');
   if (!raw) return [];
   if (Buffer.byteLength(raw) > nativeHistoryLimit || !raw.endsWith('\n')) throw invalid();
   const turns: ProjectedTurn[] = [];
-  let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number} | undefined;
-  function finish() {
+  // A retry can follow a fault. A planner row after a sealing system message has no provable owner.
+  let current: {inputStep: number; text: string; replies: string[]; replyStep?: number; at?: number;
+    fault?: boolean; sealed?: boolean; unfinished?: boolean} | undefined;
+  function finish(closedStep?: number) {
     if (!current) return;
-    const reply = current.replies.join('\n\n');
-    if (current.replyStep === undefined || current.at === undefined || !isText(reply) || !reply.trim()) throw invalid();
-    turns.push({inputStep: current.inputStep, text: current.text, replyStep: current.replyStep, reply, at: current.at});
+    const {inputStep, text, replies, replyStep, at, fault, unfinished} = current;
+    if (unfinished) throw invalid();
+    // A turn that was already published must stay in the projection if a fault follows its reply.
+    if (replyStep !== undefined && at !== undefined && (!fault || storedReplies.has(replyStep))) {
+      turns.push({inputStep, text, replyStep, reply:shorten(replies.join('\n\n')), at});
+    } else if (closedStep !== undefined) stopped.push({inputStep, closedStep});
     current = undefined;
   }
   let step = 0, faultIndex = 0;
-  let incomplete = false;
   const skipFailure = () => {
     const failure = failedTurns[faultIndex];
-    if (!failure || failure.inTranscript || failure.inputStep !== step || failure.errorStep !== step+1 || incomplete) throw invalid();
-    finish();
+    if (!failure || failure.inTranscript || failure.inputStep !== step || failure.errorStep !== step+1) throw invalid();
+    finish(step);
     step += 2;
     faultIndex++;
   };
@@ -424,8 +453,7 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
     const index = row.step_index;
     const failure = failedTurns[faultIndex];
     if (failure?.inTranscript && index === failure.inputStep) {
-      if (incomplete) throw invalid();
-      finish();
+      finish(index);
       continue;
     }
     if (failure?.inTranscript && index === failure.errorStep) {
@@ -433,19 +461,18 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
       continue;
     }
     if (row.type === 'USER_INPUT' || row.type === 'USER_MESSAGE') {
-      if (incomplete) throw invalid();
-      finish();
+      finish(index);
       if (row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' || typeof row.content !== 'string') throw invalid();
       const match = /^<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content);
-      if (!match || !isText(match[1]) || !match[1].trim()) throw invalid();
-      current = {inputStep: index, text: match[1], replies: []};
+      if (!match || !match[1].trim()) throw invalid();
+      current = {inputStep: index, text: shorten(match[1]), replies: []};
     } else if (row.type === 'PLANNER_RESPONSE' && current) {
-      if (row.source !== 'MODEL') throw invalid();
+      if (row.source !== 'MODEL' || current.sealed || current.unfinished) throw invalid();
       if (row.status !== 'DONE') {
-        incomplete = true;
+        if (row.status === 'ERROR' || row.status === 'CANCELED') current.fault = true;
+        else current.unfinished = true;
         continue;
       }
-      if (incomplete) throw invalid();
       if (row.content === undefined || row.content === '') continue;
       if (typeof row.content !== 'string') throw invalid();
       if (!row.content.trim()) continue;
@@ -454,13 +481,12 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
       current.replies.push(row.content);
       current.replyStep = index;
       current.at = at;
-    } else if (current && (row.type === 'ERROR_MESSAGE' || row.type === 'SYSTEM_MESSAGE' && current.replyStep !== undefined)) {
-      incomplete = true;
-    }
+      current.fault = false;
+    } else if (current && row.type === 'ERROR_MESSAGE') current.fault = true;
+    else if (current && row.type === 'SYSTEM_MESSAGE' && current.replyStep !== undefined) current.sealed = true;
   }
   while (faultIndex < failedTurns.length) skipFailure();
-  if (idle && incomplete) throw invalid();
-  if (!incomplete && (idle || throughStep !== undefined && current?.replyStep === throughStep)) finish();
+  if (idle || current?.replyStep !== undefined && storedReplies.has(current.replyStep)) finish();
   return turns;
 }
 
@@ -511,6 +537,7 @@ export function openNativeCompanion(file: string, scope: NativeCompanionScope, s
 export class NativeCompanion {
   private state: NativeState;
   private working = false;
+  private rejected = new Map<string, string>();
   constructor(private file: string, private scope: NativeCompanionScope, private source: NativeSource,
     private persona?: ReturnType<typeof workspacePersona>, private memoryRule?: ReturnType<typeof workspaceMemoryRule>,
     private approval?: NativeApproval) {
@@ -586,6 +613,11 @@ export class NativeCompanion {
       const failureStep = 'nativeFailureStep' in row ? row.nativeFailureStep : undefined;
       if (failureStep !== undefined && (!isIndex(failureStep) || row.status !== 'failed' || row.phase !== 'finished' ||
           !isRecordedMessage(message) || failureStep <= message.firstStep || projected)) throw Error('companion-native-store-invalid');
+      const stoppedStep = 'nativeStoppedStep' in row ? row.nativeStoppedStep : undefined;
+      if (stoppedStep !== undefined && (!isIndex(stoppedStep) || !isIndex(failureStep) || !isRecordedMessage(message) ||
+          stoppedStep < message.firstStep || stoppedStep >= failureStep)) throw Error('companion-native-store-invalid');
+      if ('createMissing' in row && row.createMissing !== undefined &&
+          (row.createMissing !== true || !row.candidateNativeCid || message !== undefined)) throw Error('companion-native-store-invalid');
       const reservedTitle = 'reservedTitle' in row ? row.reservedTitle : undefined;
       if (reservedTitle !== undefined && (!row.candidateNativeCid || !isText(reservedTitle, 80) || !reservedTitle.trim())) {
         throw Error('companion-native-store-invalid');
@@ -630,83 +662,124 @@ export class NativeCompanion {
     return Object.values(this.state.operations).find(row => row.conversationId === id && row.status === 'unknown');
   }
 
+  /** A created chat is mapped before its first message can be sent, so an unmapped creation never dispatched one. */
+  private undispatchedCreation(row: RecordedOperation) {
+    return row.status === 'unknown' && !!row.candidateNativeCid && !!row.reservedTitle && !row.message &&
+      !this.state.created?.[row.conversationId];
+  }
+
+  private reject(id: string, code: string) {
+    if (this.state.operations[id] || this.rejected.has(id)) return;
+    this.rejected.set(id, code);
+    if (this.rejected.size > rejectedLimit) this.rejected.delete(this.rejected.keys().next().value!);
+  }
+
   private conversation(binding: Binding, sample: NativeSample) {
     return {id: binding.id, nativeCid: binding.cid, containerId: this.scope.projectId, title: binding.title,
-      updatedAt: this.state.conversations[binding.id]?.at(-1)?.at ?? 0, pending: this.pending(binding.id)?.operationId, busy: !sample.idle};
+      updatedAt: this.state.conversations[binding.id]?.at(-1)?.at ?? 0, pending: this.pending(binding.id)?.operationId,
+      ...(sample.unavailable ? {unavailable:true} : {busy: !sample.idle})};
   }
 
   private bindings() {return [...this.scope.conversations, ...Object.values(this.state.created ?? {})];}
 
   private async sync(bindings: Binding[], mode: NativeInspectMode = 'read') {
     const next = structuredClone(this.state);
-    let changed = false;
-    const samples = new Map<string, Awaited<ReturnType<NativeSource['inspect']>>>();
+    let changed = false, readable = 0, faultTime = 0;
+    let failure: unknown;
+    const samples = new Map<string, NativeSample>();
     for (const binding of bindings) {
-      const sample = await this.source.inspect(binding, this.state.created?.[binding.id] !== undefined, mode);
-      samples.set(binding.id, sample);
-      if (sample.activityOnly) {
-        if (mode !== 'list' || sample.idle) throw Error('companion-native-history-gap');
-        continue;
+      const started = performance.now();
+      try {
+        const sample = await this.source.inspect(binding, this.state.created?.[binding.id] !== undefined, mode);
+        changed = await this.project(next, binding, sample, mode) || changed;
+        samples.set(binding.id, sample);
+        readable++;
+      } catch (error) {
+        faultTime += performance.now() - started;
+        // Only list and events can skip one chat. A wrong scope, a lost connection or repeated stalls concern all of them.
+        if (mode !== 'list' || faultTime > listFaultBudget ||
+            /^(companion-native-scope-mismatch|rpc-(connection-failed|not-connected))$/.test((error as Error).message)) throw error;
+        failure ??= error;
+        samples.set(binding.id, {idle:false, transcript:'', unavailable:true});
       }
-      const checkpoint = next.sources?.[binding.id];
-      if (checkpoint && (sample.stepCount === undefined || sample.stepCount < checkpoint.stepCount ||
-          checkpoint.trajectoryId !== undefined && sample.trajectoryId !== checkpoint.trajectoryId)) {
-        throw Error('companion-native-history-changed');
-      }
-      const previous = next.conversations[binding.id] ?? [];
-      // A previously closed tail can remain the last row while the next invocation starts.
-      const fresh = projectNativeTurns(sample.transcript, sample.idle, previous.at(-1)?.replyStep, sample.failedTurns);
-      if (sample.stepCount !== undefined &&
-          (!checkpoint || checkpoint.stepCount !== sample.stepCount || checkpoint.trajectoryId !== sample.trajectoryId)) {
-        next.sources ??= {};
-        next.sources[binding.id] = {stepCount:sample.stepCount, trajectoryId:sample.trajectoryId};
-        changed = true;
-      }
-      if (previous.some((turn, index) => {
-        const match = fresh[index];
-        return !match || match.inputStep !== turn.inputStep || match.replyStep !== turn.replyStep ||
-          match.at !== turn.at || companionNativeText(match.text,turn.trigger) !== turn.text || match.reply !== turn.reply;
-      })) throw Error('companion-native-history-changed');
-      const incoming = fresh.slice(previous.length);
-      const operation = this.pending(binding.id);
-      const message = operation?.message;
-      const failures = message && sample.trajectoryId === message.trajectoryId ? sample.failedTurns?.filter(failure =>
-        failure.clientMessageId === message.id && failure.inputStep >= message.firstStep) ?? [] : [];
-      if (failures.length > 1) throw Error('companion-native-receipt-conflict');
-      let matched: ProjectedTurn | undefined;
-      if (message && incoming.length) {
-        if (!this.source.inputIds || sample.trajectoryId !== message.trajectoryId) throw Error('companion-native-receipt-unavailable');
-        const candidates = incoming.filter(turn => turn.inputStep >= message.firstStep);
-        const ids = await this.source.inputIds(binding, message.trajectoryId, candidates.map(turn => turn.inputStep));
-        const matches = candidates.filter(turn => ids.get(turn.inputStep) === message.id);
-        if (matches.length > 1 || matches.length === 1 && digest(companionNativeText(matches[0].text,message.trigger)) !== message.textDigest) {
-          throw Error('companion-native-receipt-conflict');
-        }
-        const expectsContextOrAutomatic = message.withMemory || (message.trigger ?? 'text') !== 'text';
-        if (failures.length === 0 && matches.length === 0 && candidates.some(turn => !ids.has(turn.inputStep) &&
-            (expectsContextOrAutomatic || digest(turn.text) === message.textDigest))) {
-          throw Error('companion-native-receipt-unavailable');
-        }
-        matched = matches[0];
-      }
-      if (operation && failures.length) {
-        if (matched) throw Error('companion-native-receipt-conflict');
-        next.operations[operation.operationId] = {...operation, phase:'finished', status:'failed', nativeFailureStep:failures[0].errorStep};
-        changed = true;
-      }
-      for (const turn of incoming) {
-        const confirmed = operation && turn === matched;
-        const personaRevision = confirmed ? message?.personaRevision : undefined;
-        previous.push({...turn, text:confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text,
-          id: confirmed ? operation.turnId : randomUUID(), sequence: ++next.revision,
-          trigger: confirmed ? message?.trigger ?? 'text' : 'native',
-          ...(personaRevision === undefined ? {} : {personaRevision})});
-        if (confirmed) next.operations[operation.operationId] = {...operation, phase: 'finished', status: 'confirmed'};
-      }
-      next.conversations[binding.id] = previous;
     }
+    if (failure && !readable) throw failure;
     if (changed || next.revision !== this.state.revision) this.commit(next);
     return samples;
+  }
+
+  /** Changes `next` only after every check of this conversation has passed. */
+  private async project(next: NativeState, binding: Binding, sample: NativeSample, mode: NativeInspectMode) {
+    if (sample.activityOnly) {
+      if (mode !== 'list' || sample.idle) throw Error('companion-native-history-gap');
+      return false;
+    }
+    let changed = false;
+    const checkpoint = next.sources?.[binding.id];
+    if (checkpoint && (sample.stepCount === undefined || sample.stepCount < checkpoint.stepCount ||
+        checkpoint.trajectoryId !== undefined && sample.trajectoryId !== checkpoint.trajectoryId)) {
+      throw Error('companion-native-history-changed');
+    }
+    const previous = next.conversations[binding.id] ?? [];
+    const stopped: StoppedTurn[] = [];
+    // A previously closed tail can remain the last row while the next invocation starts.
+    const fresh = projectNativeTurns(sample.transcript, sample.idle, new Set(previous.map(turn => turn.replyStep)), sample.failedTurns, stopped);
+    if (previous.some((turn, index) => {
+      const match = fresh[index];
+      return !match || match.inputStep !== turn.inputStep || match.replyStep !== turn.replyStep ||
+        match.at !== turn.at || companionNativeText(match.text,turn.trigger) !== turn.text || match.reply !== turn.reply;
+    })) throw Error('companion-native-history-changed');
+    const incoming = fresh.slice(previous.length);
+    const operation = this.pending(binding.id);
+    const message = operation?.message;
+    const failures = message && sample.trajectoryId === message.trajectoryId ? sample.failedTurns?.filter(failure =>
+      failure.clientMessageId === message.id && failure.inputStep >= message.firstStep) ?? [] : [];
+    if (failures.length > 1) throw Error('companion-native-receipt-conflict');
+    const unanswered = message ? stopped.filter(turn => turn.inputStep >= message.firstStep) : [];
+    let matched: ProjectedTurn | undefined, matchedStop: StoppedTurn | undefined;
+    if (message && (incoming.length || unanswered.length)) {
+      if (!this.source.inputIds || sample.trajectoryId !== message.trajectoryId) throw Error('companion-native-receipt-unavailable');
+      const candidates = incoming.filter(turn => turn.inputStep >= message.firstStep);
+      const ids = await this.source.inputIds(binding, message.trajectoryId, [...candidates, ...unanswered].map(turn => turn.inputStep));
+      const matches = candidates.filter(turn => ids.get(turn.inputStep) === message.id);
+      const stops = unanswered.filter(turn => ids.get(turn.inputStep) === message.id);
+      if (matches.length + stops.length > 1 ||
+          matches.length === 1 && digest(companionNativeText(matches[0].text,message.trigger)) !== message.textDigest) {
+        throw Error('companion-native-receipt-conflict');
+      }
+      const expectsContextOrAutomatic = message.withMemory || (message.trigger ?? 'text') !== 'text';
+      if (failures.length === 0 && matches.length === 0 && stops.length === 0 && candidates.some(turn => !ids.has(turn.inputStep) &&
+          (expectsContextOrAutomatic || digest(turn.text) === message.textDigest))) {
+        throw Error('companion-native-receipt-unavailable');
+      }
+      matched = matches[0];
+      matchedStop = stops[0];
+    }
+    if (failures.length && (matched || matchedStop)) throw Error('companion-native-receipt-conflict');
+    if (sample.stepCount !== undefined &&
+        (!checkpoint || checkpoint.stepCount !== sample.stepCount || checkpoint.trajectoryId !== sample.trajectoryId)) {
+      next.sources ??= {};
+      next.sources[binding.id] = {stepCount:sample.stepCount, trajectoryId:sample.trajectoryId};
+      changed = true;
+    }
+    // Earlier builds accept a failed receipt only with a failure step after its input, so a stopped turn records its closing step there.
+    const failed = failures.length ? {nativeFailureStep:failures[0].errorStep} :
+      matchedStop && {nativeFailureStep:matchedStop.closedStep, nativeStoppedStep:matchedStop.inputStep};
+    if (operation && failed) {
+      next.operations[operation.operationId] = {...operation, phase:'finished', status:'failed', ...failed};
+      changed = true;
+    }
+    for (const turn of incoming) {
+      const confirmed = operation && turn === matched;
+      const personaRevision = confirmed ? message?.personaRevision : undefined;
+      previous.push({...turn, text:confirmed ? companionNativeText(turn.text,message?.trigger) : turn.text,
+        id: confirmed ? operation.turnId : randomUUID(), sequence: ++next.revision,
+        trigger: confirmed ? message?.trigger ?? 'text' : 'native',
+        ...(personaRevision === undefined ? {} : {personaRevision})});
+      if (confirmed) next.operations[operation.operationId] = {...operation, phase: 'finished', status: 'confirmed'};
+    }
+    next.conversations[binding.id] = previous;
+    return changed;
   }
 
   async handle(id: string, op: CompanionOperation, raw: unknown, signal?: AbortSignal) {
@@ -719,7 +792,11 @@ export class NativeCompanion {
     if (op === 'backend.v1.operations.get') {
       if (!isRecord(raw) || !isId(raw.id)) return result(id, 'failed', 'companion-invalid-input');
       const operation = this.state.operations[raw.id];
-      if (!this.working && operation?.status === 'unknown') {
+      const rejection = this.rejected.get(raw.id);
+      if (!operation && rejection) {
+        return result(id, 'confirmed', 'ok', {operationId:raw.id, rejectedBeforeDispatch:true, code:rejection} satisfies RejectedSubmission);
+      }
+      if (!this.working && operation?.status === 'unknown' && !operation.createMissing) {
         this.working = true;
         try {await this.recover(operation);}
         catch { /* Keep the original receipt available if recovery cannot be completed. */ }
@@ -733,7 +810,9 @@ export class NativeCompanion {
     catch (error) {
       const code = (error as Error).message;
       if (code === 'companion-native-original-receipt-unverified') return result(id, 'unknown', code);
-      return result(id, 'failed', /^(companion-[a-z-]+|native-companion-unverified|request-id-conflict)$/.test(code) ? code : 'companion-native-unavailable');
+      const failure = /^(companion-[a-z-]+|native-companion-unverified|request-id-conflict)$/.test(code) ? code : 'companion-native-unavailable';
+      if (op === 'backend.v1.turns.submit') this.reject(id, failure);
+      return result(id, 'failed', failure);
     } finally {this.working = false;}
   }
 
@@ -748,7 +827,14 @@ export class NativeCompanion {
       if (!candidateNativeCid || !reservedTitle || created?.[conversationId]) return;
       const binding = {id:conversationId, cid:candidateNativeCid, title:reservedTitle};
       // Inspect requires a local native summary and a route in the bound project.
-      await this.source.inspect(binding, true);
+      try {await this.source.inspect(binding, true);}
+      catch (error) {
+        const cause = (error as Error).cause;
+        if (!(cause instanceof Error) || cause.message !== 'conversation-not-found') throw error;
+        // The stored phase stays an open intent, which is the only form earlier builds accept without a mapping.
+        this.commit({...this.state, operations:{...this.state.operations, [operation.operationId]:{...operation, createMissing:true}}});
+        return;
+      }
       created = {...created, [conversationId]:binding};
     }
     const failed: RecordedOperation = {...operation, phase:'finished', status:'failed', firstMessageNotDispatched:true};
@@ -780,7 +866,7 @@ export class NativeCompanion {
     if (signal?.aborted) throw Error('companion-client-disconnected');
     const bindings = this.bindings();
     const samples = await this.sync(bindings);
-    if (Object.values(this.state.operations).some(operation => operation.status === 'unknown') ||
+    if (Object.values(this.state.operations).some(operation => operation.status === 'unknown' && !this.undispatchedCreation(operation)) ||
         bindings.some(binding => !samples.get(binding.id)?.idle)) throw Error('companion-turn-unresolved');
   }
 
@@ -810,7 +896,7 @@ export class NativeCompanion {
     }
     if (op === 'backend.v1.events.snapshot') {
       if (!isRecord(raw) || !isIndex(raw.after) || raw.epoch !== undefined && !isId(raw.epoch)) throw Error('companion-invalid-input');
-      await this.sync(this.bindings());
+      await this.sync(this.bindings(), 'list');
       const {epoch, revision, conversations} = this.state;
       const after = raw.epoch === epoch ? raw.after : 0;
       if (after > revision) throw Error('companion-native-history-changed');
@@ -831,6 +917,8 @@ export class NativeCompanion {
         if (this.approval && !this.approval.has('receipt')) throw Error('companion-native-original-receipt-unverified');
         return this.receipt(id);
       }
+      const rejection = this.rejected.get(id);
+      if (rejection) throw Error(rejection);
       const creating = 'containerId' in raw.target;
       const automatic = raw.trigger !== 'text';
       if (this.approval && (!this.approval.has('send') || creating && !this.approval.has('create') ||
@@ -857,10 +945,10 @@ export class NativeCompanion {
       if ('containerId' in raw.target) {
         if (!this.source.prepareCreate || raw.target.containerId !== this.scope.projectId) throw Error('companion-invalid-input');
         if (!this.source.inputIds) throw Error('companion-native-receipt-identity-missing');
-        if (Object.values(this.state.operations).some(row => row.candidateNativeCid && !this.state.created?.[row.conversationId])) {
-          throw Error('companion-turn-unresolved');
-        }
-        if (this.bindings().length >= bindingLimit) throw Error('companion-native-binding-limit');
+        const unmapped = Object.values(this.state.operations).filter(row => row.candidateNativeCid && !this.state.created?.[row.conversationId]);
+        if (unmapped.some(row => !this.undispatchedCreation(row))) throw Error('companion-turn-unresolved');
+        // An open creation can still be bound later, so it keeps its place in the limit.
+        if (this.bindings().length + unmapped.filter(row => !row.createMissing).length >= bindingLimit) throw Error('companion-native-binding-limit');
         binding = {id: randomUUID(), cid: randomUUID(), title: raw.text.trim().replace(/\s+/g, ' ').slice(0, 80)};
         create = await this.source.prepareCreate(binding, raw.text);
         if (this.persona && !await this.persona.status(raw.persona)) throw Error('companion-persona-not-written');
@@ -884,6 +972,15 @@ export class NativeCompanion {
       if (signal?.aborted) throw Error('companion-client-disconnected');
       let entry: RecordedOperation = {operationId: id, conversationId: binding.id, turnId: randomUUID(), digest: fingerprint,
         ...(creating ? {candidateNativeCid: binding.cid, reservedTitle: binding.title} : {}), phase: 'intent', status: 'unknown'};
+      const withMessage = (trajectoryId: string, {stepCount, transcript}: NativeSample) => {
+        const message: RecordedMessage = {id: randomUUID(), trajectoryId, firstStep: stepCount ?? transcriptLines(transcript).length, textDigest: digest(raw.text),
+          ...(raw.memories.length ? {withMemory: true} : {}), ...(automatic ? {trigger: raw.trigger} : {}),
+          ...(this.persona ? {personaRevision: raw.persona.revision} : {})};
+        entry = {...entry, firstMessageNotDispatched:undefined, message};
+        return message.id;
+      };
+      // An existing chat stores its intent with the message identity, so no crash can leave an intent without one.
+      let messageId = !creating && sample?.trajectoryId ? withMessage(sample.trajectoryId, sample) : undefined;
       this.commit({...this.state, operations: {...this.state.operations, [id]: entry}});
       try {
         if (create) {
@@ -895,15 +992,11 @@ export class NativeCompanion {
           sample = await this.source.inspect(binding, true);
           if (!sample.idle || sample.transcript || !sample.trajectoryId) return this.receipt(id);
           send = await this.prepareTurn(binding, raw, sample, true, signal);
+          messageId = withMessage(sample.trajectoryId, sample);
+          this.commit({...this.state, operations: {...this.state.operations, [id]: entry}});
         }
-        if (!send || !sample?.trajectoryId) return this.receipt(id);
-        const firstStep = sample.stepCount ?? transcriptLines(sample.transcript).length;
-        const message: RecordedMessage = {id: randomUUID(), trajectoryId: sample.trajectoryId, firstStep, textDigest: digest(raw.text),
-          ...(raw.memories.length ? {withMemory: true} : {}), ...(automatic ? {trigger: raw.trigger} : {}),
-          ...(this.persona ? {personaRevision: raw.persona.revision} : {})};
-        entry = {...entry, firstMessageNotDispatched:undefined, message};
-        this.commit({...this.state, operations: {...this.state.operations, [id]: entry}});
-        await send(message.id);
+        if (!send || !messageId) return this.receipt(id);
+        await send(messageId);
         const accepted = {...entry, phase: 'accepted'} as const;
         this.commit({...this.state, operations: {...this.state.operations, [id]: accepted}});
       } catch { /* An operation is already recorded. Future requests only read its receipt. */ }
@@ -929,7 +1022,8 @@ export class NativeCompanion {
   private receipt(id: string) {
     const operation = this.state.operations[id];
     if (!operation) return;
-    const {digest: _, message: __, firstMessageNotDispatched: ___, reservedTitle: ____, nativeFailureStep: _____, ...receipt} = operation;
-    return receipt;
+    const {digest: _, message: __, firstMessageNotDispatched: ___, reservedTitle: ____, nativeFailureStep: _____,
+      nativeStoppedStep: ______, createMissing, ...receipt} = operation;
+    return createMissing ? {...receipt, phase:'finished', status:'failed'} : receipt;
   }
 }

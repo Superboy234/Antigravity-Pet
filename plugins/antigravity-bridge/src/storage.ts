@@ -34,10 +34,24 @@ function writeAtomic(file:string,value:string,exclusive:boolean,validateTarget?:
   else replaceSnapshot(tmp,file,validateTarget);
  }catch(error){try{fs.unlinkSync(tmp);}catch{}throw error;}
 }
+export function systemTool(name:string,root=process.env.SystemRoot){return path.join(root&&/^[a-z]:[\\/]/i.test(root)?root:'C:\\Windows','System32',name);}
 export function privateDirectory(dir:string){fs.mkdirSync(dir,{recursive:true,mode:0o700});if(process.platform!=='win32'){fs.chmodSync(dir,0o700);return;}
- const identity=execFileSync('whoami.exe',['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true});const sid=identity.match(/S-1-5-[0-9-]+/)?.[0];if(!sid)throw Error('current-user-sid-unavailable');
- execFileSync('icacls.exe',[dir,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F','*S-1-5-18:(OI)(CI)F'],{windowsHide:true,stdio:'pipe'});
+ const identity=execFileSync(systemTool('whoami.exe'),['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true,timeout:30000});const sid=identity.match(/S-1-5-[0-9-]+/)?.[0];if(!sid)throw Error('current-user-sid-unavailable');
+ execFileSync(systemTool('icacls.exe'),[dir,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F','*S-1-5-18:(OI)(CI)F'],{windowsHide:true,stdio:'pipe',timeout:30000});
 }
 export function diagnostic(data:string,source:string,code:string){if(!/^[a-z0-9_.-]{1,80}$/.test(source)||!/^[a-z0-9_.-]{1,100}$/.test(code))return;const dir=path.join(data,'diagnostics');fs.mkdirSync(dir,{recursive:true});const day=new Date().toISOString().slice(0,10);fs.appendFileSync(path.join(dir,day+'.jsonl'),JSON.stringify({at:Date.now(),source,code})+'\n');pruneDiagnostics(data);}
 
+const temporaryFile=/^.+\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
+/** Removes temporary files that a killed process left behind. Never follows links. */
+export function pruneTemporary(dirs:string[],now=Date.now()){
+ for(const dir of dirs){
+  let names:string[];
+  try{if(!fs.lstatSync(dir).isDirectory())continue;names=fs.readdirSync(dir);}catch{continue;}
+  for(const name of names){
+   if(!temporaryFile.test(name))continue;
+   const file=path.join(dir,name);
+   try{const stat=fs.lstatSync(file);if(stat.isFile()&&now-stat.mtimeMs>3600000)fs.unlinkSync(file);}catch{/* Retry at the next start. */}
+  }
+ }
+}
 export function pruneDiagnostics(data:string){const dir=path.join(data,'diagnostics');if(!fs.existsSync(dir))return;for(const n of fs.readdirSync(dir))if(/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)&&Date.now()-Date.parse(n.slice(0,10))>7*86400000)try{fs.unlinkSync(path.join(dir,n));}catch{}}

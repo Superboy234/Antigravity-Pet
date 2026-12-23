@@ -1,7 +1,6 @@
-import fs from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {UUID} from './core';
-import {atomic,read} from './io';
+import {atomic,readStrict,UnreadableData} from './io';
 
 type Status='pending'|'confirmed'|'failed'|'unknown';
 type Phase='intent'|'creating'|'created'|'sending'|'finished';
@@ -26,11 +25,13 @@ const validCode=(value:unknown):value is string=>typeof value==='string'&&/^[a-z
 export class ChatReceipts {
  private rows:ChatReceipt[];
  constructor(private file:string){
-  const raw=read<unknown>(file,undefined);
-  if(raw===undefined&&!fs.existsSync(file)){this.rows=[];return;}
+  let raw:unknown;
+  try{raw=readStrict(file);}
+  catch(error){throw error instanceof UnreadableData?new UnreadableData('無法讀取既有傳送紀錄，資料檔已保留'):error;}
+  if(raw===undefined){this.rows=[];return;}
   if(!Array.isArray(raw)||raw.some(r=>!r||!isCid(r.operationId)||r.target!==undefined&&!isCid(r.target)||
      r.cid!==undefined&&!isCid(r.cid)||!statuses.has(r.status)||!phases.has(r.phase)||!validCode(r.code)||!Number.isFinite(r.at)))
-   throw Error('無法讀取既有傳送紀錄，資料檔已保留');
+   throw new UnreadableData('無法讀取既有傳送紀錄，資料檔已保留');
   this.rows=raw.map(r=>r.status==='pending'?{...r,status:'unknown',code:'interrupted-result-unknown'}:r);
  }
  latest(target?:string){
@@ -79,7 +80,7 @@ export class ChatReceipts {
  private commit(rows:ChatReceipt[]){
   let kept=0;
   const bounded=rows.filter(r=>unresolved(r)||kept++<128);
-  atomic(this.file,bounded);
+  atomic(this.file,bounded,true);
   this.rows=bounded;
  }
 }

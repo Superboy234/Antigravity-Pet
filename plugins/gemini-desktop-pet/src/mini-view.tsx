@@ -2,6 +2,7 @@ import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {ContextItem,FileTransferSource,Project} from './bridge';
 import {PromptFields} from './prompt-fields';
 import {Icon} from './icons';
+import {candidateRows,carryDismissed,closesPicker,findTrigger,firstEnabled,transferRoom,type Dismissed,type Results,type Row,type TransferRoom} from './panel-logic';
 import {conversationTitle} from './core';
 import type {ChatReceipt} from './chat-receipts';
 import {miniComposerChromeHeight,miniComposerMaxHeight,miniDraftMinHeight,notificationWidth,type Rect} from './geometry';
@@ -10,6 +11,7 @@ const run=(op:string,p?:unknown)=>window.pet.invoke(op,p);
 const round2=(v:number)=>Math.round(v*100)/100;
 const entries=[['file','檔案'],['folder','資料夾'],['mention','提及'],['operation','操作'],['browser','瀏覽器']] as const;
 const COMPACT_MIN_HEIGHT=40;
+const TARGET_LINE_HEIGHT=18;
 const COMPACT_RADIUS=20;
 const EXPANDED_RADIUS=20;
 const ACRYLIC_RADIUS=8;
@@ -38,7 +40,6 @@ function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
  return true;
 }
 
-type Row=ContextItem|(Project&{disabled?:boolean})|{id:string;label:string;projectCategory:true;disabled:boolean};
 type Menu='plus'|'mention'|'operation'|'browser'|'project'|'prompt'|null;
 export type TransferState={busy:true}|{busy:false;items:ContextItem[];code?:string};
 
@@ -75,22 +76,26 @@ export function MiniView({data}:{data:any}){
  const [project,setProject]=useState<Project|null>(null);
  const [menu,setMenu]=useState<Menu>(null);
  const [query,setQuery]=useState('');
- const [results,setResults]=useState<{key:string;rows:Row[];failed:boolean}>();
+ const [results,setResults]=useState<Results>();
  const [highlight,setHighlight]=useState(-1);
  const [busy,setBusy]=useState(false);
  const [message,setMessage]=useState('');
  const [inFlightNotice,setInFlightNotice]=useState(false);
  const [prompt,setPrompt]=useState<ContextItem>();
+ const [promptDirty,setPromptDirty]=useState(false);
  const [importing,setImporting]=useState(false);
  const [draftHeight,setDraftHeight]=useState(miniDraftMinHeight);
  const [fadeBelow,setFadeBelow]=useState(false);
  const [checking,setChecking]=useState(false);
+ // Text the user did not type into this view just now covers the placeholder that names the target.
+ const [restored,setRestored]=useState(()=>typeof data.miniDraft==='string'&&!!data.miniDraft);
 
  const list=useRef<HTMLDivElement>(null);
  const input=useRef<HTMLTextAreaElement>(null);
  const pending=useRef(false);
  const composing=useRef(false);
  const trigger=useRef<{start:number;end:number}|null>(null);
+ const dismissed=useRef<Dismissed>({text:'',starts:[]});
  const unconfirmedDraft=useRef<{id:string;text:string;attached:string[]}|undefined>(undefined);
  const generation=useRef(data.bridgeGeneration);
  const appliedMiniDraft=useRef<string|undefined>(typeof data.miniDraft==='string'&&data.miniDraft?data.miniDraft:undefined);
@@ -149,11 +154,14 @@ export function MiniView({data}:{data:any}){
   data.health['bridge-native']?.ok===false?'尚未連上 Antigravity':
   data.miniTarget?'暫時無法回覆此對話':'目前無法建立新對話';
  const canQuery=menu==='project'?canProject&&canListProjects:menu==='browser'?canBrowser:menu&&menu!=='plus'&&menu!=='prompt'&&data.capabilities.nativePlus[menu];
- const queryKey=JSON.stringify([menu,query,project?.id,data.miniTarget,canQuery,canProject,canListProjects]);
- const candidates=results?.key===queryKey?results.rows:[];
+ // Projects are filtered here, so typing must not request the list again.
+ const queryKey=JSON.stringify([menu,menu==='project'?'':query,project?.id,data.miniTarget,canQuery,canProject,canListProjects]);
+ const resolved=results?.key===queryKey;
+ const listed=results&&results.menu===menu?candidateRows(menu,menu==='project'?query:results.query,results.rows,canProject&&canListProjects):[];
+ const candidates=resolved?listed:[];
  const remaining=5-items.filter(item=>item.kind==='file').length;
- const transferCapacity=useRef<(source:FileTransferSource)=>number>(()=>0);
- transferCapacity.current=source=>canSend&&!busy&&!importing&&menu!=='prompt'&&data.capabilities.fileTransfers?.includes(source)?remaining:0;
+ const transferCapacity=useRef<(source:FileTransferSource)=>TransferRoom>(()=>0);
+ transferCapacity.current=source=>transferRoom(canSend&&!busy&&!importing&&menu!=='prompt',!!data.capabilities.fileTransfers?.includes(source),remaining);
 
  const {area,scaleFactor}=data.layout;
  const width=notificationWidth(area.width,scaleFactor);
@@ -161,17 +169,20 @@ export function MiniView({data}:{data:any}){
  const showReceipt=!!receipt&&!receipt.dismissed&&(receipt.status==='confirmed'||data.miniUnknown);
  const mode=menu?'menu':attachments.length||project||message||busy||importing||data.miniPreviousSend||showReceipt||inFlightNotice||unavailable&&text?'details':'compact';
  const chromeHeight=Math.max(12,Math.min(miniComposerChromeHeight,COMPACT_MIN_HEIGHT-miniDraftMinHeight));
- const maxDraftHeight=Math.max(miniDraftMinHeight,Math.min(miniComposerMaxHeight,area.height)-chromeHeight);
- const height=mode==='compact'?Math.min(Math.max(COMPACT_MIN_HEIGHT,draftHeight+chromeHeight),area.height):undefined;
+ const showTarget=mode==='compact'&&restored&&!!text;
+ const targetHeight=showTarget?TARGET_LINE_HEIGHT:0;
+ const maxDraftHeight=Math.max(miniDraftMinHeight,Math.min(miniComposerMaxHeight,area.height)-chromeHeight-targetHeight);
+ const height=mode==='compact'?Math.min(Math.max(COMPACT_MIN_HEIGHT,draftHeight+chromeHeight)+targetHeight,area.height):undefined;
 
- const liveRef=useRef({inFlight,importing,hasDraft,mode,height});
- liveRef.current={inFlight,importing,hasDraft,mode,height};
+ const keepPrompt=menu==='prompt'&&promptDirty;
+ const liveRef=useRef({inFlight,importing,hasDraft,keepPrompt,mode,height,text});
+ liveRef.current={inFlight,importing,hasDraft,keepPrompt,mode,height,text};
 
  const restoreInteractive=()=>{
   const node=panel.current;
   if(node)node.inert=false;
   closing.current=false;
-  requestAnimationFrame(()=>{input.current?.focus();});
+  requestAnimationFrame(()=>{(panel.current?.querySelector<HTMLTextAreaElement>('.prompt-fields textarea')??input.current)?.focus();});
  };
 
  const closeWindow=async(keepDraft:boolean)=>{
@@ -182,10 +193,12 @@ export function MiniView({data}:{data:any}){
    setInFlightNotice(true);
    return;
   }
-  trigger.current=null;
-  setPrompt(undefined);
-  setMenu(null);
-  setQuery('');
+  if(!liveRef.current.keepPrompt){
+   trigger.current=null;
+   setPrompt(undefined);
+   setMenu(null);
+   setQuery('');
+  }
   closing.current=true;
   node.inert=true;
   reportGlassRects([]);
@@ -222,7 +235,7 @@ export function MiniView({data}:{data:any}){
    setInFlightNotice(true);
    return;
   }
-  void closeWindow(liveRef.current.hasDraft).catch(()=>{});
+  void closeWindow(liveRef.current.hasDraft||liveRef.current.keepPrompt).catch(()=>{});
  };
 
  const clearDraft=()=>{
@@ -248,6 +261,7 @@ export function MiniView({data}:{data:any}){
   if(typeof data.miniDraft==='string'&&data.miniDraft&&data.miniDraft!==appliedMiniDraft.current){
    appliedMiniDraft.current=data.miniDraft;
    setText(current=>current.trim()?current:String(data.miniDraft));
+   setRestored(true);
    requestAnimationFrame(()=>{
     const field=input.current;
     if(!field)return;
@@ -289,6 +303,7 @@ export function MiniView({data}:{data:any}){
   window.addEventListener('resize',onResize);
   const offVisibility=window.pet.on('visibility',(visible:boolean)=>{
    if(!visible){reportGlassRects([]);return;}
+   setRestored(!!liveRef.current.text);
    restoreInteractive();
    void run('mini-layout',{mode:liveRef.current.mode,height:liveRef.current.height})
     .then(()=>requestAnimationFrame(syncGlassRects))
@@ -317,6 +332,18 @@ export function MiniView({data}:{data:any}){
   if(items.length||prompt||importing)setMessage(attachmentMessage('attachment-reconnect'));
   setItems([]);setPrompt(undefined);setMenu(null);setResults(undefined);setImporting(false);trigger.current=null;
  },[data.bridgeGeneration]);
+
+ const promptTarget=useRef(data.miniTarget);
+ useLayoutEffect(()=>{
+  if(promptTarget.current===data.miniTarget)return;
+  promptTarget.current=data.miniTarget;
+  setRestored(!!text);
+  if(!prompt)return;
+  setMessage(attachmentMessage('context-expired'));
+  setPrompt(undefined);setMenu(null);trigger.current=null;
+ },[data.miniTarget]);
+
+ useEffect(()=>{if(!text){dismissed.current={text:'',starts:[]};setRestored(false);}},[text]);
 
  useEffect(()=>{
   const draft=unconfirmedDraft.current;
@@ -368,11 +395,10 @@ export function MiniView({data}:{data:any}){
  },[mode,height,menu,data.miniOpen]);
 
  useEffect(()=>{
-  setResults(undefined);setHighlight(-1);
-  if(!menu||menu==='plus'||menu==='prompt')return;
+  if(!menu||menu==='plus'||menu==='prompt'){setResults(undefined);return;}
   let canceled=false;
   const timer=setTimeout(async()=>{
-   let rows:Row[]=[],failed=false;
+   let rows:unknown[]=[],failed=false;
    try{
     if(canQuery){
      const response=menu==='project'?await run('projects'):await run('context-candidates',{kind:menu,query,projectId:project?.id});
@@ -380,22 +406,41 @@ export function MiniView({data}:{data:any}){
     }
    }catch{failed=true;}
    if(canceled)return;
-   if(menu==='project')rows=(rows as Project[]).filter(p=>p.kind!=='outside'&&p.name.toLowerCase().includes(query.toLowerCase())).map(p=>({...p,disabled:p.canApply!==true}));
-   if(menu==='mention'&&canProject&&canListProjects&&(!query||/^(?:project|專案)$/i.test(query)))rows=[{id:'select-project',label:'專案',projectCategory:true,disabled:false},...rows];
-   setResults({key:queryKey,rows,failed});setHighlight(rows.findIndex(row=>!('disabled' in row&&row.disabled)));
-  },query?85:0);
+   if(trigger.current&&closesPicker(document.activeElement===input.current,query,rows,failed)){
+    dismissTrigger();
+    if(input.current&&!composing.current)updateTrigger(input.current);
+    else setMenu(null);
+    return;
+   }
+   setResults({key:queryKey,menu,query,rows,failed});
+  },query&&menu!=='project'?85:0);
   return()=>{canceled=true;clearTimeout(timer);};
  },[queryKey]);
+
+ useLayoutEffect(()=>{setHighlight(firstEnabled(candidates));},[queryKey,query,results]);
 
  useEffect(()=>{list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({block:'nearest'});},[highlight]);
 
  const moveHighlight=(direction:number)=>setHighlight(current=>{if(!candidates.length)return -1;const start=current<0&&direction<0?0:current;for(let step=1;step<=candidates.length;step++){const index=(start+direction*step+candidates.length*2)%candidates.length,row=candidates[index];if(!('disabled' in row&&row.disabled))return index;}return -1;});
+ const dismissTrigger=()=>{
+  const at=trigger.current;
+  if(at)dismissed.current={...dismissed.current,starts:[...dismissed.current.starts,at.start]};
+  trigger.current=null;
+ };
+ const updateTrigger=(field:HTMLTextAreaElement)=>{
+  const end=field.selectionStart;
+  dismissed.current=carryDismissed(dismissed.current,field.value,end);
+  const match=findTrigger(field.value.slice(0,end),dismissed.current.starts);
+  if(match&&data.capabilities.nativePlus[match.kind]&&!busy&&!importing){
+   trigger.current={start:match.start,end};setMenu(match.kind);setQuery(match.query);
+  }else if(trigger.current||menu){trigger.current=null;setMenu(null);}
+ };
  const finishChoice=()=>{const at=trigger.current;if(at){setText(value=>value.slice(0,at.start)+value.slice(at.end));trigger.current=null;}setPrompt(undefined);setMenu(null);setQuery('');input.current?.focus();};
  const addContext=(item:ContextItem)=>{setItems(old=>old.some(x=>x.id===item.id)?old:[...old,item]);finishChoice();};
  const removeContext=(item:ContextItem)=>{
   release([item]);setItems(old=>old.filter(x=>x.id!==item.id));input.current?.focus();
  };
- const cancelPrompt=()=>{trigger.current=null;finishChoice();};
+ const cancelPrompt=()=>{dismissTrigger();finishChoice();};
  const choose=(item:Row)=>{
   if('disabled' in item&&item.disabled)return;
   if('projectCategory' in item){setQuery('');setMenu('project');return;}
@@ -427,6 +472,8 @@ export function MiniView({data}:{data:any}){
    else if(result.code==='browser-command-unavailable')setMessage('瀏覽器指令已變更，請移除後重新選取');
    else if(result.code?.startsWith('browser-'))setMessage('目前對話無法使用瀏覽器，草稿已保留');
    else if(['media-limit','media-type-unverified','model-media-unavailable','media-artifact-unavailable','context-expired'].includes(result.code))setMessage(attachmentMessage(result.code));
+   else if(result.code==='pre-send-unavailable')setMessage('Antigravity 沒有回應，訊息未送出，可以再試一次');
+   else if(result.code==='selected-preferences-unavailable')setMessage('讀不到目前的模型設定，訊息未送出，請稍後再試');
    else setMessage('傳送失敗，文字已保留');
   }catch{setMessage('傳送失敗，文字已保留');}
   finally{pending.current=false;setBusy(false);input.current?.focus();}
@@ -463,9 +510,9 @@ export function MiniView({data}:{data:any}){
  const sendDisabled=!!(menu||busy||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length);
  const sendHint=menu?'請先完成選取':busy||importing||data.miniPreviousSend||data.miniUnknown||unavailable?status:
   sendDisabled?'請先輸入訊息':'傳送訊息 ('+(data.state.settings.sendKey==='ctrl-enter'?'Ctrl + Enter':'Enter')+')';
- const emptyHint=!canQuery?'目前無法使用這項功能':results?.key!==queryKey?'搜尋中…':
+ const emptyHint=!canQuery?'目前無法使用這項功能':!resolved?'搜尋中…':
   results.failed?'未能載入，請稍後再試':query?'找不到符合的項目':'目前沒有可選項目';
- const closeButton=<button type="button" className="mini-close" aria-label={hasDraft?'收合並保留草稿':'關閉迷你聊天'}
+ const closeButton=<button type="button" className="mini-close" aria-label={hasDraft||keepPrompt?'收合並保留草稿':'關閉迷你聊天'}
   disabled={importing} onClick={requestClose}><Icon name="close" size={15}/></button>;
 
  const selectByKey=(e:React.KeyboardEvent)=>{
@@ -475,6 +522,9 @@ export function MiniView({data}:{data:any}){
    e.preventDefault();if(!e.repeat)choose(candidates[highlight]);
   }else if(e.key==='Enter')e.preventDefault();
  };
+ const listAttributes={'aria-controls':'mini-candidate-list','aria-autocomplete':'list' as const,
+  'aria-activedescendant':candidates[highlight]?'mini-candidate-'+highlight:undefined};
+ const listOpen=!!menu&&menu!=='plus'&&menu!=='prompt';
  const cancelMenu=()=>{composing.current=false;cancelPrompt();};
 
  const acrylic=isAcrylicMaterial();
@@ -489,7 +539,7 @@ export function MiniView({data}:{data:any}){
    if(menu)cancelMenu();
    else requestClose();
   }}>
- {mode!=='compact'&&<header><span title={title}>{title}</span>{closeButton}</header>}
+ {(mode!=='compact'||showTarget)&&<header><span title={title}>{title}</span>{mode!=='compact'&&closeButton}</header>}
  {(project||attachments.length>0)&&<div className="context-chips">
   {project&&<button type="button" className="context-chip" disabled={busy} onClick={()=>setProject(null)} aria-label="移除專案">
    <Icon name="folder" size={15}/><span>{project.name}</span><Icon name="close" size={14}/>
@@ -508,17 +558,10 @@ export function MiniView({data}:{data:any}){
  </button>)}</div>}
  <textarea ref={input} style={mode==='compact'?{height:draftHeight}:undefined}
   data-fade-below={mode==='compact'&&fadeBelow?'true':undefined} onScroll={e=>updateFade(e.currentTarget)}
-  autoFocus readOnly={menu==='prompt'} maxLength={16000} aria-label="訊息" aria-describedby={status?'mini-status':undefined}
+  autoFocus readOnly={menu==='prompt'} maxLength={16000} aria-label="訊息" aria-describedby={status?'mini-status':undefined} {...(listOpen?listAttributes:{})}
   placeholder={unavailable||(data.miniTarget?'回覆「'+title+'」…':'開始新對話…')} value={text}
-  onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
-  onChange={e=>{
-   const value=e.target.value;setText(value);
-   const end=e.target.selectionStart,prefix=value.slice(0,end),match=/(?:^|\s)([@/])([^\n]*)$/.exec(prefix);
-   const kind=match?.[1]==='@'?'mention':'operation';
-   if(match&&data.capabilities.nativePlus[kind]&&!busy&&!importing){
-    trigger.current={start:end-match[2].length-1,end};setMenu(kind);setQuery(match[2]);
-   }else if(trigger.current||menu){trigger.current=null;setMenu(null);}
-  }}
+  onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={e=>{composing.current=false;updateTrigger(e.currentTarget);}}
+  onChange={e=>{setText(e.target.value);if(!composing.current)updateTrigger(e.target);}}
   onKeyDown={e=>{
    if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;
    if(menu){selectByKey(e);return;}
@@ -535,7 +578,7 @@ export function MiniView({data}:{data:any}){
  {mode==='compact'&&closeButton}
  </div>
  {menu&&<div className="mini-candidates" role="dialog" aria-label={menu==='prompt'?'MCP 提示參數':'加入內容'}>
- {menu==='prompt'&&prompt?<PromptFields key={prompt.id} item={prompt} onCancel={cancelMenu} onAttached={addContext}/>:
+ {menu==='prompt'&&prompt?<PromptFields key={prompt.id} item={prompt} onCancel={cancelMenu} onAttached={addContext} onDirtyChange={setPromptDirty}/>:
  menu==='plus'?availableEntries.map(([kind,label],index)=><button type="button" className="menu-item" key={kind} autoFocus={index===0} onClick={()=>void entry(kind)}>
   {kind==='operation'||kind==='mention'?<b aria-hidden="true">{kind==='mention'?'@':'/'}</b>:<Icon name={kind==='browser'?'globe':kind} size={16}/>}
   {label}
@@ -543,15 +586,16 @@ export function MiniView({data}:{data:any}){
  <>
   <label className="candidate-search"><Icon name="search" size={16}/>
    <input className="candidate-query" aria-label="搜尋候選" placeholder={'搜尋'+(menu==='project'?'專案':menu==='mention'?'提及':menu==='browser'?'瀏覽器':'操作')} value={query} autoFocus={!trigger.current}
+    role="combobox" aria-expanded={listed.length>0} {...listAttributes}
     onChange={e=>setQuery(e.target.value)} onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
     onKeyDown={e=>{if(!e.nativeEvent.isComposing&&!composing.current&&e.keyCode!==229)selectByKey(e);}}/>
   </label>
-  <div ref={list} className="candidate-list" role="listbox">
-   {candidates.map((item,i)=><button type="button" key={item.id} className={'menu-item '+(i===highlight?'selected':'')} role="option"
-    disabled={'disabled' in item&&item.disabled===true} aria-selected={i===highlight}
+  <div ref={list} id="mini-candidate-list" className="candidate-list" role="listbox" aria-label="候選項目" aria-busy={!resolved} style={resolved?undefined:{opacity:.55}}>
+   {listed.map((item,i)=><button type="button" key={item.id} id={'mini-candidate-'+i} tabIndex={-1} className={'menu-item '+(i===highlight?'selected':'')} role="option"
+    disabled={!resolved||'disabled' in item&&item.disabled===true} aria-selected={i===highlight}
     onMouseEnter={()=>setHighlight(i)} onClick={()=>choose(item)}>{'label' in item?item.label:item.name}</button>)}
   </div>
-  {!candidates.length&&<p role="status" className="candidate-hint">{emptyHint}</p>}
+  {!listed.length&&<p role="status" className="candidate-hint">{emptyHint}</p>}
  </>}
  </div>}
  {status&&<span id="mini-status" className="send-status" role="status">{status}</span>}

@@ -1,14 +1,64 @@
-import fs from 'node:fs';import path from 'node:path';import {execFile} from 'node:child_process';import {read} from './storage';import {Platform} from './service';import {UUID} from './protocol';
+import fs from 'node:fs';import path from 'node:path';import {execFile,spawn,type ChildProcessByStdio} from 'node:child_process';import type {Readable,Writable} from 'node:stream';import {read} from './storage';import {Platform} from './service';import {UUID} from './protocol';
 import type {ImageBytes} from './context';
 import {prepareVideoAttachment,videoTools,type VideoRuntimes} from './video-attachment';
 import {BRIDGE_VERSION,desktopScopedProfileForFingerprint} from './version';
 const IMAGE_HELPER='image_attachment.py';
+type ObserverChild=ChildProcessByStdio<Writable,Readable,null>;
+export class ObserverWorker {
+ private child?:ObserverChild;private buffer='';private served=0;private unanswered=0;private disposed=false;
+ private pending?:(value?:unknown)=>void;private queue:Promise<unknown>=Promise.resolve();
+ constructor(private command:string,private args:string[],private limits:{timeout?:number;recycle?:number}={}){}
+ get unsupported(){return this.unanswered>=2;}
+ request():Promise<any>{const next=this.queue.then(()=>this.exchange());this.queue=next.catch(()=>{});return next;}
+ dispose(){this.disposed=true;this.retire();}
+ private exchange(){
+  return new Promise<unknown>((resolve,reject)=>{
+   if(this.disposed){reject(Error('platform-unavailable'));return;}
+   // The worker is unreferenced, so this timer alone keeps a waiting caller's process alive.
+   const timer=setTimeout(()=>this.fail(),this.limits.timeout??15000);
+   this.pending=value=>{this.pending=undefined;clearTimeout(timer);if(value)resolve(value);else reject(Error('platform-result-unconfirmed'));};
+   try{(this.child??=this.start()).stdin.write('observe\n');}catch{this.retire();}
+  });
+ }
+ private start(){
+  const child:ObserverChild=spawn(this.command,this.args,{windowsHide:true,stdio:['pipe','pipe','ignore']});
+  this.buffer='';this.served=0;
+  child.on('error',()=>{if(this.child===child)this.retire();});
+  child.on('close',()=>{if(this.child===child)this.fail();});
+  child.stdin.on('error',()=>{/* The close event settles the request. */});
+  child.stdout.on('error',()=>{if(this.child===child)this.retire();});
+  child.stdout.setEncoding('utf8').on('data',(chunk:string)=>{if(this.child===child)this.receive(chunk);});
+  child.unref();for(const pipe of [child.stdin,child.stdout])(pipe as unknown as {unref?():void}).unref?.();
+  return child;
+ }
+ private receive(chunk:string){
+  this.buffer+=chunk;
+  const end=this.buffer.indexOf('\n');
+  // Unrequested or trailing output would be mistaken for the reply to a later request.
+  if(!this.pending||this.buffer.length>65536||(end>=0&&end!==this.buffer.length-1)){this.fail();return;}
+  if(end<0)return;
+  let value:unknown;try{value=JSON.parse(this.buffer);}catch{/* Handled as a protocol failure. */}
+  this.buffer='';
+  if(value===null||typeof value!=='object'){this.fail();return;}
+  this.unanswered=0;this.served++;
+  const settle=this.pending;
+  if(this.served>=(this.limits.recycle??2000)){this.pending=undefined;this.retire();}
+  settle(value);
+ }
+ // Workers that never answer, whether they exit, hang or send malformed output, end in one-shot mode.
+ private fail(){if(this.child&&!this.served)this.unanswered++;this.retire();}
+ private retire(){
+  const child=this.child;this.child=undefined;this.buffer='';
+  if(child){child.stdin.end();child.stdout.destroy();child.kill();}
+  this.pending?.();
+ }
+}
 export class WindowsPlatform implements Platform {
- private python:string;private root=path.resolve(__dirname,'../platform');
+ private python:string;private observer?:ObserverWorker;private disposed=false;
  private desktopProfile:ReturnType<typeof desktopScopedProfileForFingerprint>;
  private navigationInProgress=false;
  private imageInProgress=false;
- constructor(private data:string){this.python=process.env.AGY_BRIDGE_PYTHON||read<any>(path.join(data,'runtime-config.json'),{}).python||'';}
+ constructor(private data:string,private root=path.resolve(__dirname,'../platform')){this.python=process.env.AGY_BRIDGE_PYTHON||read<any>(path.join(data,'runtime-config.json'),{}).python||'';}
  private runtimeAvailable(script:string){return process.platform==='win32'&&!!this.python&&fs.existsSync(this.python)&&fs.existsSync(path.join(this.root,script));}
  available(){return this.runtimeAvailable('navigate.py');}
  imagesAvailable(){return this.runtimeAvailable(IMAGE_HELPER);}
@@ -70,5 +120,11 @@ export class WindowsPlatform implements Platform {
    return {observedAt};
   }finally{this.navigationInProgress=false;}
  }
- async observe():Promise<any>{try{const r=await this.call('observe.py');return {ok:true,...(typeof r.foreground==='boolean'?{foreground:r.foreground}:{}),...(UUID.test(r.cid??'')?{cid:r.cid}:{}),...(['waiting','error'].includes(r.state)?{state:r.state}:{}),source:'visible-ui'};}catch{return {ok:false,code:'visible-ui-unavailable'};}}
+ private observation(){
+  if(this.disposed||!this.runtimeAvailable('observe.py'))return Promise.reject(Error('platform-unavailable'));
+  const observer=this.observer??=new ObserverWorker(this.python,[path.join(this.root,'observe.py'),'--serve']);
+  return observer.unsupported?this.call('observe.py'):observer.request();
+ }
+ dispose(){this.disposed=true;this.observer?.dispose();}
+ async observe():Promise<any>{try{const r=await this.observation();if(r.ok!==true)throw Error('platform-result-unconfirmed');return {ok:true,...(typeof r.foreground==='boolean'?{foreground:r.foreground}:{}),...(UUID.test(r.cid??'')?{cid:r.cid}:{}),...(['waiting','error'].includes(r.state)?{state:r.state}:{}),source:'visible-ui'};}catch{return {ok:false,code:'visible-ui-unavailable'};}}
 }

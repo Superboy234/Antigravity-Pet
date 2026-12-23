@@ -938,15 +938,25 @@
   gap: 8px;
   flex: none;
   touch-action: pan-y;
-  will-change: transform;
   transition:
     transform 200ms var(--ease-out),
     opacity 180ms ease;
 }
 
+/* 32px = two 16px .card-copy lines, so skipped rows keep the exact row height */
+.notice-row.card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
+}
+
 .activity-expanded-card {
   flex-direction: column;
   align-items: stretch;
+  will-change: auto;
+}
+
+:is(.notice-row.card, .activity-expanded-card):is([data-swiping="true"], [data-dismissing="true"]) {
+  will-change: transform;
 }
 
 .notice-row.card[data-swiping="true"],
@@ -1116,6 +1126,21 @@
   margin: 4px 6px;
   border: 0;
   background: var(--codex-border-subtle);
+}
+
+:root[data-window-hidden] .activity-card[data-loading="true"] .card-copy :is(strong, span),
+:root[data-window-hidden] .activity-card .card-copy[data-loading="true"] :is(strong, span) {
+  animation-play-state: paused;
+}
+
+/* Forced colors drop the gradient but keep the transparent text fill */
+@media (forced-colors: active) {
+  .activity-card[data-loading="true"] .card-copy :is(strong, span),
+  .activity-card .card-copy[data-loading="true"] :is(strong, span) {
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
 }
 
 /* Reduced motion shimmer safeguard */

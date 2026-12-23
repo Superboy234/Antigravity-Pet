@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {test} from 'node:test';
+import {createTestDirectory} from './scratch';
 import {CompanionRouter, MockCompanion, mockFile} from '../companion-backend';
 import {
   isContainer, isDescription, isEventPage, isHistory, isReceipt, PAGE_SIZE,
@@ -10,9 +11,7 @@ import {
 } from '../companion-contract';
 
 function fixture() {
-  const root = path.resolve(__dirname, '../../../../.work/qa/companion');
-  fs.mkdirSync(root, {recursive: true});
-  return path.join(fs.mkdtempSync(path.join(root, 'bridge-test-')), 'backend.json');
+  return path.join(createTestDirectory(), 'backend.json');
 }
 function input(backend: MockCompanion): TurnInput {
   const containers = backend.handle(randomUUID(), 'backend.v1.containers.list', undefined);

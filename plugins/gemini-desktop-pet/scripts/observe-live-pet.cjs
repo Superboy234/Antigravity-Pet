@@ -12,7 +12,8 @@ async function main(){
  const child=spawn(exe,[path.join(root,'dist/main.js')],{cwd:root,windowsHide:false,stdio:'ignore',env:{...process.env,GEMINI_PET_TEST:'1',GEMINI_PET_TEST_CID:cid,GEMINI_PET_DATA:data,AGY_BRIDGE_DATA:path.join(work,'bridge-live-data'),AGY_BRIDGE_PIPE_SCOPE:'gemini-v3-live'}}),terminal=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
  function inbox(event){const dir=path.join(data,'inbox');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,randomUUID()+'.json'),JSON.stringify({event}));}
  try{
-  const state=await until(()=>{const v=read(path.join(data,'state.json'));return v?.conversations[cid]?.state==='done'&&v.conversations[cid].answer.includes(attempt.end)&&v;});
+  // Answers are never saved. The saved card text starts with the reply, which is only the marker.
+  const state=await until(()=>{const v=read(path.join(data,'state.json'));return v?.conversations[cid]?.state==='done'&&v.conversations[cid].caption.includes(attempt.end)&&v;});
   const at=Date.now();inbox('test-inspect');const ui=await until(()=>{const v=read(path.join(data,'ui-test-observation.json'));return v?.at>=at&&v;});
   const report={at:new Date().toISOString(),scope:'Real App event buffer through managed bridge and real isolated Electron pet; read-only replay, no new message/navigation',cid,state:state.conversations[cid].state,finalMarkerPresent:true,targetOnly:Object.keys(state.conversations).every(id=>id===cid),completionNotices:state.notices.filter(n=>n.cid===cid&&n.kind==='done').length,bridgeConnected:ui.connection?.ok===true,animationAction:ui.action,mainVisible:ui.main?.visible===true};
   inbox('quit');const timer=setTimeout(()=>child.kill(),8000);report.terminal=await terminal;clearTimeout(timer);report.passed=report.targetOnly&&report.bridgeConnected&&report.animationAction==='done'&&report.completionNotices<=1&&report.terminal.code===0;

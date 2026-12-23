@@ -1,15 +1,18 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {ContextItem} from './bridge';
 
-export function PromptFields({item,onCancel,onAttached}:{
- item:ContextItem;onCancel:()=>void;onAttached:(item:ContextItem)=>void;
+export function PromptFields({item,onCancel,onAttached,onDirtyChange}:{
+ item:ContextItem;onCancel:()=>void;onAttached:(item:ContextItem)=>void;onDirtyChange?:(dirty:boolean)=>void;
 }){
  const fields=item.promptArguments??[];
  const [values,setValues]=useState<string[]>(()=>fields.map(()=>''));
  const [saving,setSaving]=useState(false),[error,setError]=useState(false);
  const pending=useRef(false),active=useRef(true);
  const missingRequired=fields.some((field,i)=>field.required&&!values[i].trim());
+ const dirty=values.some(value=>value!=='');
  useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
+ useLayoutEffect(()=>{onDirtyChange?.(dirty);},[dirty]);
+ useLayoutEffect(()=>()=>onDirtyChange?.(false),[]);
 
  const attach=async()=>{
   if(pending.current||missingRequired)return;

@@ -22,7 +22,8 @@ export async function verifyCreatedRoute(rpc: RpcClient, cid: string, nativeEnvU
   return {workspaceUris};
 }
 
-export async function registerConversation(rpc: RpcClient, cid: string, text: string, workspaceUris: string[], projectId?: string) {
+export async function registerConversation(rpc: RpcClient, cid: string, text: string, workspaceUris: string[], projectId?: string,
+  {annotationOptional = false} = {}) {
   const createdTime = new Date().toISOString();
   // The sidebar entry comes from the native summary. Merge recency into existing annotations.
   await rpc.call('JetboxWriteSummary', {cascadeId: cid, summary: {
@@ -31,5 +32,8 @@ export async function registerConversation(rpc: RpcClient, cid: string, text: st
     lastUserInputTime: createdTime, createdTime, cloud: false,
     trajectoryMetadata: {projectId: projectId ?? OUTSIDE_PROJECT, workspaceUris},
   }});
-  await rpc.call('UpdateConversationAnnotations', {cascadeIds: [cid], annotations: {lastUserViewTime: createdTime}, mergeAnnotations: true});
+  const annotation = {cascadeIds: [cid], annotations: {lastUserViewTime: createdTime}, mergeAnnotations: true};
+  // Companion recovery depends on this acknowledgement; for a plain chat it only sets the viewed time.
+  if (annotationOptional) await rpc.call('UpdateConversationAnnotations', annotation, 2000).catch(() => undefined);
+  else await rpc.call('UpdateConversationAnnotations', annotation);
 }

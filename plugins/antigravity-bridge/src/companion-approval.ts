@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {COMPANION_VERSION, isRecord, type CompanionDescription} from './companion-contract';
-import {BRIDGE_VERSION, DESKTOP_2321_HASH, DESKTOP_2340_HASH, DESKTOP_2340_ZH_CN_HASH, DESKTOP_2351_HASH} from './version';
+import {BRIDGE_VERSION, DESKTOP_2321_HASH, DESKTOP_2340_HASH, DESKTOP_2340_ZH_CN_HASH, DESKTOP_2351_HASH, DESKTOP_2400_HASH} from './version';
 
 export const COMPANION_APPROVAL_FILE = 'validated-companion.json';
 export const NATIVE_ADAPTER_VERSION = 1;
@@ -25,17 +25,36 @@ const nativeDesktops = [NATIVE_DESKTOP_2321, NATIVE_DESKTOP_2340, NATIVE_DESKTOP
   {...NATIVE_DESKTOP_2340, asar: DESKTOP_2340_ZH_CN_HASH}];
 type NativeDesktop = {executable: string; asar: string; languageServer: string};
 
+// An isolated QA run may identify this build. Managed approval still uses nativeDesktops only.
+export const QA_DESKTOP_2400 = {
+  executable: '9e84b585134a02748a98de45fc8218fb995abc6bd15a48bb3ed667565d05306f',
+  asar: DESKTOP_2400_HASH,
+  languageServer: '9120f81fc34ad378eabe75d378384c25397c9d8c1a58cc0de1538afad9e49489',
+} as const;
+
+export function matchesQaDesktop(desktop: NativeDesktop): boolean {
+  return matchesNativeDesktop(desktop) || (desktop.executable === QA_DESKTOP_2400.executable &&
+    desktop.asar === QA_DESKTOP_2400.asar && desktop.languageServer === QA_DESKTOP_2400.languageServer);
+}
+
 export function matchesNativeDesktop(desktop: NativeDesktop): boolean {
   return nativeDesktops.some(expected => desktop.executable === expected.executable && desktop.asar === expected.asar &&
     desktop.languageServer === expected.languageServer);
 }
 
-export function nativeDesktopIdentity(resources: string): NativeDesktop {
+export function nativeDesktopIdentity(resources: string, asar = nativeFileSha256(path.join(resources, 'app.asar'))): NativeDesktop {
   return {
     executable: nativeFileSha256(path.join(resources, '../Antigravity.exe')),
-    asar: nativeFileSha256(path.join(resources, 'app.asar')),
+    asar,
     languageServer: nativeFileSha256(path.join(resources, 'bin/language_server.exe')),
   };
+}
+
+/** Rejects an unlisted App by its small archive before hashing both large executables. */
+export function managedDesktopIdentity(resources: string): NativeDesktop {
+  const asar = nativeFileSha256(path.join(resources, 'app.asar'));
+  if (!nativeDesktops.some(expected => expected.asar === asar)) throw Error('companion-native-fingerprint-mismatch');
+  return nativeDesktopIdentity(resources, asar);
 }
 
 const eligibleCapabilities = [

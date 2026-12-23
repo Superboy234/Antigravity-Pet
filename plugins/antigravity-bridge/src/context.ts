@@ -88,20 +88,36 @@ export class ContextStore {
   const item={id:randomUUID(),kind,label:label.slice(0,240),...(disabled?{disabled:true}:{}),...(category?{category}:{}),...(promptArguments?{promptArguments}:{})};
   if(payload.disabled||payload.category)return item;
   const now=Date.now();
-  const candidateKey=candidate?createHash('sha256').update(JSON.stringify([kind,item.label,scope,browserCid,query?.cid,query?.projectId])).digest('hex'):undefined;
+  // A search row can carry query-dependent fields; its file is the identity.
+  const target=scope?.file??scope?.directory;
+  const candidateKey=candidate?createHash('sha256').update(JSON.stringify([kind,item.label,target?[scope?.file?'file':'directory',target.absoluteUri]:scope,browserCid,query?.cid,query?.projectId])).digest('hex'):undefined;
   let bufferedBytes=0;
-  for(const [id,entry] of this.entries){
-   if(now-entry.at>3600000){this.entries.delete(id);continue;}
-   if(candidateKey&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;return entry.item;}
+  this.prune(now);
+  for(const entry of this.entries.values()){
+   if(candidateKey&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;if(target)entry.scope=scope;return entry.item;}
    if(media&&entry.media)bufferedBytes+=sizeOf(entry.media);
   }
   if(media&&bufferedBytes+sizeOf(media)>64*MIB)throw Error('media-buffer-limit');
-  if(this.entries.size>=1000)throw Error('context-limit');
+  if(this.entries.size>=1000)this.evictCandidate(owner);
   this.entries.set(item.id,{owner,at:now,item,scope,media,candidateKey,browserCid,query,extension,transfer});return item;
  }
+ /** Search results are replaceable; media, folders and configured prompts are not. */
+ private evictCandidate(owner:string){
+  let victim:[string,Stored]|undefined;
+  for(const row of this.entries){
+   if(!row[1].candidateKey)continue;
+   const own=row[1].owner===owner,victimOwn=victim?.[1].owner===owner;
+   // Reused candidates refresh their time in place, so Map order is not age.
+   if(!victim||own&&!victimOwn||own===victimOwn&&row[1].at<victim[1].at)victim=row;
+  }
+  if(!victim)throw Error('context-limit');
+  this.entries.delete(victim[0]);
+ }
+ prune(now=Date.now()){for(const [id,entry] of this.entries)if(now-entry.at>3600000)this.entries.delete(id);}
  private entry(owner:string,id:string){
   const e=this.entries.get(id);
-  if(!e||e.owner!==owner||Date.now()-e.at>3600000)throw Error('context-expired');
+  if(!e||e.owner!==owner)throw Error('context-expired');
+  if(Date.now()-e.at>3600000){this.entries.delete(id);throw Error('context-expired');}
   return e;
  }
  resolve(owner:string,ids:string[]=[]){

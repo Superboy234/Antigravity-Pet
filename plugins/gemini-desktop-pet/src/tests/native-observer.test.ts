@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';
-import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver} from '../native-observer';
+import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver,observedIds} from '../native-observer';
 const cid='00000000-0000-4000-8000-000000000003';
 const snapshot=(extra:Partial<NativeActivityObservation>={}):NativeActivityObservation=>({cid,source:'native-summary',observedAt:2000,present:true,state:'working',mode:'background',backgroundTaskCount:2,...extra});
 
@@ -95,4 +95,45 @@ test('native polling rotates across more than 32 pending conversations',async()=
   await observer.refresh();assert.equal(seen.size,32);
   await observer.refresh();assert.equal(seen.size,35);
  }finally{observer.close();}
+});
+
+test('live conversations are read every round while old unknown ones get a slow lane',async()=>{
+ const ids=(n:number)=>Array.from({length:n},()=>randomUUID()),live=ids(2),stale=ids(75);
+ const batches:string[][]=[];let groups={live,rest:[] as string[],stale},clock=0,ok=true;
+ const observer=new NativeObserver({enabled:()=>true,now:()=>clock,known:()=>groups,accept:()=>{},health:()=>{},
+  read:async cids=>{batches.push(cids);return ok?{status:'confirmed',value:[]}:{status:'failed'};}});
+ const round=async()=>{const before=batches.length;await observer.refresh();clock+=5000;return batches[before];};
+ try{
+  const first=[await round(),await round(),await round()];
+  for(const batch of first){assert.ok(batch.length<=32);for(const id of live)assert.ok(batch.includes(id));}
+  assert.equal(new Set(first.flat()).size,77);
+  assert.deepEqual(await round(),live);
+  groups={live:[],rest:[],stale};
+  assert.equal(await round(),undefined);
+  clock+=60000;assert.equal((await round()).length,32);assert.equal(await round(),undefined);
+  // A failed read does not count as a visit, and a reconnect checks every row again.
+  clock+=60000;ok=false;assert.equal((await round()).length,32);ok=true;assert.equal((await round()).length,32);
+  batches.length=0;observer.reset();await new Promise(resolve=>setImmediate(resolve));await round();await round();
+  assert.equal(new Set(batches.flat()).size,75);
+  // A row that was live in between is due at once, whatever its age.
+  groups={live:[stale[0]],rest:[],stale:stale.slice(1)};await round();
+  groups={live:[],rest:[],stale};assert.deepEqual(await round(),[stale[0]]);
+ }finally{observer.close();}
+});
+
+test('no group starves when all of them are crowded',async()=>{
+ const ids=(n:number)=>Array.from({length:n},()=>randomUUID()),groups={live:ids(30),rest:ids(40),stale:ids(10)},seen=new Set<string>();
+ const observer=new NativeObserver({enabled:()=>true,known:()=>groups,accept:()=>{},health:()=>{},
+  read:async cids=>{assert.equal(cids.length,32);assert.equal(new Set(cids).size,32);for(const id of cids)seen.add(id);return {status:'confirmed',value:[]};}});
+ try{for(let n=0;n<10;n++)await observer.refresh();assert.equal(seen.size,80);}finally{observer.close();}
+});
+
+test('conversations are grouped by how soon the native state matters',()=>{
+ const s=initial(),now=10*86400000,id=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
+ const add=(n:number,state:string,age:number,source='hook')=>{
+  s.conversations[id(n)]={cid:id(n),state,at:now-age,source,title:'',answer:'',caption:'',draft:'',unread:false,dismissedAt:0,history:[]} as any;
+ };
+ add(1,'working',2*86400000);add(2,'idle',1000,'native-summary');add(3,'idle',1000);add(4,'unknown',3600000);
+ add(5,'unknown',5*86400000);add(6,'unknown',5*86400000);add(7,'waiting',10);s.settings.excluded=[id(7)];
+ assert.deepEqual(observedIds(s,new Map([[id(6),{}]]),[id(9)],now),{live:[id(2),id(1),id(6)],rest:[id(4),id(9)],stale:[id(5)]});
 });

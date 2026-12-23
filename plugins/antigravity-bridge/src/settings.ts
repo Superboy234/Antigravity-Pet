@@ -1,18 +1,26 @@
 import {modelValues} from './model-values';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {RpcClient} from './context';
+async function selectedPreferences(rpc:RpcClient,strict:boolean){
+ if(!rpc.selectedPreferences)return {};
+ for(let attempt=0;;attempt++)try{return await rpc.selectedPreferences()??{};}
+ catch{if(!strict)return {};if(attempt)throw Error('selected-preferences-unavailable');}
+}
 /** Pick only model/policy preferences; do not copy prompts, custom tools,
- * credentials, MCP configs, sidecar environments or arbitrary native config. */
-export async function cascadeConfig(rpc:RpcClient,projectId?:string){
+ * credentials, MCP configs, sidecar environments or arbitrary native config.
+ * A send is strict: other stores may hold a different model or a looser policy
+ * than the app selection, so they only fill fields the live state leaves out. */
+export async function cascadeConfig(rpc:RpcClient,projectId?:string,{strict=false}={}){
  const config:any={plannerConfig:{supportsLatexRendering:true},conversationHistoryConfig:{}};
- let native:any={};try{native=(await rpc.call('GetUserSettings',{})).userSettings??{};}catch{}
+ const [native,selected,response]:any[]=await Promise.all([
+  rpc.call('GetUserSettings',{}).then(value=>value.userSettings??{}).catch(()=>({})),
+  selectedPreferences(rpc,strict),projectId?rpc.call('ReadProject',{id:projectId}):undefined,
+ ]);
  let local:any={};try{local=JSON.parse(fs.readFileSync(path.join(os.homedir(),'.gemini/config/config.json'),'utf8').replace(/^\uFEFF/,'')).userSettings??{};}catch{}
- let selected:any={};try{selected=await rpc.selectedPreferences?.()??{};}catch{}
  const plan=modelNumber(selected.model??native.lastSelectedCascadeModel);if(plan!==undefined)config.plannerConfig.planModel=plan;
  const policy=normalizePolicy(selected.policy??local.autoExecutionPolicy??native.cascadeAutoExecutionPolicy);
  if(typeof policy==='number'&&[1,2,3,4].includes(policy))config.plannerConfig.toolConfig={runCommand:{autoCommandConfig:{autoExecutionPolicy:policy}}};
  let review=normalizeReview(selected.review??local.artifactReviewMode??native.artifactReviewMode);
  if(projectId){
-  const response=await rpc.call('ReadProject',{id:projectId});
   if(response?.notFoundOnDisk===true||response?.project?.id!==projectId)throw Error('project-settings-unavailable');
   const mode=normalizeReview(response.project.settings?.artifactReviewMode);
   if(mode&&[1,2,3].includes(mode))review=mode;
@@ -36,7 +44,7 @@ export async function modelCatalog(rpc: RpcClient): Promise<any[] | undefined> {
 
 /** A recognized enum value can still be missing from this account's model catalogue. */
 export async function companionCascadeConfig(rpc: RpcClient, projectId: string) {
- const config = await cascadeConfig(rpc, projectId);
+ const config = await cascadeConfig(rpc, projectId, {strict: true});
  const selected = modelNumber(config.plannerConfig.planModel);
  if (selected === undefined) throw Error('companion-native-model-unavailable');
  const configs = await modelCatalog(rpc);

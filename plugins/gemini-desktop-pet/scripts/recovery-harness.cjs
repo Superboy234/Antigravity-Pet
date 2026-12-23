@@ -1,4 +1,5 @@
 // Real, isolated bridge process + real Electron pet; synthetic hooks only.
+// Reads the saved state, which holds no history or answers, so duplicates are checked on notices only.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process'),{randomUUID}=require('node:crypto');
 const root=path.resolve(__dirname,'..'),bridgeRoot=path.resolve(root,'../antigravity-bridge');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -33,11 +34,11 @@ async function main(){
   await until(()=>read(path.join(petData,'runtime.json'))?.pid);await connected();
   emit(cids[0],'task-a',t,'PreInvocation');await until(()=>load()?.conversations[cids[0]]?.state==='thinking');emit(cids[1],'task-b',t+1,'PreToolUse',{tool:'request_user_input'});emit(cids[2],'task-c',t+2,'Stop',{fullyIdle:false});
   let s=await until(()=>{const v=load();return v&&cids.every((cid,i)=>v.conversations[cid]?.state===['thinking','waiting','working'][i])&&v;});
-  const history=cids.map(cid=>s.conversations[cid].history.length),notices=s.notices.length;const initialPrimary=preferred(s)?.cid;lifecycle.push({phase:'initial',states:cids.map(cid=>s.conversations[cid].state),notices,waitingPreempts:initialPrimary===cids[1]});
+  const notices=s.notices.length;const initialPrimary=preferred(s)?.cid;lifecycle.push({phase:'initial',states:cids.map(cid=>s.conversations[cid].state),notices,waitingPreempts:initialPrimary===cids[1]});
   inbox('test-disconnect-bridge');await until(()=>{const v=load();return cids.every(cid=>v?.conversations[cid]?.state==='unknown');});
   await connected();s=await until(()=>{const v=load();return v&&cids.every((cid,i)=>v.conversations[cid]?.state===['thinking','waiting','working'][i])&&v;});
-  if(s.notices.length!==notices||history.some((n,i)=>s.conversations[cids[i]].history.length!==n))throw Error('duplicate-notification-or-history');
-  lifecycle.push({phase:'same-server-reconnect',restored:true,noDuplicateNotices:true,noDuplicateHistory:true,trackedTargetUnchanged:s.trackedCid===cids[0]});
+  if(s.notices.length!==notices)throw Error('duplicate-notification');
+  lifecycle.push({phase:'same-server-reconnect',restored:true,noDuplicateNotices:true,trackedTargetUnchanged:s.trackedCid===cids[0]});
   workerProcess.kill();const crash=await workerExit;await until(()=>{const v=load();return cids.every(cid=>v?.conversations[cid]?.state==='unknown');});
   const next=await startWorker(native?{[cids[0]]:{status:1,notFullyIdle:true,backgroundTaskCount:2},[cids[1]]:{status:1,killed:true},[cids[2]]:{status:1}}:{});await connected();
   if(native){s=await until(()=>{const v=load();return v&&cids.every((cid,i)=>v.conversations[cid]?.state===['working','unknown','idle'][i])&&v;});if(s.notices.length!==notices)throw Error('native-snapshot-created-notice');lifecycle.push({phase:'new-server-native-snapshot',workerTerminal:crash,epochChanged:first.instanceId!==next.instanceId,states:cids.map(cid=>s.conversations[cid].state),noSyntheticCompletion:true,noNewNotice:true});}

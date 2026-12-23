@@ -3,6 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {ChatReceipts} from '../chat-receipts';
+import {UnreadableData} from '../io';
 import {createTestDirectory} from './scratch';
 
 const cid='00000000-0000-4000-8000-000000000001';
@@ -57,4 +58,26 @@ test('a recovered create keeps its first known CID across restart and conflictin
  assert.equal(reopened.complete(operationId,confirmed)?.status,'unknown');
  assert.equal(reopened.latest()?.cid,cid);
  assert.throws(()=>reopened.begin(cid),/確認上一筆/);
+});
+
+test('damaged or locked receipts stop the Pet and are never replaced',t=>{
+ const file=path.join(createTestDirectory(),'chat-receipts.json');
+ for(const damage of ['','[{"operationId"','\0\0','null','{}','[{}]']){
+  fs.writeFileSync(file,damage);
+  assert.throws(()=>new ChatReceipts(file),UnreadableData);
+  assert.equal(fs.readFileSync(file,'utf8'),damage);
+ }
+ t.mock.method(fs,'readFileSync',()=>{throw Object.assign(Error('locked'),{code:'EBUSY'});});
+ assert.throws(()=>new ChatReceipts(file),{code:'EBUSY'});
+});
+
+test('a send cannot begin until its receipt is synced and renamed',t=>{
+ const file=path.join(createTestDirectory(),'chat-receipts.json'),receipts=new ChatReceipts(file);
+ const sync=t.mock.method(fs,'fsyncSync');
+ const rename=t.mock.method(fs,'renameSync',()=>{throw Object.assign(Error('locked'),{code:'EPERM'});});
+ assert.throws(()=>receipts.begin(cid),{code:'EPERM'});
+ assert.equal(sync.mock.callCount(),1);assert.equal(receipts.pending().length,0);assert.ok(!fs.existsSync(file));
+ rename.mock.restore();
+ const {operationId}=receipts.begin(cid);
+ assert.equal(new ChatReceipts(file).latest(cid)?.operationId,operationId);
 });

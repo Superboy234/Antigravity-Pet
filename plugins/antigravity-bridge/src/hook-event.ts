@@ -1,0 +1,13 @@
+import path from 'node:path';import {randomUUID,createHash} from 'node:crypto';import {ActivityEvent,UUID} from './protocol';import {atomic} from './storage';
+// hook.js loads this file in a new process on every agent tool call. Keep server modules out of it.
+const EVENTS=new Set(['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop','VisibleState','PublicProgress']);
+export function safeEvent(raw:any):ActivityEvent|undefined{if(!raw||raw.version!==1||typeof raw.id!=='string'||!raw.id.length||raw.id.length>100||typeof raw.cid!=='string'||!UUID.test(raw.cid)||!Number.isSafeInteger(raw.at)||raw.at<0||!EVENTS.has(raw.event)||!['hook','public-transcript','visible-ui'].includes(raw.source)||raw.source==='public-transcript'&&raw.event!=='PublicProgress'||raw.source==='visible-ui'&&raw.event!=='VisibleState'||raw.source==='hook'&&['VisibleState','PublicProgress'].includes(raw.event))return;const e:ActivityEvent={version:1,id:raw.id,cid:raw.cid,at:raw.at,event:raw.event,source:raw.source};for(const k of ['public','tool','title'] as const)if(typeof raw[k]==='string')e[k]=raw[k].slice(0,k==='public'?32000:k==='title'?100:160);for(const k of ['fullyIdle','error','publicReset','turnStarted'] as const)if(typeof raw[k]==='boolean')e[k]=raw[k];return e;}
+export function hookEvent(raw:any,event:string):ActivityEvent|undefined{if(!UUID.test(raw?.conversationId??'')||!EVENTS.has(event)||raw.modelName&&!/gemini|argon|flash|pro/i.test(raw.modelName))return;let tool=raw.toolCall?.name;if(tool==='call_mcp_tool'){const args=raw.toolCall?.args;tool=args?.ToolName??args?.tool_name??args?.toolName??tool;}
+ const error=event==='Stop'&&(raw.terminationReason==='error'||raw.error===true||typeof raw.error==='string'&&raw.error.trim().length>0);
+ const invocation=typeof raw.invocationId==='string'&&raw.invocationId||undefined;
+ const toolId=typeof raw.toolCall?.id==='string'&&raw.toolCall.id||undefined;
+ const step=Number.isSafeInteger(raw.stepIdx)?raw.stepIdx:undefined;
+ const identity=event==='PostToolUse'||event==='PreToolUse'?toolId??(step===undefined?randomUUID():[invocation,step]):invocation??randomUUID();
+ const id=createHash('sha256').update(JSON.stringify([raw.conversationId,event,identity,event==='Stop'?[raw.fullyIdle===true,error]:raw.invocationNum])).digest('hex');
+ return safeEvent({version:1,id,cid:raw.conversationId,at:Date.now(),event,source:'hook',tool:typeof tool==='string'?tool:undefined,error,fullyIdle:raw.fullyIdle,turnStarted:event==='PreInvocation'&&raw.invocationNum===0});}
+export function spool(data:string,event:ActivityEvent){atomic(path.join(data,'inbox',event.id+'.json'),event);}

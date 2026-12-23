@@ -13,17 +13,42 @@ export function characterAssetPath(catalog:ReadonlyMap<string,CharacterPack>,url
  return catalog.get(id)?.imagePaths[Number(atlas[1])];
 }
 function imageFile(base:string,image:string){
- const file=fs.realpathSync(path.resolve(base,image));
- const relative=path.relative(fs.realpathSync(base),file);
+ // The asset handler compares with the native realpath, which also restores the casing on disk.
+ const file=fs.realpathSync.native(path.resolve(base,image));
+ const relative=path.relative(fs.realpathSync.native(base),file);
  const stat=fs.statSync(file);
  if(relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!stat.isFile()||stat.size>20*1024*1024)
   throw Error('角色資產超出目錄或過大');
  return file;
 }
+/** Dimensions from the first bytes of a PNG or WebP, or undefined for anything else. */
+function imageSize(file:string){
+ const b=Buffer.alloc(30),fd=fs.openSync(file,'r');
+ try{fs.readSync(fd,b,0,30,0);}finally{fs.closeSync(fd);}
+ if(b.readUInt32BE(0)===0x89504e47&&b.toString('latin1',12,16)==='IHDR')return {width:b.readUInt32BE(16),height:b.readUInt32BE(20)};
+ if(b.toString('latin1',0,4)!=='RIFF'||b.toString('latin1',8,12)!=='WEBP')return;
+ const kind=b.toString('latin1',12,16);
+ if(kind==='VP8X')return {width:b.readUIntLE(24,3)+1,height:b.readUIntLE(27,3)+1};
+ if(kind==='VP8L'&&b[20]===0x2f){const bits=b.readUInt32LE(21);return {width:(bits&0x3fff)+1,height:(bits>>>14&0x3fff)+1};}
+ if(kind==='VP8 '&&b.readUIntBE(23,3)===0x9d012a)return {width:b.readUInt16LE(26)&0x3fff,height:b.readUInt16LE(28)&0x3fff};
+}
+/** All atlases of a character are decoded at once. Only an import is strict: a pack already in use must not vanish. */
+function checkImages(manifest:Character,files:string[],importing=false){
+ let decoded=0;
+ for(const [index,file] of files.entries()){
+  const size=imageSize(file),declared=manifest.apiVersion===2?manifest.atlases![index]:undefined;
+  if(!size){if(importing)throw Error('角色圖檔格式不合法');continue;}
+  if(size.width<1||size.height<1||size.width>8192||size.height>8192)throw Error('圖集像素尺寸過大');
+  if(importing&&declared&&(size.width<declared.width||size.height<declared.height))throw Error('角色圖集小於宣告尺寸');
+  decoded+=size.width*size.height*4;
+ }
+ if(decoded>512*1024*1024)throw Error('角色圖集總尺寸過大');
+}
 function pack(base:string,manifestPath=path.join(base,'character.json')):CharacterPack{
  const manifest=read<Character>(manifestPath,{} as Character);
  validateCharacter(manifest);
  const imagePaths=atlasImages(manifest).map(image=>imageFile(base,image));
+ checkImages(manifest,imagePaths);
  return {manifest,imagePath:imagePaths[0],imagePaths};
 }
 export function characters():CharacterPack[]{const built=pack(ROOT,path.join(ROOT,'assets/character.json'));const result=[built];const dir=path.join(DATA,'characters');if(fs.existsSync(dir))for(const name of fs.readdirSync(dir)){if(!/^[a-z0-9-]+$/.test(name))continue;try{const p=pack(path.join(dir,name));if(p.manifest.id!==built.manifest.id&&!result.some(x=>x.manifest.id===p.manifest.id))result.push(p);}catch{}}return result;}
@@ -46,6 +71,7 @@ export function importCharacter(file:string):CharacterPack{
  if(fs.existsSync(dest)||manifest.id==='gemini-purple')throw Error('相同角色 ID 已存在；請使用新 ID，未覆寫');
  const images=atlasImages(manifest);
  const sources=images.map(image=>imageFile(base,legacy?obj.image||'atlas.png':image));
+ checkImages(manifest,sources,true);
  fs.mkdirSync(catalog,{recursive:true});
  const stage=fs.mkdtempSync(path.join(catalog,'.import-'));
  try{
@@ -60,6 +86,6 @@ export function importCharacter(file:string):CharacterPack{
   fs.rmSync(stage,{recursive:true,force:true});
   throw error;
  }
- const imagePaths=images.map(image=>path.join(dest,image));
+ const imagePaths=images.map(image=>imageFile(dest,image));
  return {manifest,imagePath:imagePaths[0],imagePaths};
 }

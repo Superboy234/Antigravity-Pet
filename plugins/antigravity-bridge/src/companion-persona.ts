@@ -166,7 +166,8 @@ function workspaceRule<T extends {revision: number}>(rpc: RpcClient, projectId: 
         const hash = fingerprint(contents);
         const current = currentHash();
         const prior = saved();
-        if (prior ? current !== prior.hash && current !== prior.previous : current !== null) {
+        // A removed file holds no user edits. The exclusive write below still refuses one created meanwhile.
+        if (current !== null && current !== prior?.hash && current !== prior?.previous) {
           throw ruleError('file-conflict');
         }
         if (prior && (value.revision < prior.revision || value.revision === prior.revision && hash !== prior.hash)) {

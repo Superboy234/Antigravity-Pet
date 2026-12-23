@@ -5,10 +5,10 @@ import {createHash, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import {createTestDirectory} from './scratch';
-import {BackendError, companionPrompts, PAGE_SIZE, type CompanionDescription, type CompanionBackend, type CompanionEventPage,
+import {BackendError, companionPrompts, PAGE_SIZE, type CompanionDescription, type CompanionEventPage,
   type CompanionHistory, type CompanionReceipt, type CompanionTurn, type MemoryRuleSnapshot, type TurnInput} from '../../pet/bridge-sdk/companion-contract';
 import {connectCompanion} from '../companion/backend';
-import {CompanionCore, initialCompanion, isCompanionState} from '../companion/core';
+import {CompanionCore, initialCompanion, isCompanionState, type CompanionTransport} from '../companion/core';
 import {initialMemory, isMemoryState, MemoryService, restoreMemorySnapshot} from '../companion/memory';
 import {hitPart, validHitRegions} from '../companion/presentation';
 import {fileRepository, type Repository} from '../companion/storage';
@@ -21,7 +21,7 @@ const containerId = randomUUID();
 const epoch = randomUUID();
 const ready = {visible: true, editing: false, blocked: false};
 
-function backend(overrides: Partial<CompanionBackend> = {}): CompanionBackend {
+function backend(overrides: Partial<CompanionTransport> = {}): CompanionTransport {
   const available = {supported: true, health: 'ready', verification: 'offline'} as const;
   return {
     describe: async () => ({
@@ -39,7 +39,7 @@ function backend(overrides: Partial<CompanionBackend> = {}): CompanionBackend {
     ...overrides,
   };
 }
-function fixture(transport: CompanionBackend, clock = () => Date.now(), store = repository(initialCompanion())) {
+function fixture(transport: CompanionTransport, clock = () => Date.now(), store = repository(initialCompanion())) {
   const memory = new MemoryService(repository(initialMemory()), digest);
   return {store, memory, core: new CompanionCore(store, memory, transport, clock, randomUUID, () => {}, () => {})};
 }
@@ -131,12 +131,14 @@ test('writing a native persona does not acknowledge a newer local version saved 
   core.newChat();
   assert.equal(core.view().canSend, false);
   const pending = core.applyPersona();
+  await new Promise(resolve => setImmediate(resolve));
   core.configure({tone:'playful', instructions:'新版角色指引'});
   complete();
   await pending;
   assert.equal(core.view().personaWritten, undefined);
   assert.equal(core.view().canSend, false);
   const current = core.applyPersona();
+  await new Promise(resolve => setImmediate(resolve));
   complete();
   await current;
   assert.deepEqual(written, [1,2]);

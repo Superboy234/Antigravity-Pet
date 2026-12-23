@@ -1,5 +1,5 @@
 import {createTestDirectory} from './scratch';
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import net from 'node:net';import {EventEmitter} from 'node:events';import {randomUUID} from 'node:crypto';
 import {BridgeClient,BridgeSession} from '../client';import {BridgeServer} from '../server';import {BridgeService} from '../service';import {result} from '../protocol';
 const cid='00000000-0000-4000-8000-000000000003';
 const delay=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
@@ -94,5 +94,92 @@ test('a native health event during subscription refreshes the initial capabiliti
  try{
   session.start();await until(()=>session.connected&&session.capabilities?.connected===true);
   assert.equal(reads,2);
+ }finally{session.close();await f.server.close();}
+});
+
+test('a truncated current snapshot reports a gap before reconciling and still connects',async()=>{
+ const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000});
+ const session=new BridgeSession(client,{retryMs:30,readTimeoutMs:200}),order:string[]=[];
+ const handle=f.service.handle.bind(f.service);
+ f.service.events.accept({version:1,id:'run',cid,at:1000,event:'PreInvocation',source:'hook'});
+ f.service.handle=async(r,o)=>{
+  const response=await handle(r,o);
+  return r.op==='events.subscribe'?{...response,value:{...(response.value as object),gap:false,currentTruncated:true}}:response;
+ };
+ session.on('gap',()=>order.push('gap'));session.on('status',s=>order.push('status-'+s));session.on('reconcile',()=>order.push('reconcile'));
+ try{
+  session.start();await until(()=>session.connected);
+  assert.deepEqual(order,['gap','status-false','reconcile','status-true']);
+ }finally{session.close();await f.server.close();}
+});
+
+test('a request that replaces a closing connection waits for hello and restores the subscription',async()=>{
+ const data=createTestDirectory(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-session-'+randomUUID():path.join(data,'ipc.sock'),connections:string[][]=[];
+ fs.writeFileSync(path.join(data,'access.json'),JSON.stringify({token:randomUUID()}));
+ const server=net.createServer(socket=>{
+  const ops:string[]=[];connections.push(ops);let buffer='';
+  socket.setEncoding('utf8').on('error',()=>{}).on('data',chunk=>{
+   buffer+=chunk;let i:number;
+   while((i=buffer.indexOf('\n'))>=0){
+    const m=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);ops.push(m.hello?'hello':m.op);
+    if(ops[0]!=='hello'){socket.destroy();return;}
+    socket.write(JSON.stringify(m.hello?{hello:1,ok:true}:result(m.id,'confirmed','ok',m.op==='events.subscribe'?{instanceId:'one',sequence:0,gap:false,events:[],current:[],health:{sources:{}}}:{}))+'\n');
+   }
+  });
+ });
+ await new Promise<void>(r=>server.listen(address,r));
+ const client=new BridgeClient({data,address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,readTimeoutMs:500}),statuses:boolean[]=[];
+ session.on('status',s=>statuses.push(s));
+ try{
+  session.start();await until(()=>session.connected);
+  client.close();const first=client.request('health');assert.equal(client.connected,false);const second=client.request('chat.send',{cid,text:'fixture-only'});
+  assert.deepEqual((await Promise.all([first,second])).map(r=>r.status),['confirmed','confirmed']);
+  await until(()=>connections.slice(1).flat().includes('events.subscribe')&&session.connected);
+  assert.ok(connections.every(ops=>ops[0]==='hello'));assert.equal(connections.flat().filter(op=>op==='chat.send').length,1);
+  assert.deepEqual(statuses,[true,false,true]);
+ }finally{session.close();await new Promise(r=>server.close(r));}
+});
+
+function fakeSession(){
+ const client=Object.assign(new EventEmitter(),{
+  connected:false,reads:0,reply:(op:string):unknown=>{throw Error('down');},
+  async request(op:string){client.reads++;const value=client.reply(op);client.connected=true;return result(randomUUID(),'confirmed','ok',value);},
+  close(){client.connected=false;},
+ });
+ const session=new BridgeSession(client as any,{retryMs:5}),log:string[]=[];
+ for(const name of ['event','gap','reconcile'])session.on(name,()=>log.push(name));
+ session.on('status',s=>log.push(String(s)));
+ return {client,session,log};
+}
+const replay=(sequence:number)=>({instanceId:'one',sequence,gap:false,events:Array.from({length:sequence},(_,i)=>({apiVersion:1,instanceId:'one',sequence:i+1,kind:'activity',at:1,value:{}})),current:[],health:{sources:{}}});
+
+test('retries during an outage report the disconnected state once',async()=>{
+ const {client,session,log}=fakeSession(),down=client.reply;
+ try{
+  session.start();await until(()=>client.reads>=5);assert.deepEqual(log,['false']);
+  client.reply=op=>op==='capabilities'?{}:replay(0);await until(()=>session.connected);
+  client.reply=down;client.reads=0;client.emit('disconnect');await until(()=>client.reads>=5);
+  assert.deepEqual(log,['false','reconcile','true','false']);
+ }finally{session.close();}
+});
+
+test('a catch-up that delivers state and then fails is still reported as unconfirmed',async()=>{
+ const {client,session,log}=fakeSession();
+ try{
+  session.start();await until(()=>client.reads>=3);log.length=0;
+  // The buffered event is invalid, so catch-up fails after the replay was delivered.
+  client.reply=op=>{if(op==='capabilities')return {};client.emit('event',{apiVersion:1,sequence:3,kind:'other'});return replay(2);};
+  await until(()=>log.includes('false'));assert.deepEqual(log.slice(0,4),['event','event','reconcile','false']);
+ }finally{session.close();}
+});
+
+test('a bridge that ran for hours on heartbeats still replays activity to a client that starts later',async()=>{
+ const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,readTimeoutMs:500}),kinds:string[]=[];let gaps=0;
+ f.service.events.accept({version:1,id:'stop',cid,at:1000,event:'Stop',source:'hook',fullyIdle:true});
+ for(let n=0;n<1500;n++)f.service.events.publish('foreground',{ok:true,observedAt:n});
+ session.on('event',e=>kinds.push(e.kind==='activity'?e.value.id:e.kind));session.on('gap',()=>gaps++);
+ try{
+  session.start();await until(()=>session.connected);assert.equal(gaps,1);assert.equal(kinds.filter(k=>k==='stop').length,1);assert.equal(kinds.at(-1),'foreground');
+  f.service.events.accept({version:1,id:'next',cid,at:2000,event:'PreInvocation',source:'hook'});await until(()=>kinds.includes('next'));assert.equal(gaps,1);
  }finally{session.close();await f.server.close();}
 });

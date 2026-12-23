@@ -1,14 +1,5 @@
-import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import {EventEmitter} from 'node:events';import {randomUUID,createHash} from 'node:crypto';import {ActivityEvent,BridgeEvent,UUID,Health} from './protocol';import {atomic,diagnostic} from './storage';
-const EVENTS=new Set(['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop','VisibleState','PublicProgress']);
-export function safeEvent(raw:any):ActivityEvent|undefined{if(!raw||raw.version!==1||typeof raw.id!=='string'||!raw.id.length||raw.id.length>100||typeof raw.cid!=='string'||!UUID.test(raw.cid)||!Number.isSafeInteger(raw.at)||raw.at<0||!EVENTS.has(raw.event)||!['hook','public-transcript','visible-ui'].includes(raw.source)||raw.source==='public-transcript'&&raw.event!=='PublicProgress'||raw.source==='visible-ui'&&raw.event!=='VisibleState'||raw.source==='hook'&&['VisibleState','PublicProgress'].includes(raw.event))return;const e:ActivityEvent={version:1,id:raw.id,cid:raw.cid,at:raw.at,event:raw.event,source:raw.source};for(const k of ['public','tool','title'] as const)if(typeof raw[k]==='string')e[k]=raw[k].slice(0,k==='public'?32000:k==='title'?100:160);for(const k of ['fullyIdle','error','publicReset','turnStarted'] as const)if(typeof raw[k]==='boolean')e[k]=raw[k];return e;}
-export function hookEvent(raw:any,event:string):ActivityEvent|undefined{if(!UUID.test(raw?.conversationId??'')||!EVENTS.has(event)||raw.modelName&&!/gemini|argon|flash|pro/i.test(raw.modelName))return;let tool=raw.toolCall?.name;if(tool==='call_mcp_tool'){const args=raw.toolCall?.args;tool=args?.ToolName??args?.tool_name??args?.toolName??tool;}
- const error=event==='Stop'&&(raw.terminationReason==='error'||raw.error===true||typeof raw.error==='string'&&raw.error.trim().length>0);
- const invocation=typeof raw.invocationId==='string'&&raw.invocationId||undefined;
- const toolId=typeof raw.toolCall?.id==='string'&&raw.toolCall.id||undefined;
- const step=Number.isSafeInteger(raw.stepIdx)?raw.stepIdx:undefined;
- const identity=event==='PostToolUse'||event==='PreToolUse'?toolId??(step===undefined?randomUUID():[invocation,step]):invocation??randomUUID();
- const id=createHash('sha256').update(JSON.stringify([raw.conversationId,event,identity,event==='Stop'?[raw.fullyIdle===true,error]:raw.invocationNum])).digest('hex');
- return safeEvent({version:1,id,cid:raw.conversationId,at:Date.now(),event,source:'hook',tool:typeof tool==='string'?tool:undefined,error,fullyIdle:raw.fullyIdle,turnStarted:event==='PreInvocation'&&raw.invocationNum===0});}
+import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import {EventEmitter} from 'node:events';import {randomUUID} from 'node:crypto';import {ActivityEvent,BridgeEvent,UUID,Health} from './protocol';import {atomicText,diagnostic} from './storage';
+import {safeEvent} from './hook-event';export {safeEvent,hookEvent,spool} from './hook-event';
 type Boundary={step?:number;at?:number};
 type PublicTurn={answer?:string;terminalErrorAt?:number;boundary?:Boundary};
 export function publicTurnFromLog(text:string):PublicTurn{
@@ -49,7 +40,37 @@ export function publicTurnFromLog(text:string):PublicTurn{
  return {answer,terminalErrorAt,boundary};
 }
 export function publicAnswerFromLog(text:string):string|undefined{return publicTurnFromLog(text).answer;}
-function publicTurn(cid:string):PublicTurn{if(!UUID.test(cid))return {};const file=path.join(os.homedir(),'.gemini/antigravity/brain',cid,'.system_generated/logs/transcript.jsonl');let fd:number|undefined;try{fd=fs.openSync(file,'r');const size=fs.fstatSync(fd).size,start=Math.max(0,size-262144),buf=Buffer.alloc(size-start);fs.readSync(fd,buf,0,buf.length,start);let text=buf.toString('utf8');if(start)text=text.slice(text.indexOf('\n')+1);return publicTurnFromLog(text);}catch{return {};}finally{if(fd!==undefined)fs.closeSync(fd);}}
+const TURN_TAIL_BYTES=256*1024;
+const MAX_TURN_BYTES=4*1024*1024;
+const INPUT_MARKERS=['"USER_INPUT"','"USER_MESSAGE"','"SYSTEM_MESSAGE"'];
+export function createTurnReader(root?:string){
+ // Keyed by the stat taken before the read, so a concurrent append only causes one more read.
+ const cache=new Map<string,{size:number;mtimeMs:number;deep:boolean;turn:PublicTurn}>();
+ return (cid:string,fresh=false,deep=false):PublicTurn=>{
+  if(!UUID.test(cid))return {};
+  const file=path.join(root??path.join(os.homedir(),'.gemini/antigravity/brain'),cid,'.system_generated/logs/transcript.jsonl');
+  const cached=cache.get(file);cache.delete(file);
+  let fd:number|undefined;
+  try{
+   const {size,mtimeMs}=fs.statSync(file);
+   if(!fresh&&cached?.size===size&&cached.mtimeMs===mtimeMs&&(!deep||cached.deep||cached.turn.boundary)){cache.set(file,cached);return cached.turn;}
+   fd=fs.openSync(file,'r');
+   const end=fs.fstatSync(fd).size;let turn:PublicTurn={};
+   for(let span=TURN_TAIL_BYTES;;span*=2){
+    const start=Math.max(0,end-span),buf=Buffer.alloc(end-start);fs.readSync(fd,buf,0,buf.length,start);
+    if(INPUT_MARKERS.some(marker=>buf.includes(marker))){
+     let text=buf.toString('utf8');if(start)text=text.slice(text.indexOf('\n')+1);
+     turn=publicTurnFromLog(text);
+    }
+    if(turn.boundary||!deep||!start||span>=MAX_TURN_BYTES)break;
+   }
+   cache.set(file,{size,mtimeMs,deep,turn});
+   if(cache.size>MAX_CURRENT_CIDS)cache.delete(cache.keys().next().value!);
+   return turn;
+  }catch{return {};}finally{if(fd!==undefined)fs.closeSync(fd);}
+ };
+}
+const publicTurn=createTurnReader();
 export function publicAnswer(cid:string):string|undefined{return publicTurn(cid).answer;}
 function hookState(e:ActivityEvent){
  if(e.error)return 'error';
@@ -61,10 +82,13 @@ const MAX_CURRENT_CIDS=256;
 const MAX_RECOVERY_EVENTS=2048;
 const MAX_CHECKPOINT_BYTES=4*1024*1024;
 const MAX_RING_EVENTS=1000;
+const MAX_RING_HEARTBEATS=1000;
 const MAX_RING_BYTES=1024*1024;
 const SNAPSHOT_EVENT_BYTES=384*1024;
-const SNAPSHOT_CURRENT_BYTES=128*1024;
+const SNAPSHOT_CURRENT_BYTES=512*1024;
 const MAX_INBOX_BYTES=64*1024;
+const INBOX_BATCH=200;
+const STALE_HOOK_MS=600000;
 const HOOK_ORDER=['SessionStart','PreInvocation','PreToolUse','PostToolUse','PostInvocation','Stop'];
 type Active={at:number;state:string;answer?:string;hook?:ActivityEvent;visible?:ActivityEvent;boundary?:Boundary;blockedBoundary?:Boundary;turnStartedAt?:number};
 type RingEntry={event:BridgeEvent;bytes:number};
@@ -83,6 +107,12 @@ function recoveredHook(raw:unknown):ActivityEvent|undefined{
  const lateTerminal=terminal(metadata)&&(raw as ActivityEvent).lateTerminal===true;
  return {...metadata,...(e.turnStarted&&!e.publicReset?{publicReset:true}:{}),...(lateTerminal?{lateTerminal:true}:{})};
 }
+function parseCheckpoint(text:string):{pruned:boolean;events:unknown[];current:unknown[]}|undefined{
+ let checkpoint:any;try{checkpoint=JSON.parse(text);}catch{return;}
+ if(checkpoint?.version!==1||typeof checkpoint.pruned!=='boolean'||!Array.isArray(checkpoint.events)||checkpoint.events.length>MAX_RECOVERY_EVENTS)return;
+ const current=Array.isArray(checkpoint.current)?checkpoint.current:[];
+ return current.length>MAX_CURRENT_CIDS?undefined:{pruned:checkpoint.pruned,events:checkpoint.events,current};
+}
 function compareHooks(a:ActivityEvent,b:ActivityEvent){
  return a.at-b.at||HOOK_ORDER.indexOf(a.event)-HOOK_ORDER.indexOf(b.event)||Number(terminal(a))-Number(terminal(b));
 }
@@ -91,9 +121,13 @@ export class EventHub extends EventEmitter {
  private sequence=0;
  private ring:RingEntry[]=[];
  private ringBytes=0;
+ private heartbeats=0;
  private seen=new Set<string>();
  private active=new Map<string,Active>();
+ // Conversations whose on-screen error label was already reported.
+ private errorLabels=new Set<string>();
  private recoveredEvents:ActivityEvent[]=[];
+ private backlog:Array<{file:string;stat:fs.Stats}>=[];
  private historyPruned=false;
  private loaded=false;
  private draining=false;
@@ -115,12 +149,18 @@ export class EventHub extends EventEmitter {
  private record(kind:BridgeEvent['kind'],value:unknown,at=Date.now()){
   const event:BridgeEvent={apiVersion:1,instanceId:this.instanceId,sequence:++this.sequence,kind,at,value};
   const bytes=Buffer.byteLength(JSON.stringify(event));
-  this.ring.push({event,bytes});this.ringBytes+=bytes;
-  while(this.ring.length>MAX_RING_EVENTS||this.ringBytes>MAX_RING_BYTES){
-   const oldest=this.ring.shift()!;
-   this.ringBytes-=oldest.bytes;
+  this.ring.push({event,bytes});
+  // Heartbeats have their own limit so they cannot evict activity.
+  if(kind==='foreground'){
+   if(++this.heartbeats>MAX_RING_HEARTBEATS){this.evict(true);this.heartbeats--;}
+   return event;
   }
+  this.ringBytes+=bytes;
+  while(this.ring.length-this.heartbeats>MAX_RING_EVENTS||this.ringBytes>MAX_RING_BYTES)this.ringBytes-=this.evict(false).bytes;
   return event;
+ }
+ private evict(heartbeat:boolean){
+  return this.ring.splice(this.ring.findIndex(r=>(r.event.kind==='foreground')===heartbeat),1)[0];
  }
  publish(kind:BridgeEvent['kind'],value:unknown){this.emit('event',this.record(kind,value));}
 
@@ -135,33 +175,36 @@ export class EventHub extends EventEmitter {
  private get checkpoint(){return path.join(this.data,'activity-checkpoint.json');}
  private restore(){
   if(this.loaded)return;
-  try{
-   const size=fs.statSync(this.checkpoint).size;
-   if(size>MAX_CHECKPOINT_BYTES)throw Error('oversized-checkpoint');
-   const checkpoint=JSON.parse(fs.readFileSync(this.checkpoint,'utf8'));
-   if(checkpoint?.version!==1||typeof checkpoint.pruned!=='boolean'||!Array.isArray(checkpoint.events)||checkpoint.events.length>MAX_RECOVERY_EVENTS)
-    throw Error('invalid-checkpoint');
-   // Never mark a recovered, nonterminal Hook as current native activity.
-   const current=Array.isArray(checkpoint.current)?checkpoint.current:[];
-   if(current.length>MAX_CURRENT_CIDS)throw Error('invalid-checkpoint');
-   for(const raw of current){
-    const e=recoveredHook(raw);
-    if(!e||e.lateTerminal){this.historyPruned=true;continue;}
-    this.update(e.cid,{at:e.at,state:'unknown',hook:{...e,recovered:true}});
-   }
-   for(const raw of checkpoint.events){
-    const metadata=recoveredHook(raw);
-    if(!metadata||this.seen.has(metadata.id)){this.historyPruned=true;continue;}
-    const e={...metadata,recovered:true};
-    this.recoveredEvents.push(metadata);this.remember(e);
-    const prev=this.active.get(e.cid);
-    if(!e.lateTerminal&&(!prev||e.at>=prev.at))this.update(e.cid,{at:e.at,state:'unknown',hook:e});
-    this.record('activity',e,e.at);
-   }
-   this.historyPruned||=checkpoint.pruned;
-  }catch(error){
+  let text:string|undefined;
+  try{if(fs.statSync(this.checkpoint).size<=MAX_CHECKPOINT_BYTES)text=fs.readFileSync(this.checkpoint,'utf8');}
+  catch(error){
    if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+   this.loaded=true;return;
   }
+  const checkpoint=text===undefined?undefined:parseCheckpoint(text);
+  if(!checkpoint){
+   // Only unusable content is set aside. A failed read or rename throws and is retried.
+   fs.renameSync(this.checkpoint,this.checkpoint+'.bad');
+   this.historyPruned=true;this.loaded=true;
+   this.setHealth('inbox',false,'checkpoint-reset');
+   return;
+  }
+  // Never mark a recovered, nonterminal Hook as current native activity.
+  for(const raw of checkpoint.current){
+   const e=recoveredHook(raw);
+   if(!e||e.lateTerminal){this.historyPruned=true;continue;}
+   this.update(e.cid,{at:e.at,state:'unknown',hook:{...e,recovered:true}});
+  }
+  for(const raw of checkpoint.events){
+   const metadata=recoveredHook(raw);
+   if(!metadata||this.seen.has(metadata.id)){this.historyPruned=true;continue;}
+   const e={...metadata,recovered:true};
+   this.recoveredEvents.push(metadata);this.remember(e);
+   const prev=this.active.get(e.cid);
+   if(!e.lateTerminal&&(!prev||e.at>=prev.at))this.update(e.cid,{at:e.at,state:'unknown',hook:e});
+   this.record('activity',e,e.at);
+  }
+  this.historyPruned||=checkpoint.pruned;
   this.loaded=true;
  }
  private persist(hooks:ActivityEvent[],updated:Map<string,Active>){
@@ -176,18 +219,20 @@ export class EventHub extends EventEmitter {
   let pruned=this.historyPruned||combined.length>events.length||current.size>MAX_CURRENT_CIDS;
   // Replace one bounded checkpoint atomically before publishing the events
   // or removing their inbox files. Public answer text stays in memory.
-  const bytes=()=>Buffer.byteLength(JSON.stringify({version:1,pruned,events,current:retained},null,2));
-  while(bytes()>MAX_CHECKPOINT_BYTES){
+  const serialize=()=>JSON.stringify({version:1,pruned,events,current:retained});
+  let text=serialize();
+  while(Buffer.byteLength(text)>MAX_CHECKPOINT_BYTES){
    pruned=true;
    const older=events.length-hooks.length;
    // Never drop an event in this inbox batch before acknowledging its file.
    if(older<=0)throw Error('checkpoint-too-large');
    events.splice(0,Math.min(older,Math.max(1,Math.floor(events.length/8))));
+   text=serialize();
   }
-  atomic(this.checkpoint,{version:1,pruned,events,current:retained});
+  atomicText(this.checkpoint,text);
   this.recoveredEvents=events;this.historyPruned=pruned;
  }
- private prepareHook(e:ActivityEvent,previous?:Active):Active|undefined{
+ private prepareHook(e:ActivityEvent,previous:Active|undefined,read:Set<string>):Active|undefined{
   if(previous&&(e.at<previous.at||e.at===previous.at&&previous.hook&&compareHooks(e,previous.hook)<0)){
    // Retain a delayed authoritative terminal event for history and notices.
    // It cannot roll a newer invocation back to done/error.
@@ -196,7 +241,8 @@ export class EventHub extends EventEmitter {
   }
   const c={...(previous??{at:0,state:'unknown'})};
   if(e.event==='PreInvocation'||e.event==='Stop'){
-   const turn=this.readTurn(e.cid);
+   // One batch reads each transcript afresh once. A stale hook gains nothing from the deep lookup.
+   const turn=this.readTurn(e.cid,!read.has(e.cid),!e.recovered);read.add(e.cid);
    if(e.turnStarted){
     c.turnStartedAt=e.at;
     c.blockedBoundary=turn.boundary&&
@@ -212,17 +258,17 @@ export class EventHub extends EventEmitter {
    else if(e.event==='Stop')e.public=answer;
   }
   const {public:_,...hook}=e;
-  c.at=e.at;c.state=hookState(e);c.hook=hook;c.visible=undefined;
+  c.at=e.at;c.state=e.recovered?'unknown':hookState(e);c.hook=hook;c.visible=undefined;
   if(e.public)c.answer=e.public;
   return c;
  }
  private acceptHooks(events:ActivityEvent[]){
-  const updated=new Map<string,Active>(),accepted:ActivityEvent[]=[],batchIds=new Set<string>();
+  const updated=new Map<string,Active>(),accepted:ActivityEvent[]=[],batchIds=new Set<string>(),read=new Set<string>();
   for(const e of events){
    if(this.seen.has(e.id)||batchIds.has(e.id))continue;
    const previous=updated.get(e.cid)??this.active.get(e.cid);
    if(previous?.hook?.id===e.id)continue;
-   const c=this.prepareHook(e,previous);
+   const c=this.prepareHook(e,previous,read);
    if(!c)continue;
    if(!e.lateTerminal){updated.delete(e.cid);updated.set(e.cid,c);}
    batchIds.add(e.id);accepted.push(e);
@@ -239,7 +285,12 @@ export class EventHub extends EventEmitter {
   if(e.source==='hook')return this.acceptHooks([e])>0;
   const c=this.active.get(e.cid)??{at:0,state:'unknown'};
   if(e.source==='visible-ui'){
-   if(e.at<=c.at||e.at<=(c.visible?.at??0)||!['working','thinking','waiting','unknown','error'].includes(c.state))return false;
+   if(e.public!=='error')this.errorLabels.delete(e.cid);
+   // A hook that arrived during the observation does not mark its error label as reported.
+   if(e.at<=c.at||e.at<=(c.visible?.at??0))return false;
+   const reported=e.public==='error'&&this.errorLabels.has(e.cid);
+   if(e.public==='error')this.rememberErrorLabel(e.cid);
+   if(reported||!['working','thinking','waiting','unknown','error'].includes(c.state))return false;
    if(e.public==='wait-cleared'){
     if(c.visible?.public!=='waiting')return false;
     c.state='unknown';
@@ -255,31 +306,51 @@ export class EventHub extends EventEmitter {
   this.update(e.cid,c);this.remember(e);this.publish('activity',e);
   return true;
  }
+ private rememberErrorLabel(cid:string){
+  this.errorLabels.delete(cid);this.errorLabels.add(cid);
+  if(this.errorLabels.size>MAX_CURRENT_CIDS)this.errorLabels.delete(this.errorLabels.values().next().value!);
+ }
  clearVisibleWait(cid:string,at:number){
   this.accept({version:1,id:randomUUID(),cid,at,event:'VisibleState',source:'visible-ui',public:'wait-cleared'});
  }
  snapshot(after=0,instanceId?:string){
   const reset=!!instanceId&&instanceId!==this.instanceId||after>this.sequence;
   const cursor=reset?0:Math.max(0,Math.floor(after)||0);
-  const events:BridgeEvent[]=[];
+  let events:BridgeEvent[]=[];
   let bytes=0;
   for(let i=this.ring.length-1;i>=0;i--){
    const {event,bytes:size}=this.ring[i];
-   if(event.sequence<=cursor||bytes+size>SNAPSHOT_EVENT_BYTES)break;
+   if(event.sequence<=cursor||event.sequence!==this.sequence-events.length||bytes+size>SNAPSHOT_EVENT_BYTES)break;
    events.push(event);bytes+=size;
   }
   events.reverse();
+  const incomplete=events.length<this.sequence-cursor;
+  if(incomplete)events=this.condensed(cursor);
   const current:ActivityEvent[]=[];
   let currentBytes=0,currentTruncated=false;
   for(const c of [...this.active.values()].reverse()){
    const values=[c.hook,c.visible].filter((e):e is ActivityEvent=>e!==undefined);
    const size=Buffer.byteLength(JSON.stringify(values));
    if(currentBytes+size>SNAPSHOT_CURRENT_BYTES){currentTruncated=true;break;}
-   current.push(...values);
+   current.push(...values);currentBytes+=size;
   }
   return {instanceId:this.instanceId,sequence:this.sequence,
-   gap:reset||cursor===0&&this.historyPruned||this.sequence>cursor&&(!events.length||events[0].sequence>cursor+1),
+   gap:reset||cursor===0&&this.historyPruned||incomplete,
    events,current,currentTruncated,health:this.health};
+ }
+ // Replay after a gap: every retained activity that fits, but only the latest heartbeat.
+ // Clients accept only consecutive numbers ending at the snapshot sequence, so number these again.
+ private condensed(cursor:number){
+  const events:BridgeEvent[]=[];
+  let bytes=0,heartbeat=false;
+  for(let i=this.ring.length-1;i>=0;i--){
+   const {event,bytes:size}=this.ring[i];
+   if(event.sequence<=cursor)break;
+   if(event.kind==='foreground'){if(heartbeat)continue;heartbeat=true;}
+   if(bytes+size>SNAPSHOT_EVENT_BYTES)break;
+   events.push({...event,sequence:this.sequence-events.length});bytes+=size;
+  }
+  return events.reverse();
  }
  private scheduleDrain(ms:number){
   if(this.stopped||this.queued)return;
@@ -303,7 +374,7 @@ export class EventHub extends EventEmitter {
  pollPublic(now=Date.now()){
   for(const [cid,c] of this.active){
    if(c.hook?.recovered||!['working','thinking','waiting'].includes(c.state)&&now-c.at>10000)continue;
-   const turn=this.readTurn(cid);
+   const turn=this.readTurn(cid,false,c.hook?.event==='Stop'&&now-c.at<=10000);
    if(!currentTurn(c,turn))continue;
    if(turn.boundary)c.boundary=turn.boundary;
    if(turn.answer&&turn.answer!==c.answer)this.accept({version:1,id:randomUUID(),cid,at:now,event:'PublicProgress',source:'public-transcript',public:turn.answer});
@@ -318,30 +389,37 @@ export class EventHub extends EventEmitter {
    this.restore();
    // Hook filenames are hashes. Use arrival order across batches and the
    // recorded lifecycle timestamp within each batch.
-   const names=fs.readdirSync(dir).filter(valid).flatMap(name=>{
+   // One listing serves the whole backlog; later arrivals join the next one.
+   if(!this.backlog.length)this.backlog=fs.readdirSync(dir).filter(valid).flatMap(name=>{
     const file=path.join(dir,name);
     try{return [{file,stat:fs.statSync(file)}];}catch{return [];}
    }).sort((a,b)=>a.stat.mtimeMs-b.stat.mtimeMs||a.file.localeCompare(b.file));
    const batch:ActivityEvent[]=[];
    const consumed:string[]=[];
-   for(const {file,stat} of names.slice(0,200)){
+   for(const {file,stat} of this.backlog.slice(0,INBOX_BATCH)){
     let e:ActivityEvent|undefined;
     if(stat.size<=MAX_INBOX_BYTES){
      let text:string;
      try{text=fs.readFileSync(file,'utf8');}catch{continue;}
      try{e=safeEvent(JSON.parse(text.replace(/^\uFEFF/,'')));}catch{/* Discard malformed input. */}
     }
-    if(e?.source==='hook'&&e.at<=Date.now()+5000)batch.push(e);
+    if(e?.source==='hook'&&e.at<=Date.now()+5000){
+     // A hook left over from an outage cannot confirm that the work still runs.
+     if(!terminal(e)&&Date.now()-e.at>STALE_HOOK_MS)e.recovered=true;
+     batch.push(e);
+    }
     consumed.push(file);
    }
    batch.sort(compareHooks);
    this.acceptHooks(batch);
+   this.backlog.splice(0,INBOX_BATCH);
    for(const file of consumed)try{fs.unlinkSync(file);removed++;}catch{/* Retry on the next pass. */}
    this.setHealth('inbox',true,'ready');
-  }catch{this.setHealth('inbox',false,'unavailable');}
+  }catch{this.backlog=[];this.setHealth('inbox',false,'unavailable');}
   finally{
    this.draining=false;
-   try{if(fs.readdirSync(dir).some(valid))this.scheduleDrain(removed?0:1000);}catch{}
+   if(this.backlog.length)this.scheduleDrain(0);
+   else try{if(fs.readdirSync(dir).some(valid))this.scheduleDrain(removed?0:1000);}catch{}
   }
  }
  close(){
@@ -349,4 +427,3 @@ export class EventHub extends EventEmitter {
   clearInterval(this.poll);this.poll=undefined;clearTimeout(this.queued);this.queued=undefined;
  }
 }
-export function spool(data:string,event:ActivityEvent){atomic(path.join(data,'inbox',event.id+'.json'),event);}

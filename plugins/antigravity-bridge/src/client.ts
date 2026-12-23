@@ -13,7 +13,7 @@ export class BridgeClient extends EventEmitter {
   if(this.connected)return;if(this.connecting)return this.connecting;
   this.connecting=new Promise<void>((resolve,reject)=>{
    let token:string;try{token=JSON.parse(fs.readFileSync(path.join(this.options.data||bridgeData(),'access.json'),'utf8')).token;if(typeof token!=='string'||token.length<16||token.length>256)throw Error();}catch{reject(Error('bridge-not-running'));return;}
-   const socket=net.createConnection(this.options.address||pipeAddress());this.socket=socket;
+   const socket=net.createConnection(this.options.address||pipeAddress());this.authenticated=false;this.socket=socket;
    socket.setEncoding('utf8');let settled=false,authenticated=false,buffer='';
    const fail=(code:string)=>{if(!settled){settled=true;clearTimeout(startup);reject(Error(code));}socket.destroy();};
    const startup=setTimeout(()=>fail('bridge-connect-timeout'),3000);
@@ -38,7 +38,7 @@ export class BridgeClient extends EventEmitter {
    socket.on('close',()=>{
     clearTimeout(startup);const current=this.socket===socket;if(current){this.authenticated=false;this.socket=undefined;}
     for(const [id,p] of this.pending)if(p.socket===socket){clearTimeout(p.timer);this.pending.delete(id);p.resolve({apiVersion:1,id,status:'unknown',code:'bridge-disconnected'});}
-    if(!settled){settled=true;reject(Error('bridge-disconnected'));}if(current)this.emit('disconnect');
+    if(!settled){settled=true;reject(Error('bridge-disconnected'));}if(current||authenticated)this.emit('disconnect');
    });
   }).finally(()=>{this.connecting=undefined;});
   return this.connecting;

@@ -63,7 +63,7 @@ def stop():
 def main():
     p=argparse.ArgumentParser();p.add_argument('action',choices=['install','update','validate','show','diagnose','disable','uninstall']);p.add_argument('--python',default=sys.executable)
     a=p.parse_args();python=Path(a.python).resolve()
-    if a.action not in ('validate','diagnose'):raise RuntimeError('0.3.0 必須使用三插件協調升級入口；發布門檻尚未通過，未修改正式安裝。')
+    if a.action not in ('validate','diagnose','show'):raise RuntimeError('0.3.0 必須使用三插件協調升級入口；發布門檻尚未通過，未修改正式安裝。')
     if a.action in ('install','update'):
         check_owner();run([agy(),'plugin','validate','--strict',ROOT])
         run([python,'-c','import sys,PySide6,uiautomation,comtypes;assert sys.version_info[:2]==(3,14)'])
