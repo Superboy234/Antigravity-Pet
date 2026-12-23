@@ -136,3 +136,17 @@ test('an over-long request line with an id is answered with a JSON-RPC error',{t
   await server.close();
  }
 });
+
+test('every tool name stays short enough for the plugin loader',{timeout:20000},async()=>{
+ const server=startServer(createTestDirectory());
+ try{
+  server.send({jsonrpc:'2.0',id:1,method:'tools/list'});
+  const names:string[]=(await server.reply(1)).result.tools.map((tool:{name:string})=>tool.name);
+  assert.ok(names.length>0);
+  // The loader registers a tool as mcp_<plugin>_<server>_<tool> and drops it when that is longer than 64 characters.
+  const prefix='mcp_gemini-desktop-pet_pet-actions_';
+  assert.deepEqual(names.filter(name=>(prefix+name).length>64),[]);
+ }finally{
+  await server.close();
+ }
+});
