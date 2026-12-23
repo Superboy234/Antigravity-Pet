@@ -275,7 +275,7 @@ export class EventHub extends EventEmitter {
    const values=[c.hook,c.visible].filter((e):e is ActivityEvent=>e!==undefined);
    const size=Buffer.byteLength(JSON.stringify(values));
    if(currentBytes+size>SNAPSHOT_CURRENT_BYTES){currentTruncated=true;break;}
-   current.push(...values);
+   current.push(...values);currentBytes+=size;
   }
   return {instanceId:this.instanceId,sequence:this.sequence,
    gap:reset||cursor===0&&this.historyPruned||this.sequence>cursor&&(!events.length||events[0].sequence>cursor+1),

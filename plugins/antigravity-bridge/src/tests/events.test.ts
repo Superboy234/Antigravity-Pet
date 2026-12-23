@@ -79,6 +79,17 @@ test('bounded snapshots report an initial gap and include latest lifecycle witho
  assert.equal(hub.snapshot(snap.sequence,snap.instanceId).gap,false);assert.equal(hub.snapshot(snap.sequence,'previous-instance').gap,true);hub.close();
 });
 
+test('current snapshot state is clipped to its byte budget, newest conversation first, and says so',()=>{
+ const hub=new EventHub(createTestDirectory(),()=>({})),tool='\u0001'.repeat(160);
+ const accept=(n:number)=>hub.accept({version:1,id:'tool-'+n,cid:'00000000-0000-4000-8000-'+String(n).padStart(12,'0'),at:1000+n,event:'PostToolUse',source:'hook',tool});
+ accept(0);assert.equal(hub.snapshot().currentTruncated,false);
+ for(let n=1;n<256;n++)accept(n);
+ const snap=hub.snapshot(),kept=snap.current.length;
+ assert.deepEqual({truncated:snap.currentTruncated,withinBudget:Buffer.byteLength(JSON.stringify(snap.current))<=128*1024},{truncated:true,withinBudget:true});
+ assert.ok(kept>0&&kept<256);
+ assert.deepEqual(snap.current.map(e=>e.id),Array.from({length:kept},(_,i)=>'tool-'+(255-i)));hub.close();
+});
+
 test('current snapshots preserve confirmed waiting but never resurrect it after a terminal hook',()=>{
  const hub=new EventHub(createTestDirectory(),()=>({}));
  hub.accept({version:1,id:'run',cid,at:1000,event:'PreInvocation',source:'hook'});
