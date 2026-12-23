@@ -51,7 +51,7 @@ class WindowsHost {
    return action(lease);
   });
  }
- registry(action,args=[]){regular(this.python);return run(this.python,[path.join(__dirname,'registry.py'),action,...args],'registry-'+action+'-failed');}
+ registry(action,args=[]){regular(this.python);return run(this.python,['-I',path.join(__dirname,'registry.py'),action,...args],'registry-'+action+'-failed');}
  checkRegistryOwner(){const value=JSON.parse(this.registry('check'));if(value.safe!==true)throw Error('registry-ownership-unconfirmed');return {safe:true,present:value.owner!==null};}
  registrySnapshot(file){within(file,this.layout.backups);noLinks(path.dirname(file));this.registry('backup',['--file',file]);}
  registerScheme(plugin,python,data){if(path.resolve(plugin)!==path.join(this.layout.config,'plugins','local-conversation-links')||path.resolve(data)!==this.layout.data['local-conversation-links'])throw Error('wrong-registry-target');this.registry('install',['--plugin',plugin,'--python',python,'--data',data]);}

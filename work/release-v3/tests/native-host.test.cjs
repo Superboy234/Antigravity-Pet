@@ -3,6 +3,7 @@
 // Must stay first: native-host.cjs captures child_process.execFileSync when it loads.
 const sandbox = require('./sandbox.cjs');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const {WindowsHost} = require('../native-host.cjs');
@@ -65,4 +66,17 @@ test('privateDirectory reads the SID column, not an account name that looks like
 test('privateDirectory changes no ACL when whoami reports no SID', windows, () => {
   assert.throws(() => lockDown('"desktop-1\\someone",""'), {message: 'current-user-sid-unavailable'});
   assert.deepEqual(sandbox.calls.map(call => path.basename(call.file).toLowerCase()), ['whoami.exe']);
+});
+
+test('registry.py runs with Python in isolated mode', windows, () => {
+  const target = host();
+  fs.writeFileSync(target.python, ''); // only has to exist: execFileSync is a recorder
+  sandbox.children(call => call.name === 'execFileSync' && call.file === target.python
+    ? JSON.stringify({owner: null, safe: true}) : undefined);
+  const snapshot = path.join(target.layout.backups, 'registry.json');
+  assert.deepEqual(target.checkRegistryOwner(), {safe: true, present: false});
+  target.registrySnapshot(snapshot);
+  const script = path.resolve(__dirname, '../registry.py');
+  assert.deepEqual(sandbox.calls.map(call => call.args),
+    [['-I', script, 'check'], ['-I', script, 'backup', '--file', snapshot]]);
 });
