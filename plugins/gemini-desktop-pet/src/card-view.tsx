@@ -99,6 +99,17 @@ export function expandedStackShown(stackExpanded:boolean,activities:ActivityItem
   return !covered&&stackExpanded&&activities.length>1&&!activities[0].question;
 }
 
+export interface ListScroll {
+  list:'notices'|'activities'|null;
+  top:number;
+}
+
+// How far the list on screen is scrolled. Scroll events pass `top`; a list that
+// has just been shown starts at the top without sending one.
+export function trackListScroll(previous:ListScroll,list:ListScroll['list'],top?:number):ListScroll{
+  return {list,top:top??(previous.list===list?previous.top:0)};
+}
+
 // Swipe attributes of the front activity card. A permission card cannot be
 // swiped away, so swipe state must never hide it or drop its glass rect.
 export function frontCardSwipeAttrs(swipe:{swiping:boolean;exiting:boolean},isPermission:boolean){
@@ -224,7 +235,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const menuOpenedAt=useRef<number>(0);
   const wasMenuOpen=useRef<boolean>(false);
   const glassRaf=useRef<number>(0);
-  const listScrollTop=useRef(0);
+  const listScroll=useRef<ListScroll>({list:null,top:0});
   const wheelState=useRef<{delta:number;lastAt:number}>({delta:0,lastAt:0});
   const composing=useRef(false);
 
@@ -284,6 +295,11 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   },[data.miniOpen,menuOpen,showNotices,isPermission,visibleActivities.length]);
 
   const isExpandedActivityStack=expandedStackShown(stackExpanded,visibleActivities,Boolean(data.miniOpen||menuOpen||showNotices));
+  const shownList=showNotices?'notices':isExpandedActivityStack?'activities':null;
+  useLayoutEffect(()=>{
+    listScroll.current=trackListScroll(listScroll.current,shownList);
+  },[shownList]);
+
   const replyOpen=Boolean(replyCid&&visibleActivities.some(item=>item.cid===replyCid&&!item.question));
 
   // Close inline reply if the target activity disappears or switches to menu/permission/mini.
@@ -528,7 +544,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     if(!notificationsOpen&&!stackExpanded&&state.delta>=WHEEL_THRESHOLD_PX){
       state.delta=0;
       handleExpandStack();
-    }else if((notificationsOpen||stackExpanded)&&listScrollTop.current<=0&&state.delta<=-WHEEL_THRESHOLD_PX){
+    }else if((notificationsOpen||stackExpanded)&&listScroll.current.top<=0&&state.delta<=-WHEEL_THRESHOLD_PX){
       state.delta=0;
       if(notificationsOpen)void run('toggle-notifications',{open:false}).catch(onError);
       if(stackExpanded)setStackExpanded(false);
@@ -944,7 +960,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       <div
         className="activity-expanded-list"
         onScroll={event=>{
-          listScrollTop.current=event.currentTarget.scrollTop;
+          listScroll.current=trackListScroll(listScroll.current,'activities',event.currentTarget.scrollTop);
           scheduleGlassSync();
         }}>
         {visibleActivities.map(item=>(
@@ -969,7 +985,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       openingId={data.openingNoticeId}
       busy={busy}
       reduced={reduced}
-      onScrollTopChange={top=>{listScrollTop.current=top;}}
+      onScrollTopChange={top=>{listScroll.current=trackListScroll(listScroll.current,'notices',top);}}
       onSyncGlass={scheduleGlassSync}
       onError={onError}/>}
 

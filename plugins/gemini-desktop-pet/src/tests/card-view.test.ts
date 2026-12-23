@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {cardStack,expandedStackShown,frontCardSwipeAttrs,type ActivityItem} from '../card-view';
+import {cardStack,expandedStackShown,frontCardSwipeAttrs,trackListScroll,type ActivityItem} from '../card-view';
 
 const card = (cid:string, extra:Partial<ActivityItem>={}):ActivityItem => ({cid,status:'working',title:cid,...extra});
 const permission = (cid:string):ActivityItem => card(cid,{status:'waiting',question:{
@@ -43,4 +43,14 @@ test('swipe state never hides or unregisters a permission front card', () => {
   assert.deepEqual(frontCardSwipeAttrs({swiping:false,exiting:false},false), {
     'data-glass-id':'activity-front','data-swiping':undefined,'data-dismissing':undefined,
   });
+});
+
+test('a list that has just been shown is at the top, whatever the previous list was scrolled to', () => {
+  // Wheel up collapses the list only at the top.
+  const scrolled = trackListScroll({list:'notices',top:0},'notices',300);
+  assert.equal(scrolled.top, 300);
+  assert.equal(trackListScroll(scrolled,'notices').top, 300);
+  const closed = trackListScroll(scrolled,null);
+  assert.equal(trackListScroll(closed,'notices').top, 0);
+  assert.equal(trackListScroll(scrolled,'activities').top, 0);
 });
