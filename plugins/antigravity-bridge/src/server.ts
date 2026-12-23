@@ -29,13 +29,21 @@ export function openCompanion(data:string,rpc:RpcClient,env=process.env):Compani
 export class BridgeServer {
  private server?:net.Server;
  private peers=new Set<net.Socket>();
+ private unauthenticated=new Set<net.Socket>();
  private active=new Set<Promise<void>>();
  private stopping?:Promise<void>;
  constructor(private service:BridgeService,private options:{address:string;data:string;token:string},
   private companion:CompanionHandler=new CompanionRouter()){}
  async listen(){this.server=net.createServer(socket=>{
-  if(this.stopping||this.peers.size>=32){socket.destroy();return;}
-  this.peers.add(socket);socket.setEncoding('utf8');
+  if(this.stopping){socket.destroy();return;}
+  if(this.peers.size>=32){
+   // Only a peer that proved the token holds its slot. The oldest one that
+   // has not makes room, so idle connections cannot keep a client out.
+   const [idle]=this.unauthenticated;
+   if(!idle){socket.destroy();return;}
+   this.unauthenticated.delete(idle);this.peers.delete(idle);idle.destroy();
+  }
+  this.peers.add(socket);this.unauthenticated.add(socket);socket.setEncoding('utf8');
   const owner=randomUUID(),lifetime=new AbortController(),expected=Buffer.from(this.options.token);
   let buffer='',authenticated=false,subscribed=false,busy=0;
   const send=(value:unknown,id?:string)=>{
@@ -58,7 +66,7 @@ export class BridgeServer {
     if(!authenticated){
      const got=Buffer.from(object&&typeof message.token==='string'&&message.token.length<=256?message.token:'');
      if(!object||message.hello!==API_VERSION||got.length!==expected.length||!timingSafeEqual(got,expected)){socket.destroy();return;}
-     authenticated=true;clearTimeout(deadline);send({hello:API_VERSION,ok:true});continue;
+     authenticated=true;this.unauthenticated.delete(socket);clearTimeout(deadline);send({hello:API_VERSION,ok:true});continue;
     }
     if(object&&message.apiVersion===API_VERSION&&typeof message.id==='string'&&UUID.test(message.id)&&isCompanionOperation(message.op)){
      if(this.stopping||busy>=16||this.active.size>=64){send(result(message.id,'failed',this.stopping?'bridge-stopping':'client-busy'));continue;}
@@ -83,7 +91,7 @@ export class BridgeServer {
   });
   socket.on('error',()=>{});
   socket.on('close',()=>{
-   clearTimeout(deadline);this.peers.delete(socket);this.service.events.off('event',event);
+   clearTimeout(deadline);this.peers.delete(socket);this.unauthenticated.delete(socket);this.service.events.off('event',event);
    lifetime.abort();this.service.contexts.dropOwner(owner);
   });
  });await new Promise<void>((resolve,reject)=>{this.server!.once('error',reject);this.server!.listen(this.options.address,()=>{if(process.platform!=='win32')fs.chmodSync(this.options.address,0o600);resolve();});});}

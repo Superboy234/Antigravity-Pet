@@ -29,6 +29,29 @@ test('a malformed peer cannot stop another authenticated client',async()=>{
  }finally{healthy.close();await server.close();}
 });
 
+test('idle unauthenticated peers cannot keep a client out, and authenticated peers are never displaced',async()=>{
+ const data=temp(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-slots-'+randomUUID():path.join(data,'ipc.sock'),token=randomUUID();
+ fs.writeFileSync(path.join(data,'access.json'),JSON.stringify({token}));
+ const service=new BridgeService(data,{configured:false,call:async()=>({}) as any});
+ const server=new BridgeServer(service,{address,data,token});await server.listen();
+ const client=new BridgeClient({address,data,timeout:1000}),late=new BridgeClient({address,data,timeout:1000}),idle:net.Socket[]=[];
+ const attempt=(from:BridgeClient)=>from.request('health').then(r=>r.status,(error:Error)=>'rejected/'+error.message);
+ try{
+  for(let n=0;n<32;n++){
+   const socket=net.createConnection(address);socket.on('error',()=>{});idle.push(socket);
+   await new Promise(resolve=>socket.once('connect',resolve));
+  }
+  const accepted=Date.now()+2000;
+  while((server as any).peers.size<32){if(Date.now()>accepted)throw Error('peers-not-accepted');await new Promise(resolve=>setTimeout(resolve,5));}
+  const displaced=new Promise(resolve=>idle[0].once('close',resolve));
+  assert.equal(await attempt(client),'confirmed');
+  await displaced;
+  await Promise.all(idle.slice(1).map(socket=>new Promise(resolve=>{socket.once('data',resolve);socket.write(JSON.stringify({hello:1,token})+'\n');})));
+  assert.match(await attempt(late),/^rejected\//);
+  assert.equal(await attempt(client),'confirmed');
+ }finally{for(const socket of idle)socket.destroy();client.close();late.close();await server.close();}
+});
+
 test('a companion setup failure keeps work events and verified legacy chat available on the same pipe',async()=>{
  const data=temp(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-companion-init-'+randomUUID():path.join(data,'ipc.sock');
  const token=randomUUID(),dispatches:string[]=[];
