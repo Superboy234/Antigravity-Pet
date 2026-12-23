@@ -922,6 +922,54 @@ test('native receipt recovery uses the original client message ID, including aft
   assert.doesNotThrow(() => new NativeCompanion(file, scope, source));
 });
 
+test('a turn whose message record was never stored settles as failed and releases its conversation', async t => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const transcript = log(...first);
+  let sends = 0;
+  const source = {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async () => {sends++;},
+    inputIds:async () => new Map<number, string>(),
+  };
+  const adapter = new NativeCompanion(file, scope, source);
+  assert.equal((await adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0})).status, 'confirmed');
+  const ask = {target:{conversationId:binding.id}, text:'桌寵送出', trigger:'text', memories:[],
+    persona:{tone:'warm', revision:1, instructions:''}};
+  const id = randomUUID();
+  const lookup = (target: NativeCompanion) => target.handle(randomUUID(), 'backend.v1.operations.get', {id});
+  // The first write stores the intent. Every later write fails, including the one with the message record.
+  const rename = fs.renameSync;
+  let writes = 0;
+  const locked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === file && ++writes > 1) throw Object.assign(Error('fixture store write failure'), {code:'EIO'});
+    rename(from, to);
+  });
+  let attempt: unknown;
+  try {
+    attempt = (await adapter.handle(id, 'backend.v1.turns.submit', ask)).value;
+    assert.ok(isReceipt(attempt));
+    assert.deepEqual([attempt.phase, attempt.status, writes, sends], ['intent', 'unknown', 2, 0]);
+    // A receipt that cannot be stored stays unknown.
+    assert.deepEqual((await lookup(adapter)).value, attempt);
+  } finally {locked.mock.restore();}
+  const interrupted = fs.readFileSync(file);
+  const failed = {...attempt, phase:'finished', status:'failed'};
+  assert.deepEqual((await lookup(adapter)).value, failed);
+  // The same record settles after a restart, and the settled store can be opened again.
+  fs.writeFileSync(file, interrupted);
+  assert.deepEqual((await lookup(new NativeCompanion(file, scope, source))).value, failed);
+  const reopened = new NativeCompanion(file, scope, source);
+  assert.deepEqual((await reopened.handle(id, 'backend.v1.turns.submit', ask)).value, failed);
+  assert.equal(sends, 0);
+  const next = (await reopened.handle(randomUUID(), 'backend.v1.turns.submit', ask)).value;
+  assert.ok(isReceipt(next));
+  assert.equal(next.phase, 'accepted');
+  assert.equal(sends, 1);
+});
+
 test('native memory context is scoped to the bound project and stays separate from the original message', async () => {
   const file = path.join(createTestDirectory(), 'native.json');
   const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};

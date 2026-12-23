@@ -595,9 +595,10 @@ export class NativeCompanion {
         throw Error('companion-native-store-invalid');
       }
       const notDispatched = 'firstMessageNotDispatched' in row ? row.firstMessageNotDispatched : undefined;
-      if (notDispatched !== undefined && (notDispatched !== true || !row.candidateNativeCid ||
-          !created[row.conversationId] || message !== undefined || projected ||
-          !(row.phase === 'intent' && row.status === 'unknown' || row.phase === 'finished' && row.status === 'failed'))) {
+      if (notDispatched !== undefined && (notDispatched !== true || message !== undefined || projected ||
+          row.candidateNativeCid && !created[row.conversationId] ||
+          !(row.candidateNativeCid && row.phase === 'intent' && row.status === 'unknown' ||
+            row.phase === 'finished' && row.status === 'failed'))) {
         throw Error('companion-native-store-invalid');
       }
       if (row.phase === 'finished' && !notDispatched && failureStep === undefined) {
@@ -748,8 +749,9 @@ export class NativeCompanion {
       return;
     }
     let created = this.state.created;
-    if (!operation.firstMessageNotDispatched) {
-      if (!candidateNativeCid || !reservedTitle || created?.[conversationId]) return;
+    // An existing conversation sends only after its message record is stored, so its intent alone was never dispatched.
+    if (candidateNativeCid && !operation.firstMessageNotDispatched) {
+      if (!reservedTitle || created?.[conversationId]) return;
       const binding = {id:conversationId, cid:candidateNativeCid, title:reservedTitle};
       // Inspect requires a local native summary and a route in the bound project.
       await this.source.inspect(binding, true);
