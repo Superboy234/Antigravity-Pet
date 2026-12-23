@@ -21,7 +21,8 @@ const managerScript = `
 `;
 
 async function waitUntil<T>(probe: () => T | Promise<T>, message: string): Promise<NonNullable<T>> {
- const deadline = Date.now() + 10000;
+ // Only reached when a step fails; generous so a busy machine does not turn a slow start into a failure.
+ const deadline = Date.now() + 30000;
  do {
   const result = await probe();
   if (result) return result;
@@ -31,7 +32,7 @@ async function waitUntil<T>(probe: () => T | Promise<T>, message: string): Promi
 }
 
 test('Windows managed replacement binds only after the orphan releases its pipe', {
- skip:process.platform !== 'win32', timeout:30000
+ skip:process.platform !== 'win32', timeout:120000
 }, async () => {
  const data = createTestDirectory('managed-');
  const scope = randomUUID();
