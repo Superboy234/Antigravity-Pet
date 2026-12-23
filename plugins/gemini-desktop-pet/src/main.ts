@@ -17,7 +17,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,migrate,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch} from './io';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
-import {requestedConversation} from './main-rules';
+import {addedNotice,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -1607,8 +1607,8 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      const prior=state.notices.at(-1)?.id;
      if(!reconcileNativeActivity(state,e,foreground))continue;
      changed=true;
-     const notice=state.notices.at(-1);
-     if(notice&&notice.id!==prior)queueSystemNotice(notice);
+     const notice=addedNotice(state.notices,prior);
+     if(notice)queueSystemNotice(notice);
     }
     const questionsChanged=questions.size!==pending.size||[...pending].some(([cid,question])=>questions.get(cid)?.id!==question.id);
     questions=pending;
@@ -1668,10 +1668,11 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    let changed=false;
    for(const e of values){
     if(!withinTestScope(e))continue;
+    const prior=state.notices.at(-1)?.id;
     if(reconcileActivity(state,e,foregroundView.current())){
      updateActivityDetails(e);changed=true;
-     const notice=state.notices.at(-1);
-     if(notice?.id===e.id)queueSystemNotice(notice);
+     const notice=addedNotice(state.notices,prior);
+     if(notice)queueSystemNotice(notice);
     }
    }
    if(changed){dirty();broadcast({updateActivity:true});}

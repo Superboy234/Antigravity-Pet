@@ -1,9 +1,16 @@
 // Decisions of the main process that need no Electron, kept here so they can be tested.
-import {UUID} from './core';
+import {UUID,type Notice} from './core';
 
 /** The conversation a quick chat is asked to open; nothing given means a new chat. */
 export function requestedConversation(value:unknown):string|undefined{
  if(!value)return;
  if(typeof value!=='string'||!UUID.test(value))throw Error('Invalid conversation');
  return value;
+}
+
+/** The notice an activity update just added. An update that only restores a known
+ * state reports a change too, while the last notice is still the one before it. */
+export function addedNotice(notices:Notice[],prior:string|undefined):Notice|undefined{
+ const last=notices.at(-1);
+ return last?.id===prior?undefined:last;
 }

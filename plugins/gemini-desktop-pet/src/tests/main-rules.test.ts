@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {requestedConversation} from '../main-rules';
+import {apply,initial,markUnconfirmed,reconcileActivity,type PetEvent} from '../core';
+import {addedNotice,requestedConversation} from '../main-rules';
 
 const cid='00000000-0000-4000-8000-000000000001';
 
@@ -9,4 +10,25 @@ test('a quick chat only ever targets a conversation id or a new chat', () => {
  for(const nothing of [undefined,null,'',0,false])assert.equal(requestedConversation(nothing),undefined);
  for(const wrong of ['not-a-uuid',[cid],{cid},1,true])
   assert.throws(()=>requestedConversation(wrong),/Invalid conversation/);
+});
+
+test('reconnecting announces a new notice once and never a restored one', () => {
+ const s=initial();
+ const waiting=(id:string,at:number):PetEvent=>({version:1,cid,id,at,event:'PreToolUse',source:'hook',tool:'request_user_input'});
+ const reconcile=(e:PetEvent)=>{
+  const prior=s.notices.at(-1)?.id;
+  assert.equal(reconcileActivity(s,e),true);
+  return addedNotice(s.notices,prior)?.id;
+ };
+ const first=waiting('first',1000);
+ assert.equal(reconcile(first),'first');
+ markUnconfirmed(s);
+ assert.equal(reconcile(first),undefined);
+ assert.equal(s.conversations[cid].state,'waiting');
+ apply(s,{version:1,cid,id:'next',at:2000,event:'PreInvocation',source:'hook'});
+ assert.equal(reconcile(waiting('second',3000)),'second');
+});
+
+test('an update without any notice announces nothing', () => {
+ assert.equal(addedNotice([],undefined),undefined);
 });
