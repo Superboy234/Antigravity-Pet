@@ -31,7 +31,9 @@ def copy_plugin(bundle, root, name):
     character_assets = None
     if name == "gemini-desktop-pet":
         character = json.loads(bundle.read(prefix + "assets/character.json"))
-        character_assets = {"assets/character.json", "assets/preview.png", character["image"]}
+        character_assets = {"assets/character.json", "assets/preview.png", character["image"],
+                            # The pet also loads its own avatar and icon from assets at run time.
+                            "assets/app-avatar.png", "assets/app-avatar-64.png", "assets/app-icon.ico"}
         character_assets.update(atlas["image"] for atlas in character.get("atlases", []))
     for member in bundle.infolist():
         if member.is_dir() or not member.filename.startswith(prefix):
