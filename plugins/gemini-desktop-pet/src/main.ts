@@ -887,7 +887,7 @@ function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
 }
 function continueReplyInMini(cid:string|undefined,text:string,error:string){
  // Without fallbackMini the card keeps the reply in its own input.
- if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:mini.isVisible()||miniBusy||miniSelecting}:undefined,cid))
+ if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:miniActive()||visibility.active||miniBusy||miniSelecting}:undefined,cid))
   return {ok:false,error:'無法送出追問；迷你聊天正用於其他對話，文字已保留在這裡'};
  openMini(cid,text);
  return {ok:false,error,fallbackMini:true};

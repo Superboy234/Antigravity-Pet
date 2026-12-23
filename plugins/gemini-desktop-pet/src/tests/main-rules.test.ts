@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
+import {VisibilityGate} from '../visibility';
 import {apply,initial,markUnconfirmed,reconcileActivity,type PetEvent} from '../core';
 import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from '../main-rules';
 
@@ -63,4 +67,33 @@ test('the card of a child conversation opens the same conversation as its notice
  s.notices[0].target={cid:parent};
  assert.equal(activityDestination(s.notices,cid,undefined),parent);
  assert.equal(activityDestination(s.notices,parent,undefined),parent);
+});
+
+/** Runs continueReplyInMini as compiled into main.js, which cannot be loaded without Electron. `opened` lists the handovers. */
+function replyHandover(state:{visible?:boolean;ready?:boolean;suppressed?:boolean;busy?:boolean;selecting?:boolean}) {
+ const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
+ const code=['miniActive','continueReplyInMini'].map(name=>{
+  const found=new RegExp(`^function ${name}\\(.*?^\\}`,'ms').exec(source);
+  assert.ok(found,`main.js has no function ${name}`);
+  return found[0];
+ }).join('\n');
+ const visibility=new VisibilityGate<object>(),opened:unknown[][]=[];
+ if(state.suppressed)visibility.suppress('lock',{main:true});
+ const run=vm.runInNewContext(`${code}\ncontinueReplyInMini`,{
+  main_rules_1:{replyMayUseComposer},visibility,openMini:(...args:unknown[])=>opened.push(args),
+  mini:{isDestroyed:()=>false,isVisible:()=>state.visible===true},miniTarget:'00000000-0000-4000-8000-000000000002',
+  miniReady:state.ready!==false,miniBusy:state.busy===true,miniSelecting:state.selecting===true});
+ return {opened,result:run(cid,'reply','failed')};
+}
+
+test('a failed card reply does not take over a quick chat that is loading or hidden by the screen lock', () => {
+ for(const state of [{ready:false},{suppressed:true},{visible:true},{busy:true},{selecting:true}]){
+  const {opened,result}=replyHandover(state);
+  assert.equal(result.fallbackMini,undefined,JSON.stringify(state));
+  assert.equal(result.ok,false);
+  assert.deepEqual(opened,[]);
+ }
+ const {opened,result}=replyHandover({});
+ assert.equal(result.fallbackMini,true);
+ assert.deepEqual(opened,[[cid,'reply']]);
 });
