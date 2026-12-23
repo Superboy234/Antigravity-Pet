@@ -68,6 +68,12 @@ export function menuHoldsSend(menu:Menu,list:{typed:boolean;loaded:boolean;selec
  if((menu==='mention'||menu==='operation')&&list.typed&&list.loaded)return list.selectable;
  return menu!==null;
 }
+
+// A card reply that could not be sent arrives as a draft. The card has already
+// cleared it, so it joins a draft kept here instead of being dropped.
+export function mergeFallbackDraft(current:string,fallback:string):string{
+ return current.trim()?current.replace(/\n$/,'')+'\n'+fallback:fallback;
+}
 const composerClip=(radius:number)=>`inset(0px round ${radius}px)`;
 function toolbarClip(panel:HTMLElement,anchor:Rect,radius:number){
  const {width,height}=panel.getBoundingClientRect();
@@ -256,7 +262,7 @@ export function MiniView({data}:{data:any}){
  useEffect(()=>{
   if(typeof data.miniDraft==='string'&&data.miniDraft&&data.miniDraft!==appliedMiniDraft.current){
    appliedMiniDraft.current=data.miniDraft;
-   setText(current=>current.trim()?current:String(data.miniDraft));
+   setText(current=>mergeFallbackDraft(current,data.miniDraft));
    requestAnimationFrame(()=>{
     const field=input.current;
     if(!field)return;
