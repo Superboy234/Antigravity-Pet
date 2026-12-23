@@ -11,8 +11,11 @@ from unittest.mock import MagicMock, patch
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'link'))
-from PySide6.QtCore import QLockFile, QTimer
-from PySide6.QtWidgets import QApplication
+try:
+    from PySide6.QtCore import QLockFile, QTimer
+    from PySide6.QtWidgets import QApplication
+except ModuleNotFoundError as error:
+    raise unittest.SkipTest('the broker window needs PySide6 from requirements.lock') from error
 import broker
 from common import atomic, data, queue, read
 from lifecycle import Parent
