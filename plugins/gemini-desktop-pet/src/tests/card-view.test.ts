@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {cardStack,expandedStackShown,frontCardSwipeAttrs,trackListScroll,type ActivityItem} from '../card-view';
+import {cardStack,dismissedAfter,expandedStackShown,frontCardSwipeAttrs,isDismissed,trackListScroll,type ActivityItem} from '../card-view';
 
 const card = (cid:string, extra:Partial<ActivityItem>={}):ActivityItem => ({cid,status:'working',title:cid,...extra});
 const permission = (cid:string):ActivityItem => card(cid,{status:'waiting',question:{
@@ -58,4 +58,14 @@ test('a list that has just been shown is at the top, whatever the previous list 
   const closed = trackListScroll(scrolled,null);
   assert.equal(trackListScroll(closed,'notices').top, 0);
   assert.equal(trackListScroll(scrolled,'activities').top, 0);
+});
+
+test('dismissing a card hides only that alert, not a later one that looks the same', () => {
+  const waiting = card('x',{status:'waiting',caption:'needs attention'});
+  const dismissed = dismissedAfter({},[waiting],waiting);
+  assert.equal(isDismissed(dismissed,waiting), true);
+  assert.equal(isDismissed(dismissedAfter(dismissed,[waiting]),waiting), true);
+  assert.equal(isDismissed(dismissedAfter(dismissed,[card('x')]),waiting), false);
+  assert.equal(isDismissed(dismissedAfter(dismissed,[card('y')]),waiting), false);
+  assert.equal(dismissedAfter(dismissed,[waiting,card('y')]), dismissed);
 });

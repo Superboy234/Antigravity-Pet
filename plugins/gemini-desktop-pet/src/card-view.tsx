@@ -62,6 +62,18 @@ function activitySignature(item:ActivityItem):string{
   return [item.status,item.tool??'',item.caption??'',item.question?.id??''].join('|');
 }
 
+export const isDismissed=(dismissed:Record<string,string>,item:ActivityItem)=>dismissed[item.cid]===activitySignature(item);
+
+// Dismissed cards by conversation. This only bridges the time until the main
+// process drops the card: once the conversation is gone from the list or shows
+// something else, a later card is a new alert even if it looks the same.
+export function dismissedAfter(dismissed:Record<string,string>,items:ActivityItem[],dismiss?:ActivityItem):Record<string,string>{
+  if(dismiss)return {...dismissed,[dismiss.cid]:activitySignature(dismiss)};
+  const kept=Object.entries(dismissed).filter(([cid,signature])=>
+    items.some(item=>item.cid===cid&&activitySignature(item)===signature));
+  return kept.length===Object.keys(dismissed).length?dismissed:Object.fromEntries(kept);
+}
+
 function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
   if(a.length!==b.length)return false;
   for(let i=0;i<a.length;i++){
@@ -327,12 +339,16 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     for(const item of rawActivities){
       if(item.question){
         urgent.push(item);
-      }else if(dismissed[item.cid]!==activitySignature(item)){
+      }else if(!isDismissed(dismissed,item)){
         regular.push(item);
       }
     }
     return [...urgent,...regular];
   },[data.miniOpen,menuOpen,rawActivities,dismissed]);
+
+  useEffect(()=>{
+    setDismissed(prev=>dismissedAfter(prev,rawActivities));
+  },[rawActivities]);
 
   const activity=frontActivity(visibleActivities,replyCid);
   const question=activity?.question;
@@ -477,8 +493,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   const handleDismissItem=useCallback((item:ActivityItem)=>{
     if(item.question)return;
-    const sig=activitySignature(item);
-    setDismissed(prev=>({...prev,[item.cid]:sig}));
+    setDismissed(prev=>dismissedAfter(prev,[],item));
     dispatchReply({type:'close',cid:item.cid});
     void run('dismiss-activity',{cid:item.cid}).catch(()=>{});
   },[]);
