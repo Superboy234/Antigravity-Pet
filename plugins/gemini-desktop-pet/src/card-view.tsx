@@ -142,7 +142,7 @@ export interface ReplyState {
 }
 
 export type ReplyAction=
-  |{type:'open'|'close'|'send'|'sent';cid:string}
+  |{type:'open'|'close'|'hide'|'send'|'sent';cid:string}
   |{type:'edit';cid:string;text:string}
   |{type:'failed';cid:string;error:string};
 
@@ -152,21 +152,30 @@ const emptyReply:ReplyDraft={text:'',error:'',sending:false};
 // Inline replies, one draft per conversation. `cid` is the conversation whose
 // reply box is open. A draft and its send result never leave their conversation:
 // what the box shows is always what was written for the conversation it sends to.
+// 'close' is the user putting the box away, 'hide' is the card being covered or
+// leaving. A reply that is still being sent outlives both, and when it cannot be
+// delivered its box opens again as soon as no other reply box is open.
 export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
   const {cid}=action;
   const draft=state.drafts[cid];
   const put=(next:ReplyDraft):ReplyState=>({...state,drafts:{...state.drafts,[cid]:next}});
+  const leave=(drafts:ReplyState['drafts']):ReplyState=>({
+    cid:state.cid===cid?Object.keys(drafts).find(id=>drafts[id].error)??null:state.cid,drafts,
+  });
   switch(action.type){
     case 'open':return {...state,cid};
     case 'edit':return put({text:action.text,error:'',sending:false});
     case 'send':return put({...(draft??emptyReply),error:'',sending:true});
-    case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false}):state;
-    case 'sent':
-      if(!draft?.sending)return state;
-      // falls through
-    case 'close':{
+    case 'failed':return draft?.sending
+      ?{...put({...draft,error:action.error,sending:false}),cid:state.cid??cid}
+      :state;
+    case 'hide':
+    case 'close':
+    case 'sent':{
+      if(action.type==='sent'?!draft?.sending:action.type==='hide'&&draft?.error)return state;
+      if(action.type!=='sent'&&draft?.sending)return leave(state.drafts);
       const {[cid]:_,...drafts}=state.drafts;
-      return {cid:state.cid===cid?null:state.cid,drafts};
+      return leave(drafts);
     }
   }
 }
@@ -354,7 +363,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   // Close inline reply if the target activity disappears or switches to menu/permission/mini.
   useEffect(()=>{
     if(replyCid&&(menuOpen||data.miniOpen||!visibleActivities.some(item=>item.cid===replyCid&&!item.question))){
-      dispatchReply({type:'close',cid:replyCid});
+      dispatchReply({type:'hide',cid:replyCid});
     }
   },[replyCid,menuOpen,data.miniOpen,visibleActivities]);
 
