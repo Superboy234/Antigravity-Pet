@@ -123,6 +123,52 @@ test('project persona is versioned, leaves existing workspace rules intact, and 
   assert.throws(() => workspacePersona(rpc, projectId, uri, workspace, state), /scope-mismatch/);
 });
 
+test('a missing managed rule is written again and an identical one is adopted, while other contents stay a conflict', async () => {
+  const qa = fs.realpathSync(createTestDirectory());
+  const workspace = path.join(qa, 'workspace');
+  fs.mkdirSync(workspace);
+  const uri = pathToFileURL(workspace).href;
+  const projectId = randomUUID();
+  const rpc = projectRpc(projectId, () => uri, {id:randomUUID(), folderUri:pathToFileURL(qa).href});
+  const managed = path.join(workspace, '.agents/rules/gemini-pet-companion.md');
+  const state = path.join(qa, 'persona.json');
+  const create = () => workspacePersona(rpc, projectId, uri, qa, state);
+  const first = {revision:1, tone:'quiet', instructions:'先聽我說。'} as const;
+  const second = {...first, revision:2, tone:'playful'} as const;
+  const written = (revision: number) => ({containerId:projectId, revision, state:'written'});
+  await create().apply(first);
+  const original = fs.readFileSync(managed, 'utf8');
+  const sealed = fs.readFileSync(state, 'utf8');
+
+  // The state file is gone, and the rule already has the contents of this revision.
+  fs.unlinkSync(state);
+  await assert.rejects(create().apply(second), /companion-persona-file-conflict/);
+  assert.equal(fs.existsSync(state), false);
+  assert.deepEqual(await create().apply(first), written(1));
+  assert.equal(fs.readFileSync(managed, 'utf8'), original);
+  assert.equal(fs.readFileSync(state, 'utf8'), sealed);
+  assert.equal(create().isWritten(first), true);
+
+  // The rule is gone, alone or with its folders. Reading the status does not write it.
+  fs.unlinkSync(managed);
+  assert.equal(await create().status(first), undefined);
+  assert.equal(fs.existsSync(managed), false);
+  assert.deepEqual(await create().apply(first), written(1));
+  assert.equal(fs.readFileSync(managed, 'utf8'), original);
+  assert.equal(fs.readFileSync(state, 'utf8'), sealed);
+  fs.rmSync(path.join(workspace, '.agents'), {recursive:true});
+  await assert.rejects(create().apply({...first, instructions:'same revision, different content'}), /version-conflict/);
+  assert.deepEqual(await create().apply(second), written(2));
+  assert.equal(create().isWritten(second), true);
+  fs.unlinkSync(managed);
+  await assert.rejects(create().apply(first), /version-conflict/);
+  assert.equal(fs.existsSync(managed), false);
+
+  fs.writeFileSync(managed, 'external edit');
+  await assert.rejects(create().apply(second), /companion-persona-file-conflict/);
+  assert.equal(fs.readFileSync(managed, 'utf8'), 'external edit');
+});
+
 test('persona writes and status require a complete inventory without another project mounting the rule directory', async () => {
   const qa = fs.realpathSync(createTestDirectory());
   const workspace = path.join(qa, 'companion');
