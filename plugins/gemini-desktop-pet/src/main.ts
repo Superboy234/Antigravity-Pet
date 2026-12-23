@@ -517,7 +517,7 @@ function snapshotFrame(summary=activitySummary(state)){
  const common={
   companionEnabled:companion?.enabled===true,activeCount:summary.activeCount,openingActivityCid,
   character:scheduler.character,characters:[...characterCatalog.values()].map(p=>({id:p.manifest.id,name:p.manifest.name})),
-  action,actionInstance:scheduler.current?.instance??0,profile:measureResources,windowReview,
+  action,actionInstance:scheduler.current?.instance??0,actionBlocked:scheduler.refusal()!==undefined,profile:measureResources,windowReview,
   fonts:fontPresentation(state.settings,desktopTypeface),health,capabilities:cap,layout:win?layout(height):undefined,
   contextMenu:menuOpen,menuOpen,compactBar:state.settings.mini,glassTransparency,glassPreset,
   miniOpen:miniVisible(),miniTarget,miniBusy,miniUnknown:miniUnknown(receipt),
@@ -1544,7 +1544,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      clearTimeout(active.timer);
      return;
     }
-    if(op==='action'){scheduler.playAction(String(p?.id));broadcast();return;}
+    if(op==='action'){const result=scheduler.requestAction(String(p?.id));if(result.played)broadcast();return result;}
     if(op==='fonts'){await syncFonts();return;}
     if(op==='import-character'){const pick=await dialog.showOpenDialog({title:'匯入角色 manifest',properties:['openFile'],filters:[{name:'角色 manifest',extensions:['json']}]});if(!pick.canceled){const pack=importCharacter(pick.filePaths[0]);characterCatalog.set(pack.manifest.id,pack);selectCharacter(pack);dirty();broadcast();}return;}
     if(op==='drag-start'){if(event.sender.id!==win.webContents.id||miniActive()||menuOpen||!win.isVisible()||visibility.active)return;const b=win.getBounds();if(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>b.width||p.y>b.height)throw Error('Invalid drag origin');companion?.interact();pointer.arm({x:b.x+p.x,y:b.y+p.y},b);refreshPointerSampling();if(externalAction||companionActionInstance!==undefined||bubble)broadcast();return;}

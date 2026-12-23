@@ -222,12 +222,16 @@ export function validateCharacter(c:Character):void {
   const count=c.apiVersion===2?c.frameSources!.length:c.columns*c.rows;
   for(const [id,a] of Object.entries(c.actions)){if(!/^[a-z][a-z0-9-]{0,40}$/.test(id)||!Array.isArray(a.frames)||!a.frames.length||a.frames.some(n=>!Number.isInteger(n)||n<0||n>=count)||!Number.isFinite(a.fps)||a.fps<1||a.fps>30||typeof a.loop!=='boolean')throw Error('角色動作不合法');if(a.blinkFrame!==undefined&&(!Number.isInteger(a.blinkFrame)||a.blinkFrame<0||a.blinkFrame>=count))throw Error('眨眼影格不合法');if(a.frameDurationsMs!==undefined&&(!Array.isArray(a.frameDurationsMs)||a.frameDurationsMs.length!==a.frames.length||a.frameDurationsMs.some(n=>!Number.isFinite(n)||n<16||n>10000)||a.frameDurationsMs.reduce((sum,n)=>sum+n,0)>60000))throw Error('逐格時間不合法');if(a.durationMs!==undefined&&(!Number.isFinite(a.durationMs)||a.durationMs<100||a.durationMs>10000))throw Error('動作時長不合法');}
 }
+export type ActionRequest={played:true}|{played:false;reason:string};
 export class ActionScheduler {
   activity:Activity='idle';current?:{id:string;until:number;instance:number};private sequence=0;private speed=1;
   constructor(public character:Character,speed=1){this.speed=speed;}
   setSpeed(speed:number,now=Date.now()){if(!Number.isFinite(speed)||speed<.5||speed>1.5)throw Error('動畫速度不合法');if(this.current&&this.current.until>now)this.current.until=now+(this.current.until-now)*this.speed/speed;this.speed=speed;}
   setActivity(state:Activity){this.activity=state;if(state==='waiting'||state==='error')this.current=undefined;}
   listActions(){return Object.keys(this.character.actions);}
-  playAction(id:string,now=Date.now()) {this.resolve(now);if(!Object.hasOwn(this.character.actions,id))throw Error('角色未宣告此動作');const a=this.character.actions[id];if(['waiting','error'].includes(this.activity))throw Error('優先顯示待處理狀態');if(this.current)throw Error('特殊動作播放中');this.current={id,until:now+Math.min(10000,a.durationMs??a.frameDurationsMs?.reduce((sum,n)=>sum+n,0)??a.frames.length/a.fps*1000)/this.speed,instance:++this.sequence};}
+  refusal(now=Date.now()):string|undefined{this.resolve(now);return ['waiting','error'].includes(this.activity)?'優先顯示待處理狀態':this.current?'特殊動作播放中':undefined;}
+  playAction(id:string,now=Date.now()) {const result=this.requestAction(id,now);if(!result.played)throw Error(result.reason);}
+  /** Being refused is ordinary; only an action the character never declared throws. */
+  requestAction(id:string,now=Date.now()):ActionRequest{if(!Object.hasOwn(this.character.actions,id))throw Error('角色未宣告此動作');const reason=this.refusal(now);if(reason)return {played:false,reason};const a=this.character.actions[id];this.current={id,until:now+Math.min(10000,a.durationMs??a.frameDurationsMs?.reduce((sum,n)=>sum+n,0)??a.frames.length/a.fps*1000)/this.speed,instance:++this.sequence};return {played:true};}
   resolve(now=Date.now()){if(this.current&&this.current.until<=now)this.current=undefined;const id=this.current?.id??(this.activity==='unknown'?'idle':this.activity);return this.character.actions[id]?id:this.character.fallback;}
 }

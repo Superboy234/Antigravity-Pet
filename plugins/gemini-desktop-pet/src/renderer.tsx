@@ -10,6 +10,7 @@ import type {TransferPlan} from './file-transfer';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
 import type {Character} from './core';
+import {idleAction} from './idle-action';
 import {overlayRow,scaleRect,type Rect} from './geometry';
 
 declare global {
@@ -320,12 +321,11 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   useEffect(()=>{
     if(!data.state.settings.idleActions||data.state.settings.reducedMotion)return;
     const timer=setInterval(()=>{
-      if(document.hidden||count||!data.state.settings.visible)return;
-      const ids=['wave','stretch','look'].filter(id=>data.character.actions[id]);
-      if(ids.length)run('action',{id:ids[Math.floor(Math.random()*ids.length)]}).catch(()=>{});
+      const id=idleAction(data,document.hidden,Math.random());
+      if(id)run('action',{id}).catch(()=>{});
     },Math.max(15,data.state.settings.idleFrequency??45)*1000);
     return ()=>clearInterval(timer);
-  },[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible,data.character.actions]);
+  },[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible,data.character.actions,data.actionBlocked]);
 
   useEffect(()=>{
     if(dragging)cancelCollapse();

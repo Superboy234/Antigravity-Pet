@@ -25,3 +25,25 @@ test('action expires and returns to activity, waiting interrupts decoration',()=
 test('asset format rejects code/path escape and unavailable action',()=>{validateCharacter(character);assert.throws(()=>validateCharacter({...character,image:'assets/../../outside.png'}));assert.throws(()=>validateCharacter({...character,actions:{idle:{frames:[999],fps:5,loop:true}}}));const a=new ActionScheduler(character);assert.throws(()=>a.playAction('exec'));});
 
 test('late public answer refreshes an existing completion notice without recreating cleared notices',()=>{const s=initial();apply(s,event({at:1000,event:'Stop',fullyIdle:true}));assert.equal(s.notices.length,1);apply(s,event({at:1100,event:'PublicProgress',source:'public-transcript',public:'Final public answer'}));assert.equal(s.notices[0].caption,'Final public answer');assert.equal(s.conversations[cid].state,'done');s.notices=[];apply(s,event({at:1200,event:'PublicProgress',source:'public-transcript',public:'Final public answer updated'}));assert.equal(s.notices.length,0);});
+test('a refused action request is a result, not an exception, and plays nothing',()=>{
+ for(const activity of ['waiting','error'] as const){
+  const a=new ActionScheduler(character);a.setActivity(activity);
+  assert.deepEqual(a.requestAction('wave',0),{played:false,reason:'優先顯示待處理狀態'});
+  assert.equal(a.current,undefined);
+ }
+ const a=new ActionScheduler(character);
+ assert.deepEqual(a.requestAction('wave',0),{played:true});
+ const playing=a.current;
+ assert.deepEqual(a.requestAction('wave',1),{played:false,reason:'特殊動作播放中'});
+ assert.equal(a.current,playing);
+ assert.deepEqual(a.requestAction('wave',600),{played:true});
+});
+test('an undeclared action is still a caller error, and playAction still throws every refusal',()=>{
+ const a=new ActionScheduler(character);
+ assert.throws(()=>a.requestAction('exec'),/角色未宣告此動作/);
+ a.playAction('wave',0);
+ assert.throws(()=>a.playAction('wave',1),/特殊動作播放中/);
+ a.setActivity('waiting');
+ assert.throws(()=>a.requestAction('exec'),/角色未宣告此動作/);
+ assert.throws(()=>a.playAction('wave',1),/優先顯示待處理狀態/);
+});
