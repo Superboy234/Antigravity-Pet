@@ -33,14 +33,16 @@ test('an update without any notice announces nothing', () => {
  assert.equal(addedNotice([],undefined),undefined);
 });
 
-test('a failed card reply never points another conversation\'s draft at its own conversation', () => {
+test('a failed card reply never takes over a quick chat in use for another conversation', () => {
  const other='00000000-0000-4000-8000-000000000002';
  assert.equal(replyMayUseComposer(undefined,cid),true);
  assert.equal(replyMayUseComposer(undefined,undefined),true);
- assert.equal(replyMayUseComposer({target:cid},cid),true);
- assert.equal(replyMayUseComposer({target:other},cid),false);
- assert.equal(replyMayUseComposer({target:undefined},cid),false);
- assert.equal(replyMayUseComposer({target:other},undefined),false);
+ for(const inUse of [true,false])assert.equal(replyMayUseComposer({target:cid,inUse},cid),true);
+ for(const target of [other,undefined]){
+  assert.equal(replyMayUseComposer({target,inUse:true},cid),false);
+  assert.equal(replyMayUseComposer({target,inUse:false},cid),true);
+ }
+ assert.equal(replyMayUseComposer({target:other,inUse:false},undefined),false);
 });
 
 test('a new chat never opens on the conversation of a hidden draft', () => {

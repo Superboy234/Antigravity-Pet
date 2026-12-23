@@ -29,8 +29,9 @@ export function addedNotice(notices:Notice[],prior:string|undefined):Notice|unde
  return last?.id===prior?undefined:last;
 }
 
-/** Whether a failed card reply may continue in the quick chat. An open composer,
- * hidden or not, keeps its draft, so it must already belong to that conversation. */
-export function replyMayUseComposer(composer:{target?:string}|undefined,cid:string|undefined):boolean{
- return !composer||composer.target===cid;
+/** Whether a failed card reply may continue in the quick chat. A hidden composer
+ * sets its own draft aside when it turns to that conversation. One in use is not
+ * turned away under the user, so it must already belong to that conversation. */
+export function replyMayUseComposer(composer:{target?:string;inUse:boolean}|undefined,cid:string|undefined):boolean{
+ return !composer||composer.target===cid||cid!==undefined&&!composer.inUse;
 }

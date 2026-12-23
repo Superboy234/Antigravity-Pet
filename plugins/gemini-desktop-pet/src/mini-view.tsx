@@ -234,7 +234,9 @@ export function MiniView({data}:{data:any}){
    }
   }finally{
    const keepOthers=!keepDraft&&otherDrafts.current.size>0;
-   const result=await run('mini-close',keepDraft?{keepDraft:true}:keepOthers?{keepDraft:true,finished:true}:undefined).catch(()=>undefined);
+   const latest=[...otherDrafts.current.keys()].at(-1);
+   const next=latest==='new'?undefined:latest;
+   const result=await run('mini-close',keepDraft?{keepDraft:true}:keepOthers?{keepDraft:true,finished:true,next}:undefined).catch(()=>undefined);
    if(keepDraft||keepOthers||result?.ok===false){
     exitClip?.cancel();
     exitControls?.cancel();
@@ -286,7 +288,7 @@ export function MiniView({data}:{data:any}){
   }else if(!data.miniDraft){
    appliedMiniDraft.current=undefined;
   }
- },[data.miniDraft]);
+ },[data.miniDraft,data.miniTarget]);
 
  useLayoutEffect(()=>{
   const node=panel.current;
@@ -349,6 +351,8 @@ export function MiniView({data}:{data:any}){
   composer.current=now;
   if(!draftBelongsElsewhere(before,now))return;
   if(hasDraft)otherDrafts.current.set(before.target??'new',{text,items,project});
+  // The same words can fail again for the next conversation.
+  appliedMiniDraft.current=undefined;
   const kept=otherDrafts.current.get(now.target??'new');
   otherDrafts.current.delete(now.target??'new');
   setText(kept?.text??'');setItems(kept?.items??[]);setProject(kept?.project??null);
@@ -360,7 +364,10 @@ export function MiniView({data}:{data:any}){
   generation.current=data.bridgeGeneration;
   if(items.length||prompt||importing)setMessage(attachmentMessage('attachment-reconnect'));
   setItems([]);setPrompt(undefined);setMenu(null);setResults(undefined);setImporting(false);trigger.current=null;
-  for(const draft of otherDrafts.current.values())draft.items=[];
+  for(const [key,draft] of otherDrafts.current){
+   draft.items=[];
+   if(!draft.text&&!draft.project)otherDrafts.current.delete(key);
+  }
  },[data.bridgeGeneration]);
 
  useEffect(()=>{

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {draftBelongsElsewhere,menuHoldsSend,mergeFallbackDraft} from '../mini-view';
+import {createElement} from 'react';
+import {draftBelongsElsewhere,menuHoldsSend,mergeFallbackDraft,MiniView} from '../mini-view';
+import {mountWindow} from './window-dom';
 
 test('a typed @ or / that matches nothing does not hold Enter and Send', () => {
   const noMatch = {typed:true,loaded:true,selectable:false};
@@ -37,4 +39,59 @@ test('a draft follows the conversation that its own first message created', () =
   assert.equal(draftBelongsElsewhere({target:undefined,receipt:receipt('1','unknown')},{target:'x',receipt:receipt('1','confirmed')}), false);
   // An earlier chat created from here is another conversation by now.
   assert.equal(draftBelongsElsewhere({target:undefined,receipt:receipt('1','confirmed')},{target:'x',receipt:receipt('1','confirmed')}), true);
+});
+
+const X = '00000000-0000-4000-8000-000000000001', Y = '00000000-0000-4000-8000-000000000002';
+
+/** Mounts the real quick chat. `update` is a broadcast; `leave` clicks elsewhere and returns the close request. */
+async function mountMini(target?:string) {
+  let data:any = {miniOpen:true,miniTarget:target,bridgeGeneration:1,health:{bridge:{ok:true}},
+    layout:{area:{x:0,y:0,width:1000,height:800},scaleFactor:1},
+    capabilities:{send:true,createWithoutProject:true,projectRouter:{},nativePlus:{}},
+    state:{settings:{reducedMotion:true},conversations:{},notices:[]}};
+  let closed:unknown;
+  const view = await mountWindow((operation,value) => {
+    if(operation==='mini-close')closed = value;
+    return {ok:true};
+  });
+  const update = (change:object) => {
+    data = {...data,...change};
+    return view.render(createElement(MiniView,{data}));
+  };
+  await update({});
+  return {...view,update,text:() => view.field()!.props.value,write:(value:string) => view.type(view.field()!,value),
+    leave:async () => { closed = undefined; await view.emit('outside'); return closed; }};
+}
+
+test('a chat finished empty turns back to the draft that was set aside last', async () => {
+  const view = await mountMini(X);
+  await view.write('for X');
+  assert.deepEqual(await view.leave(),{keepDraft:true});
+  await view.update({miniTarget:undefined});
+  assert.equal(view.text(),'');
+  await view.write('for a new chat');
+  await view.update({miniTarget:Y});
+  // The new chat was set aside last, and it has no conversation id.
+  assert.deepEqual(await view.leave(),{keepDraft:true,finished:true,next:undefined});
+  await view.update({miniTarget:undefined});
+  assert.equal(view.text(),'for a new chat');
+  await view.write('');
+  assert.deepEqual(await view.leave(),{keepDraft:true,finished:true,next:X});
+  await view.update({miniTarget:X});
+  assert.equal(view.text(),'for X');
+  await view.write('');
+  assert.equal(await view.leave(),undefined);
+  await view.unmount();
+});
+
+test('failed card replies join their own conversation, even with the same words twice', async () => {
+  const view = await mountMini(X);
+  await view.write('for X');
+  await view.update({miniTarget:Y,miniDraft:'continue'});
+  assert.equal(view.text(),'continue');
+  await view.update({miniTarget:X,miniDraft:'continue'});
+  assert.equal(view.text(),'for X\ncontinue');
+  await view.update({miniTarget:Y,miniDraft:undefined});
+  assert.equal(view.text(),'continue');
+  await view.unmount();
 });

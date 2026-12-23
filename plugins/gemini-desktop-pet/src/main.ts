@@ -887,7 +887,7 @@ function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
 }
 function continueReplyInMini(cid:string|undefined,text:string,error:string){
  // Without fallbackMini the card keeps the reply in its own input.
- if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget}:undefined,cid))
+ if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:mini.isVisible()||miniBusy||miniSelecting}:undefined,cid))
   return {ok:false,error:'無法送出追問；迷你聊天正用於其他對話，文字已保留在這裡'};
  openMini(cid,text);
  return {ok:false,error,fallbackMini:true};
@@ -1435,8 +1435,8 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         return {ok:false,inFlight:true};
       }
       if(p?.keepDraft===true){
-        // Only drafts for other conversations are left, so this one is finished with.
-        if(p.finished===true){miniTarget=undefined;miniCreateOperation=undefined;miniFallbackDraft=undefined;}
+        // Only drafts for other conversations are left. The latest is shown next; without an id it is the new chat's.
+        if(p.finished===true){miniTarget=requestedConversation(p.next);miniCreateOperation=undefined;miniFallbackDraft=undefined;}
         miniClosing=false;mini.setIgnoreMouseEvents(false);
         dcomp.hidePrefix('mini');
         mini.hide();
