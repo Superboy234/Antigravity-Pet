@@ -83,8 +83,15 @@ function configurePlugin(name, folder, target, runtimes) {
 
 function desktopProof(root, host) {
   const approvals = read(path.join(root, 'setup', 'capabilities.json'));
-  const desktop = {executable:host.desktopExecutableFingerprint(), asar:host.desktopFingerprint(),
-    languageServer:host.desktopLanguageServerFingerprint()};
+  let desktop;
+  try {
+    desktop = {executable:host.desktopExecutableFingerprint(), asar:host.desktopFingerprint(),
+      languageServer:host.desktopLanguageServerFingerprint()};
+  } catch (error) {
+    // A desktop build without one of the fingerprinted files is an unverified version.
+    if (error?.code !== 'ENOENT') throw error;
+    return undefined;
+  }
   return Object.keys(desktop).every(key => desktop[key] === approvals.companion.desktop[key]) ? approvals : undefined;
 }
 
@@ -240,4 +247,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => {console.error(error.message); process.exitCode=1;});
-module.exports = {install, portableLayout, verifyBundle};
+module.exports = {install, portableLayout, verifyBundle, desktopProof};

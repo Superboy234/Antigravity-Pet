@@ -3,13 +3,14 @@
 // Must stay first: install.cjs and its helpers capture child_process functions when they load.
 const sandbox = require('./sandbox.cjs');
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
 // install.cjs loads its helpers from ./release, so it only loads in the bundle layout.
 const bundle = sandbox.bundle();
-const {install, portableLayout} = require(path.join(bundle, 'setup', 'install.cjs'));
+const {install, portableLayout, desktopProof} = require(path.join(bundle, 'setup', 'install.cjs'));
 const {WindowsHost} = require(path.join(bundle, 'setup', 'release', 'native-host.cjs'));
 
 const windows = {skip: process.platform === 'win32' ? false : 'the installer only runs on Windows'};
@@ -70,4 +71,52 @@ test("the installer's lock helper is outside every root the process guard counts
 test('install() gets past the owned-process guard while it holds the upgrade lock', windows, async () => {
   const {outcome} = await installUntilRegistryCheck();
   assert.equal(outcome, 'registry-check-failed');
+});
+
+// desktopProof() fingerprints three files of the installed Antigravity desktop
+// and compares them with the build the bundle was validated on.
+const program = path.join(sandbox.home, 'AppData', 'Local', 'Programs', 'Antigravity');
+const DESKTOP = {executable: 'Antigravity.exe', asar: 'resources/app.asar', languageServer: 'resources/bin/language_server.exe'};
+const contents = Object.fromEntries(Object.keys(DESKTOP).map(key => [key, 'validated ' + key]));
+const approvals = {
+  legacy: {appVersion: '2.35.1'},
+  companion: {desktop: Object.fromEntries(Object.entries(contents).map(([key, text]) => [key, createHash('sha256').update(text).digest('hex')]))},
+};
+fs.writeFileSync(path.join(bundle, 'setup', 'capabilities.json'), JSON.stringify(approvals));
+
+// Installs a desktop with the given file contents; a key that is left out is a missing file.
+function desktopHost(files) {
+  fs.rmSync(program, {recursive: true, force: true});
+  for (const [key, text] of Object.entries(files)) {
+    const file = path.join(program, DESKTOP[key]);
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, text);
+  }
+  return new WindowsHost(portableLayout(sandbox.home, sandbox.local), {agy: path.join(bundle, 'agy.exe'), python});
+}
+
+test('desktopProof returns the approvals for the desktop build the bundle was validated on', windows, () => {
+  assert.deepEqual(desktopProof(bundle, desktopHost(contents)), approvals);
+});
+
+test('desktopProof treats another desktop build as unverified', windows, () => {
+  assert.equal(desktopProof(bundle, desktopHost({...contents, asar: 'another build'})), undefined);
+});
+
+test('desktopProof treats a desktop without one of the fingerprinted files as unverified', windows, () => {
+  for (const missing of Object.keys(DESKTOP)) {
+    const {[missing]: _, ...files} = contents;
+    assert.equal(desktopProof(bundle, desktopHost(files)), undefined, missing);
+  }
+  assert.equal(desktopProof(bundle, desktopHost({})), undefined, 'no desktop at all');
+});
+
+test('desktopProof still fails when a fingerprinted path is not a regular file', windows, () => {
+  const host = desktopHost({asar: contents.asar, languageServer: contents.languageServer});
+  fs.mkdirSync(path.join(program, DESKTOP.executable));
+  assert.throws(() => desktopProof(bundle, host), {message: 'invalid-runtime-file'});
+});
+
+test('desktopProof still fails when the bundle has no approvals', windows, () => {
+  assert.throws(() => desktopProof(sandbox.directory('bundle-without-approvals'), desktopHost(contents)), {code: 'ENOENT'});
 });
