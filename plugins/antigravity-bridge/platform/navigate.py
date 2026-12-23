@@ -495,7 +495,13 @@ def go(root,user,cid,project_id=None,allow_history=False):
 
 def new_conversation(root,user):
     items=list(walk(root))
-    candidates=[c for c in items if c.ControlTypeName=='HyperlinkControl' and c.Name in NEW_CONVERSATION and urlsplit(value(c)).path=='/']
+    document=app_document(root)
+    def native_link(control):
+        # Conversation content can hold a link with the same name. Only the
+        # App's own root address is the native entry.
+        url=app_url(value(control))
+        return url is not None and url.path=='/' and (document is None or url.netloc==document[1].netloc)
+    candidates=[c for c in items if c.ControlTypeName=='HyperlinkControl' and c.Name in NEW_CONVERSATION and native_link(c)]
     if not candidates:candidates=[c for c in items if c.ControlTypeName=='ButtonControl' and c.Name in NEW_CONVERSATION]
     if len(candidates)!=1:raise RuntimeError('找不到唯一的原生新對話入口，未猜選。')
     def blank_composer():
