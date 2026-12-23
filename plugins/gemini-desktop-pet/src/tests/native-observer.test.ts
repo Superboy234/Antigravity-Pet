@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID} from 'node:crypto';
-import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver} from '../native-observer';
+import {initial,apply,markUnconfirmed,reconcileNativeActivity,markNativeUnconfirmed,conversationTitle,noticeDestination,noticeTitle,notificationIds,acknowledge,NativeActivityObservation} from '../core';import {NativeObserver,UnknownBackoff} from '../native-observer';
 const cid='00000000-0000-4000-8000-000000000003';
 const snapshot=(extra:Partial<NativeActivityObservation>={}):NativeActivityObservation=>({cid,source:'native-summary',observedAt:2000,present:true,state:'working',mode:'background',backgroundTaskCount:2,...extra});
 
@@ -95,4 +95,17 @@ test('native polling rotates across more than 32 pending conversations',async()=
   await observer.refresh();assert.equal(seen.size,32);
   await observer.refresh();assert.equal(seen.size,35);
  }finally{observer.close();}
+});
+
+test('a conversation that stays unknown is read less and less often, until something happens',()=>{
+ const backoff=new UnknownBackoff(5000,300000);let reads=0;
+ for(let now=0;now<24*3600000;now+=5000)if(backoff.due(cid,1000,now)){reads++;backoff.settle(cid,1000,now,true);}
+ assert.ok(reads>250&&reads<320,`${reads} reads a day`);
+ const now=24*3600000;backoff.settle(cid,1000,now,true);
+ assert.equal(backoff.due(cid,1000,now+5000),false);
+ assert.equal(backoff.due(cid,2000,now+5000),true);
+ backoff.reset();
+ assert.equal(backoff.due(cid,1000,now+5000),true);
+ backoff.settle(cid,1000,now,true);backoff.settle(cid,1000,now,false);
+ assert.equal(backoff.due(cid,1000,now+5000),true);
 });

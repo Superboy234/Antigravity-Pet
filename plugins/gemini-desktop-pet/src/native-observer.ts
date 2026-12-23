@@ -1,4 +1,22 @@
 import type {NativeActivityObservation} from './core';
+/** Spaces out reads of a conversation whose state stays unknown, for example because
+ * it was deleted: every read makes the bridge load all summaries. */
+export class UnknownBackoff {
+ private rows=new Map<string,{at:number;wait:number;next:number}>();
+ constructor(private first=5000,private limit=300000){}
+ /** `at` is the last activity: any newer one makes the conversation due at once. */
+ due(cid:string,at:number,now:number){
+  const row=this.rows.get(cid);
+  return !row||row.at!==at||now>=row.next||now<row.next-row.wait;
+ }
+ settle(cid:string,at:number,now:number,unknown:boolean){
+  if(!unknown){this.rows.delete(cid);return;}
+  const row=this.rows.get(cid);
+  const wait=row?.at===at?Math.min(row.wait*2,this.limit):this.first;
+  this.rows.set(cid,{at,wait,next:now+wait});
+ }
+ reset(){this.rows.clear();}
+}
 /** A bounded read-only observer; each reconnect invalidates outstanding reads. */
 export class NativeObserver {
  private timer?:NodeJS.Timeout;private busy=false;private stopped=false;private revision=0;

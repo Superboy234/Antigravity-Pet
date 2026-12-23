@@ -1,5 +1,5 @@
 import {activitySummary,markUnconfirmed,reconcileActivity,markNativeUnconfirmed,reconcileNativeActivity} from './core';
-import {NativeObserver} from './native-observer';
+import {NativeObserver,UnknownBackoff} from './native-observer';
 import {applyGlass,available,dcompAvailable,detectGlassEngine,type GlassEngine} from './windows-glass';
 import {DcompGlassManager,type GlassRectInput} from './dcomp-glass';
 import {DEFAULT_GLASS_PRESET,DEFAULT_GLASS_TRANSPARENCY,GLASS_PRESETS,clampGlassTransparency,glassBlurSigma,isGlassPresetId,resolveGlassPreset,type GlassPresetChoice} from './glass';
@@ -190,7 +190,7 @@ function withinTestScope(event:{cid:string;at:number}){
 }
 const visibility=new VisibilityGate<BrowserWindow>();
 const auxVisibility=new VisibilityGate<BrowserWindow>();
-let nativeObserver:NativeObserver|undefined;
+let nativeObserver:NativeObserver|undefined;const unknownReads=new UnknownBackoff();
 let openingNoticeId:string|undefined;
 let companion:CompanionHost|undefined;
 let bubble:string|undefined;
@@ -1590,7 +1590,8 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    known:()=>{
     const now=Date.now();
     for(const [cid,at] of titleReads)if(now-at>=30000)titleReads.delete(cid);
-    const active=Object.values(state.conversations).filter(c=>!state.settings.excluded.includes(c.cid)&&(['unknown','thinking','working','waiting'].includes(c.state)||c.source==='native-summary'&&now-c.at<30000)).sort((a,b)=>b.at-a.at).map(c=>c.cid);
+    const active=Object.values(state.conversations).filter(c=>!state.settings.excluded.includes(c.cid)&&(['unknown','thinking','working','waiting'].includes(c.state)||c.source==='native-summary'&&now-c.at<30000)&&
+     (c.state!=='unknown'||unknownReads.due(c.cid,c.at,now))).sort((a,b)=>b.at-a.at).map(c=>c.cid);
     const unresolved=state.notices.slice().reverse().filter(n=>!state.settings.excluded.includes(n.cid)&&!titleReads.has(n.cid)&&(!n.target||!noticeTitle(state,n))).map(n=>n.cid);
     return [...active,...unresolved];
    },
@@ -1618,6 +1619,10 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      changed=true;
      const notice=addedNotice(state.notices,prior);
      if(notice)queueSystemNotice(notice);
+    }
+    for(const cid of requested){
+     const c=state.conversations[cid];
+     if(c)unknownReads.settle(cid,c.at,Date.now(),c.state==='unknown');
     }
     const questionsChanged=questions.size!==pending.size||[...pending].some(([cid,question])=>questions.get(cid)?.id!==question.id);
     questions=pending;
@@ -1662,7 +1667,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    bridgeTransport=connected;nativeBridgeReady=connected&&capabilities().evidence.connected===true;
    setHealth('bridge',connected,connected?'connected':'state-unconfirmed');
    setHealth('bridge-native',nativeBridgeReady,nativeBridgeReady?'ready':'unavailable');
-   if(wasConnected!==connected||wasNativeReady!==nativeBridgeReady)nativeObserver?.reset();
+   if(wasConnected!==connected||wasNativeReady!==nativeBridgeReady){unknownReads.reset();nativeObserver?.reset();}
    void syncFonts();
    if(!connected){
     if(wasConnected){bridgeGeneration++;if(mini)miniMedia.get(mini)?.clear();}
