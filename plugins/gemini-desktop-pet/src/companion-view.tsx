@@ -81,18 +81,13 @@ function Composer({data, run, sendKey, typed}: {data: Snapshot; run: Run; sendKe
   </form>;
 }
 
-function Preferences({data, run, native}: {data: Snapshot; run: Run; native: boolean}) {
+function Preferences({data, run, native, unsaved, setUnsaved}: {data: Snapshot; run: Run; native: boolean;
+  unsaved?: string; setUnsaved: (value: string) => void}) {
   const {settings} = data;
-  const [instructions, setInstructions] = useState(settings.instructions);
-  const lastSaved = useRef(settings.instructions);
+  const instructions = unsaved ?? settings.instructions;
   const [syncingPersona, setSyncingPersona] = useState(false);
   const [personaFeedback, setPersonaFeedback] = useState('');
-  useEffect(() => {
-    if (settings.instructions !== lastSaved.current) {
-      setInstructions(current => current === lastSaved.current ? settings.instructions : current);
-      lastSaved.current = settings.instructions;
-    }
-  }, [settings.instructions]);
+
   const set = (change: Partial<CompanionSettings>) => void run('configure', change);
   const canApplyPersona = native && companionCan(data.backend, 'persona');
   const instructionsDirty = instructions !== settings.instructions;
@@ -136,7 +131,7 @@ function Preferences({data, run, native}: {data: Snapshot; run: Run; native: boo
     <form className="persona-form" onSubmit={e => {e.preventDefault(); void saveAndSyncPersona();}}>
       <label htmlFor="companion-instructions">角色指引</label>
       <textarea id="companion-instructions" maxLength={2000} rows={4} value={instructions}
-        onChange={e => {setInstructions(e.target.value); if (personaFeedback) setPersonaFeedback('');}}/>
+        onChange={e => {setUnsaved(e.target.value); if (personaFeedback) setPersonaFeedback('');}}/>
       <div className="companion-sync-row">
         <button type="submit" className="companion-primary" disabled={syncingPersona || !canSaveOrSync}>
           <CompanionGlyph name={canApplyPersona ? 'sync' : 'check'} size={14}/>
@@ -159,7 +154,7 @@ function Preferences({data, run, native}: {data: Snapshot; run: Run; native: boo
   </div>;
 }
 
-function Memories({data, run}: {data: Snapshot; run: Run}) {
+function Memories({data, run, edits}: {data: Snapshot; run: Run; edits: Map<string, string>}) {
   const [marked, setMarked] = useState<string>();
   const rule = data.memoryRule;
   return <div className="companion-options">
@@ -180,7 +175,9 @@ function Memories({data, run}: {data: Snapshot; run: Run}) {
       void run('memory-edit', {id: memory.id, text});
     }}>
       <label>{memory.kind === 'preference' ? '偏好' : '使用者陳述'}
-        <input aria-label="記憶內容" name="memory" maxLength={240} defaultValue={memory.text} required/>
+        <input aria-label="記憶內容" name="memory" maxLength={240} required
+          defaultValue={edits.get(memory.id + ':' + memory.revision) ?? memory.text}
+          onChange={event => {edits.set(memory.id + ':' + memory.revision, event.target.value);}}/>
       </label>
       <button type="submit">儲存</button>
       <button type="button" aria-describedby={marked === memory.id && data.backend?.kind === 'antigravity' ? `memory-origin-${memory.id}` : undefined} onClick={() => {
@@ -226,7 +223,14 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
     // Replacing an editor when switching tabs or chats can remove focus without a blur event.
     if (available) reportEditing(document.activeElement);
   }, [available, page, data?.selected, reportEditing]);
+  // Each tab unmounts its fields, so text that is not saved yet is kept here.
   const typedDrafts = useRef(new Map<string, string>());
+  const memoryEdits = useRef(new Map<string, string>());
+  const [unsavedInstructions, setUnsavedInstructions] = useState<string>();
+  const savedInstructions = data?.settings.instructions;
+  useEffect(() => {
+    setUnsavedInstructions(current => current === savedInstructions ? undefined : current);
+  }, [savedInstructions, unsavedInstructions]);
   const history = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [showLatest,setShowLatest] = useState(false);
@@ -283,8 +287,9 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
     {data.error && !error && <p role="status">{personaWorkspaceText[data.error] ??
       (historyGap ? '原生對話尚未完整同步。' : '連線或資料讀取遇到問題。')}
       <button onClick={() => void run('sync')}>重新核對</button></p>}
-    {page === 'preferences' && <Preferences data={data} run={run} native={!offline}/>}
-    {page === 'memory' && <Memories data={data} run={run}/>}
+    {page === 'preferences' && <Preferences data={data} run={run} native={!offline}
+      unsaved={unsavedInstructions} setUnsaved={setUnsavedInstructions}/>}
+    {page === 'memory' && <Memories data={data} run={run} edits={memoryEdits.current}/>}
     {page === 'chat' && <>
       <div className="companion-bar">
         <select aria-label="歷史對話" value={data.selected ?? ''} onChange={e => void run('select', {id: e.target.value})}>

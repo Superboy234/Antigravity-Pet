@@ -82,7 +82,7 @@ export async function fakeDom() {
       host,
       render: (view: ReactElement) => settle(() => root.render(view)),
       click: (label: string) => settle(() => host.all('BUTTON').find(button => button.textContent === label)!.props.onClick({})),
-      type: (field: FakeElement, value: string) => settle(() => field.props.onChange({target: {value}})),
+      type: (field: FakeElement, value: string) => settle(() => field.props.onChange?.({target: {value}})),
       submit: (field: FakeElement) => settle(() => {
         let form: FakeNode | null = field;
         while (form && (form as FakeElement).tagName !== 'FORM') form = form.parentNode;
