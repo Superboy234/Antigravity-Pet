@@ -692,6 +692,11 @@ test('startSettingsBridge verifies host fingerprint, injects UI, dispatches bind
       recorded['agy-page'].filter((m) => m.method === 'Page.addScriptToEvaluateOnNewDocument').length,
       2
     );
+
+    // A host that ends for good takes its tab out of the page before it disconnects
+    await handle.stop({ removePane: true });
+    assert.ok(String(recorded['agy-page'].at(-1)?.params?.expression).startsWith('window.__gpSettingsCleanup?.()'));
+    await waitForCondition(() => closedPages.has('agy-page'));
   } finally {
     await handle.stop();
     for (const sock of sockets.values()) {

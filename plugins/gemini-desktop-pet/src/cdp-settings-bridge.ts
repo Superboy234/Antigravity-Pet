@@ -59,7 +59,8 @@ export interface SettingsBridgeHost {
 }
 
 export interface SettingsBridgeHandle {
-  stop(): Promise<void>;
+  /** `removePane` also takes the settings tab out of Antigravity, for a host that will not come back. */
+  stop(options?: { removePane?: boolean }): Promise<void>;
   reinjectAll(): Promise<void>;
 }
 
@@ -124,6 +125,8 @@ export const BRIDGE_REPLY_FN = '__gpSettingsReply';
 
 const POLL_INTERVAL_MS = 4000;
 const CDP_CALL_TIMEOUT_MS = 3000;
+// Stays below the 500 ms that the host allows for its exit.
+const REMOVE_PANE_TIMEOUT_MS = 300;
 const FETCH_TIMEOUT_MS = 2000;
 const REJECTED_TARGET_COOLDOWN_MS = 30000;
 
@@ -630,7 +633,7 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
     };
 
     ws.addEventListener('message', (event) => {
-      if (closed || stopped) return;
+      if (closed) return;
       let msg: CdpMessage;
       try {
         msg = JSON.parse(String(event.data));
@@ -644,6 +647,7 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
         return;
       }
       if (
+        !stopped &&
         msg.method === 'Runtime.bindingCalled' &&
         msg.params &&
         msg.params.name === BRIDGE_BINDING_NAME &&
@@ -771,13 +775,25 @@ export function startSettingsBridge(host: SettingsBridgeHost): SettingsBridgeHan
     }
   }
 
-  async function stop(): Promise<void> {
+  async function stop(options: { removePane?: boolean } = {}): Promise<void> {
     if (stopped) return;
+    const removals = options.removePane
+      ? [...sessions.values()]
+          .filter((session) => session.hostConfirmed)
+          .map((session) =>
+            session.send(
+              'Runtime.evaluate',
+              { expression: 'window.__gpSettingsCleanup?.(); window.__gp_settings_tab_open = false;', returnByValue: false },
+              REMOVE_PANE_TIMEOUT_MS
+            )
+          )
+      : [];
     stopped = true;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    await Promise.all(removals);
     closeAllSessions();
     attaching.clear();
     rejectedTargets.clear();

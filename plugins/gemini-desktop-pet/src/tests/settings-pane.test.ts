@@ -387,3 +387,33 @@ test('a setting that the host refused is drawn back to its real value', async ()
   assert.ok(page.pane().writes > writes, 'the slider still shows the refused value');
   assert.equal(page.page.activeElement?.id, 'gp-scale-slider', 'keyboard focus was lost');
 });
+
+test('a host that stopped answering is no longer shown as running', async () => {
+  const page = await openSettingsTab();
+  assert.equal(page.navStatus(), 'running');
+  assert.match(page.pane().innerHTML, /運行中 · PID 777/);
+
+  page.answering = false;
+  page.act('refresh');
+  await page.advance(8000);
+  assert.equal(page.toast(), '橋接請求逾時，請稍後再試', 'a refresh without an answer was reported as done');
+
+  await page.advance(20000);
+  assert.equal(page.navStatus(), 'stopped');
+  assert.doesNotMatch(page.pane().innerHTML, /運行中/);
+
+  page.answering = true;
+  page.act('refresh');
+  await page.advance(100);
+  assert.equal(page.navStatus(), 'running');
+  assert.equal(page.toast(), '狀態已刷新');
+});
+
+test('one missed answer does not mark the pet as stopped', async () => {
+  const page = await openSettingsTab();
+  page.answering = false;
+  await page.advance(4900);
+  page.answering = true;
+  await page.advance(20000);
+  assert.equal(page.navStatus(), 'running');
+});

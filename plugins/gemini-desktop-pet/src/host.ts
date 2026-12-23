@@ -57,7 +57,7 @@ interface SettingsBridgeHost {
 }
 
 interface SettingsBridgeHandle {
- stop():Promise<void>;
+ stop(options?:{removePane?:boolean}):Promise<void>;
  reinjectAll():Promise<void>;
 }
 
@@ -98,6 +98,7 @@ let restarting=false;
 let exitCode=0;
 let updaterMod:HotUpdaterModule|undefined;
 let bridgeHandle:SettingsBridgeHandle|undefined;
+let bridgeClosing:Promise<void>|undefined;
 let reloadBridgeTimer:NodeJS.Timeout|undefined;
 let hostControlWatcher:fs.FSWatcher|undefined;
 let hostControlBusy=false;
@@ -173,6 +174,14 @@ function spawnChild():ChildProcess{
  return proc;
 }
 
+/** The host ends for good, so nobody is left to answer the settings tab: take it out of Antigravity too. */
+function closeBridge(){
+ const active=bridgeHandle;
+ bridgeHandle=undefined;
+ if(active)bridgeClosing=active.stop({removePane:true}).catch(()=>{});
+ return bridgeClosing;
+}
+
 function exitHost(code:number){
  if(exiting)return;
  exiting=true;
@@ -180,12 +189,11 @@ function exitHost(code:number){
  if(reloadBridgeTimer){clearTimeout(reloadBridgeTimer);reloadBridgeTimer=undefined;}
  try{hostControlWatcher?.close();}catch{}
  hostControlWatcher=undefined;
- const activeBridge=bridgeHandle;
- bridgeHandle=undefined;
- if(!activeBridge){process.exit(code);return;}
+ const closing=closeBridge();
+ if(!closing){process.exit(code);return;}
  const forceExit=setTimeout(()=>process.exit(code),500);
  forceExit.unref();
- void activeBridge.stop().catch(()=>{}).finally(()=>{
+ void closing.finally(()=>{
   clearTimeout(forceExit);
   process.exit(code);
  });
@@ -198,9 +206,7 @@ function stop(code=0){
  if(reloadBridgeTimer){clearTimeout(reloadBridgeTimer);reloadBridgeTimer=undefined;}
  try{hostControlWatcher?.close();}catch{}
  hostControlWatcher=undefined;
- const activeBridge=bridgeHandle;
- bridgeHandle=undefined;
- if(activeBridge)void activeBridge.stop().catch(()=>{});
+ void closeBridge();
  const current=child;
  if(!current?.pid||!isChildAlive(current)){exitHost(code);return;}
  const pid=current.pid;
@@ -311,6 +317,7 @@ async function startOrReloadBridge():Promise<void>{
  if(previous){
   try{await previous.stop();}catch{}
  }
+ if(ending)return;
  const mod=loadModuleFresh<SettingsBridgeModule>('cdp-settings-bridge.js');
  if(!mod||typeof mod.startSettingsBridge!=='function')return;
  try{

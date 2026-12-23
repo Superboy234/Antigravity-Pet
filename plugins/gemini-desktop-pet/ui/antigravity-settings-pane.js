@@ -146,6 +146,7 @@
     draggingField: '',
     sliderThrottle: new Map(),
     pendingScrollRestore: prevScrollTop,
+    failedLoads: 0,
     lastNavAvatarUri: '',
   };
 
@@ -1403,14 +1404,15 @@
 
   // ---------- Remote Actions ----------
   async function loadState({ silent = false } = {}) {
-    if (state.disposed) return;
+    if (state.disposed) return false;
     if (!silent) {
       state.loading = true;
     }
     const res = await callBridge('getState', {}, 8000);
     state.loading = false;
-    if (state.disposed) return;
+    if (state.disposed) return false;
     if (res && typeof res === 'object' && res.ok) {
+      state.failedLoads = 0;
       state.hostState = res;
       if (!state.sourceDirDirty && typeof res.sourceDir === 'string') {
         state.sourceDirDraft = res.sourceDir;
@@ -1419,10 +1421,21 @@
       if (state.tabOpen && !isEditingSensitiveControl()) {
         renderPane();
       }
-    } else if (!silent) {
+      return true;
+    }
+    state.failedLoads += 1;
+    if (state.failedLoads >= 2 && state.hostState) {
+      // A host that is gone cannot report that it stopped.
+      state.hostState.running = false;
+      state.hostState.restarting = false;
+      updateNavStatusIndicator();
+      if (state.tabOpen && !isEditingSensitiveControl()) renderPane();
+    }
+    if (!silent) {
       showToast((res && res.error) || '讀取狀態失敗', 'err', 3500);
       if (state.tabOpen) renderPane();
     }
+    return false;
   }
 
   function isEditingSensitiveControl() {
@@ -2486,7 +2499,9 @@
 
       switch (act) {
         case 'refresh':
-          void loadState({ silent: false }).then(() => showToast('狀態已刷新', 'ok', 1600));
+          void loadState({ silent: false }).then((loaded) => {
+            if (loaded) showToast('狀態已刷新', 'ok', 1600);
+          });
           break;
         case 'dismiss-notice':
           state.hotNotice = null;

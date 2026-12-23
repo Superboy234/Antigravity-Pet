@@ -55,7 +55,7 @@ const failingStarts=`
 `;
 
 /** Runs the compiled host.js with a fake Electron below a manager process of our own, so that ending the manager makes the host stop. */
-async function startManagedHost(){
+async function startManagedHost(bridgeSource?:string){
  const pluginDir=createTestDirectory();
  const sourceDir=createTestDirectory();
  const dataDir=createTestDirectory();
@@ -67,6 +67,7 @@ async function startManagedHost(){
   fs.writeFileSync(path.join(dir,'dist/main.js'),fakeMain(version));
   for(const file of ['dist/renderer.js','dist/preload.js','ui/style.css','ui/antigravity-settings-pane.js'])fs.writeFileSync(path.join(dir,file),`/* ${version} */`);
  }
+ if(bridgeSource)fs.writeFileSync(path.join(pluginDir,'dist/cdp-settings-bridge.js'),bridgeSource);
  const preload=path.join(dataDir,'failing-starts.cjs');
  fs.writeFileSync(preload,failingStarts);
  const lines=(name:string)=>{try{return fs.readFileSync(path.join(dataDir,name),'utf8').trim().split('\n');}catch{return [];}};
@@ -77,7 +78,7 @@ async function startManagedHost(){
  `,path.join(pluginDir,'dist/host.js'),preload],{
   windowsHide:true,
   stdio:['ignore','ignore','ignore','ipc'],
-  env:{...process.env,ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:1',GEMINI_PET_DATA:dataDir,GEMINI_PET_ELECTRON:process.execPath,GEMINI_PET_TEST:'1',GEMINI_PET_CDP_PORT_FILE:''},
+  env:{...process.env,ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:1',GEMINI_PET_DATA:dataDir,GEMINI_PET_ELECTRON:process.execPath,GEMINI_PET_TEST:'1',GEMINI_PET_CDP_PORT_FILE:bridgeSource?path.join(dataDir,'no-port'):''},
  });
  const [hostPid]=await once(manager,'message') as [number];
  return {
@@ -87,6 +88,7 @@ async function startManagedHost(){
   hostPid,
   starts:()=>lines('starts.txt').map(line=>line.split(' ')[0]),
   quits:()=>lines('quits.txt'),
+  lines,
   request(action:string,payload:object={}){
    fs.writeFileSync(path.join(dataDir,'host-control','request.json'),JSON.stringify({id:'request',action,payload,at:Date.now()}));
   },
@@ -171,5 +173,30 @@ test('a hot update that changed no files is never rolled back when the pet fails
   assert.deepEqual(host.starts(),['v1','v2','failed','v2','failed','failed']);
   assert.equal(computeBuildHash(host.pluginDir),v2);
   assert.equal(backupHash(),v1);
+ }finally{await host.close();}
+});
+
+/** Stand-in for dist/cdp-settings-bridge.js: records how it is stopped, once the stop has finished. */
+const recordingBridge=`
+ const fs=require('node:fs'),path=require('node:path');
+ const log=line=>fs.appendFileSync(path.join(process.env.GEMINI_PET_DATA,'bridge.txt'),line+'\\n');
+ exports.startSettingsBridge=()=>{
+  log('start');
+  return {reinjectAll:async()=>{},stop:async options=>{await new Promise(resolve=>setTimeout(resolve,100));log('stop '+(options?.removePane===true));}};
+ };
+`;
+
+test('the settings tab leaves Antigravity when the pet is quit, but not when it is hot-restarted',windowsOnly,async()=>{
+ const host=await startManagedHost(recordingBridge);
+ const bridge=()=>host.lines('bridge.txt');
+ try{
+  await waitUntil(()=>host.starts().length===1&&bridge().length===1,'the pet did not start');
+  host.request('hot-restart',{force:true});
+  assert.equal((await host.result()).ok,true);
+  await waitUntil(()=>bridge().length===3,'the bridge was not reloaded');
+  // What the tray command leaves behind on its way out.
+  fs.writeFileSync(path.join(host.dataDir,'runtime.json'),JSON.stringify({pid:null,stopped:Date.now()}));
+  await waitUntil(()=>!isRunning(host.hostPid),'the host did not exit');
+  assert.deepEqual(bridge(),['start','stop false','start','stop true']);
  }finally{await host.close();}
 });
