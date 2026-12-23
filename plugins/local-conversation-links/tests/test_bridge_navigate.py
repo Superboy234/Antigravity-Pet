@@ -1,8 +1,11 @@
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
+import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # The bridge's UI adapter. It imports uiautomation only inside functions, and
 # every function that would do so is replaced by a fake control tree here.
@@ -78,3 +81,89 @@ class NewConversation(unittest.TestCase):
         self.assertEqual(self.open_new(link(APP), link(APP)), ([], RuntimeError))
         button = Control('ButtonControl', 'New chat')
         self.assertEqual(self.open_new(button, button), ([], RuntimeError))
+
+
+CID = '00000000-0000-4000-8000-000000000001'
+APP_WINDOW, OTHER_WINDOW = 1, 2
+
+
+class ForegroundDenied(unittest.TestCase):
+    """Windows refuses SetForegroundWindow to a helper that does not own the
+    user's click, unless it shares the input queue of the foreground window."""
+
+    def setUp(self):
+        self.front = OTHER_WINDOW
+        self.attached = False
+        self.key_down = False
+        self.now = 0.0
+        self.user = user = MagicMock(name='user32')
+        user.IsWindowVisible.return_value = True
+        user.IsIconic.return_value = False
+        user.GetForegroundWindow.side_effect = lambda: self.front
+        user.SetForegroundWindow.side_effect = self.activate
+        user.AttachThreadInput.side_effect = self.attach
+        user.GetWindowThreadProcessId.return_value = 20
+        user.GetAsyncKeyState.side_effect = lambda key: -0x8000 if self.key_down else 0
+        kernel = MagicMock(name='kernel32')
+        kernel.GetCurrentThreadId.return_value = 10
+        clock = types.SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep)
+        for change in (patch('ctypes.WinDLL', return_value=kernel), patch.object(navigate, 'time', clock)):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def activate(self, hwnd):
+        if self.attached:
+            self.front = hwnd
+        return self.attached
+
+    def attach(self, current, foreground, join):
+        self.assertEqual((current, foreground), (10, 20))
+        self.attached = join
+        return True
+
+    def go(self, shown):
+        """Outcome of go() for CID while the window shows the conversation shown[0]."""
+        root = Control('WindowControl')
+        target = link(APP + 'c/' + CID)
+        with patch.object(navigate, 'current_conversation', lambda _: shown[0]), \
+                patch.object(navigate, 'conversation_link', return_value=target), \
+                patch.object(navigate, 'invoke_once', side_effect=lambda _: shown.__setitem__(0, CID)) as invoke:
+            try:
+                outcome = navigate.go(root, self.user, CID)
+            except Exception as error:
+                outcome = type(error)
+        return outcome, invoke.call_count
+
+    def test_open_conversation_is_brought_in_front(self):
+        self.assertEqual(self.go([CID]), ('already-open', 0))
+        self.assertEqual((self.front, self.attached), (APP_WINDOW, False))
+
+    def test_invoked_conversation_is_brought_in_front(self):
+        self.assertEqual(self.go([None]), ('opened', 1))
+        self.assertEqual((self.front, self.attached), (APP_WINDOW, False))
+
+    def test_input_queue_is_not_joined_while_a_key_is_held(self):
+        self.key_down = True
+        self.assertEqual(self.go([CID]), (navigate.NavigationResultUnknown, 0))
+        self.user.AttachThreadInput.assert_not_called()
+        self.assertEqual(self.front, OTHER_WINDOW)
+
+    def test_foreground_helper_still_restores_the_window(self):
+        spec = importlib.util.spec_from_file_location('bridge_platform_foreground', SOURCE.with_name('foreground.py'))
+        foreground = importlib.util.module_from_spec(spec)
+        output = io.StringIO()
+        with patch.dict(sys.modules, {'navigate': navigate, 'uiautomation': types.ModuleType('uiautomation')}):
+            spec.loader.exec_module(foreground)
+            with patch.object(foreground, 'app_window', return_value=Control('WindowControl')), \
+                    patch.object(foreground, 'window_api', return_value=self.user), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(foreground.main(), 0)
+        self.assertEqual(output.getvalue(), '{"ok": true}\n')
+        self.assertEqual(self.front, APP_WINDOW)
+
+
+if __name__ == '__main__':
+    unittest.main()
