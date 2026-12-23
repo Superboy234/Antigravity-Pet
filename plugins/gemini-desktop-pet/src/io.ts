@@ -2,7 +2,7 @@ import fs from 'node:fs';import path from 'node:path';import os from 'node:os';i
 export const NAME='gemini-desktop-pet';
 export const DATA=process.env.GEMINI_PET_DATA||path.join(os.homedir(),'.gemini/antigravity/sidecar_data',NAME,'companion/data');
 export function read<T>(file:string,fallback:T):T{try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));}catch{return fallback;}}
-export function atomic(file:string,value:unknown){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.'+randomUUID()+'.tmp';fs.writeFileSync(tmp,JSON.stringify(value,null,2),'utf8');fs.renameSync(tmp,file);}
+export function atomic(file:string,value:unknown){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.'+randomUUID()+'.tmp';try{fs.writeFileSync(tmp,JSON.stringify(value,null,2),'utf8');fs.renameSync(tmp,file);}catch(error){try{fs.unlinkSync(tmp);}catch{}throw error;}}
 export function emit(value:object){atomic(path.join(DATA,'inbox',randomUUID()+'.json'),value);}
 export function inboxBatch(dir:string) {
  let entries:string[];

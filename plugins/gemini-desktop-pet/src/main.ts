@@ -1696,7 +1696,7 @@ app.on('before-quit',()=>{
  for(const timer of [actionTimer,captureTimer,inboxTimer,uiStateTimer,...pendingSystemNotices.values()])clearTimeout(timer);
  pendingSystemNotices.clear();clearTimeout(bubbleTimer);dcomp.dispose();companion?.dispose();inboxWatcher?.close();nativeObserver?.close();stopBridge();
  if(app.isReady())protocol.unhandle('pet-asset');
- if(state)flush();
+ if(state)try{flush();}catch(error){console.error(error);}
  if(tray)tray.destroy();
  const runtime=path.join(DATA,'runtime.json');
  if(read<any>(runtime,{}).pid===process.pid)atomic(runtime,{pid:null,stopped:Date.now(),version:VERSION});
