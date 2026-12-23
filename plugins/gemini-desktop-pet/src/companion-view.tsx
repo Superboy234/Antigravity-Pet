@@ -39,8 +39,9 @@ const sendRejectionText: Record<string, string> = {
   'companion-native-binding-limit': '這個專案已達桌寵綁定的對話上限。可從歷史接續已綁定的對話。',
 };
 
-function Composer({data, run, sendKey}: {data: Snapshot; run: Run; sendKey: 'enter' | 'ctrl-enter'}) {
-  const [draft, setDraft] = useState(data.draft);
+function Composer({data, run, sendKey, typed}: {data: Snapshot; run: Run; sendKey: 'enter' | 'ctrl-enter'; typed: Map<string, string>}) {
+  // Saving a draft does not broadcast, so data.draft can be older than the text typed here before a tab switch.
+  const [draft, setDraft] = useState(typed.get(data.selected!) ?? data.draft);
   // Switching chats or tabs can remount this field before the original receipt arrives.
   const sent = useRef<string | undefined>(data.pending ? data.draft : undefined);
   const composing = useRef(false);
@@ -57,6 +58,8 @@ function Composer({data, run, sendKey}: {data: Snapshot; run: Run; sendKey: 'ent
   const send = async () => {
     if (!enabled || !draft.trim() || sending || composing.current) return;
     sent.current = draft;
+    // Sending broadcasts the saved draft, which is cleared on confirmation even while this field is unmounted.
+    typed.delete(id);
     setSending(true);
     await run('send', {id, text: draft});
     setSending(false);
@@ -66,7 +69,7 @@ function Composer({data, run, sendKey}: {data: Snapshot; run: Run; sendKey: 'ent
       placeholder={enabled?'想聊點什麼？':'可以先寫下草稿…'}
       onCompositionStart={() => {composing.current = true;}}
       onCompositionEnd={() => {composing.current = false;}}
-      onChange={event => {setDraft(event.target.value); void run('draft', {id, text: event.target.value});}}
+      onChange={event => {setDraft(event.target.value); typed.set(id, event.target.value); void run('draft', {id, text: event.target.value});}}
       onKeyDown={event => {
         if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.altKey || event.keyCode===229 ||
             composing.current || event.nativeEvent.isComposing || event.ctrlKey !== (sendKey === 'ctrl-enter')) return;
@@ -223,6 +226,7 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
     // Replacing an editor when switching tabs or chats can remove focus without a blur event.
     if (available) reportEditing(document.activeElement);
   }, [available, page, data?.selected, reportEditing]);
+  const typedDrafts = useRef(new Map<string, string>());
   const history = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [showLatest,setShowLatest] = useState(false);
@@ -317,7 +321,7 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
       {data.conversationBusy && <p role="status">這段對話正在等待回覆，可以先編輯草稿。</p>}
       {data.selected && !data.pending && !data.error && data.sendBlocked === 'persona-not-written' &&
         <p role="status">角色設定尚未同步至 Antigravity，暫時無法傳送。請到「陪伴設定」按「儲存並同步角色指引」。</p>}
-      {data.selected && <Composer key={data.selected} data={data} run={run} sendKey={sendKey}/>}
+      {data.selected && <Composer key={data.selected} data={data} run={run} sendKey={sendKey} typed={typedDrafts.current}/>}
     </>}
   </div>;
 }
