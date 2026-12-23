@@ -25,7 +25,10 @@ const MANAGED_EXACT_FILES=new Set([
  'platform/win/dcomp-underlay.cs',
  'platform/win/dcomp-underlay.exe',
 ]);
-const MANAGED_ROOT_DIRS=['dist','ui','src'] as const;
+// dist loads the bridge SDK from here, so the two have to change together. The build generates this directory and git
+// ignores it: a source tree or an older backup may lack it, hence these files are replaced but never deleted.
+const BRIDGE_SDK_DIR='pet/bridge-sdk';
+const MANAGED_ROOT_DIRS=['dist','ui','src',BRIDGE_SDK_DIR] as const;
 const PROTECTED_TOP_SEGMENTS=new Set(['sidecars','node_modules','data','.git','.work','backups']);
 const PROTECTED_FILES=new Set(['mcp_config.json']);
 
@@ -130,6 +133,19 @@ export function collectManagedHashes(rootDir:string):Map<string,string>{
  return hashes;
 }
 
+function isBridgeSdkFile(rel:string):boolean{
+ return rel.startsWith(BRIDGE_SDK_DIR+'/');
+}
+
+/** What the managed files will be after an update: the source, plus the installed SDK files it does not provide. */
+function collectSourceHashes(sourceDir:string,installedMap:Map<string,string>):Map<string,string>{
+ const hashes=collectManagedHashes(sourceDir);
+ for(const [rel,hash] of installedMap){
+  if(isBridgeSdkFile(rel)&&!hashes.has(rel))hashes.set(rel,hash);
+ }
+ return hashes;
+}
+
 export function hashFromMap(hashes:Map<string,string>):string{
  if(!hashes.size)return '000000000000';
  const h=createHash('sha256');
@@ -178,7 +194,7 @@ export function checkUpdate(pluginDir:string,sourceDir:string):HotUpdateCheckRes
  if(missing.length){
   return {ok:false,sourceDir:trimmed,installedHash,sourceHash:'',changedFiles:[],hasChanges:false,error:`來源目錄缺少必要建置檔：${missing.join(', ')}`};
  }
- const sourceMap=collectManagedHashes(trimmed);
+ const sourceMap=collectSourceHashes(trimmed,installedMap);
  const sourceHash=hashFromMap(sourceMap);
  const allKeys=new Set<string>([...installedMap.keys(),...sourceMap.keys()]);
  const changedFiles=[...allKeys].filter(rel=>installedMap.get(rel)!==sourceMap.get(rel)).sort();
@@ -285,7 +301,7 @@ export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string)
   return {ok:true,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash};
  }
  const installedMap=collectManagedHashes(pluginDir);
- const sourceMap=collectManagedHashes(check.sourceDir);
+ const sourceMap=collectSourceHashes(check.sourceDir,installedMap);
  let backupDir:string;
  try{
   backupDir=createBackup(pluginDir,dataDir,installedMap);
@@ -347,7 +363,7 @@ export function rollbackFromBackup(pluginDir:string,dataDir:string):HotRollbackR
   }
   const keepByLower=new Map([...keep].map(rel=>[rel.toLowerCase(),rel] as const));
   for(const rel of currentMap.keys()){
-   if(!isManagedRelativePath(rel)||isProtectedPath(rel))continue;
+   if(!isManagedRelativePath(rel)||isProtectedPath(rel)||isBridgeSdkFile(rel))continue;
    if(!keep.has(rel)&&!isCaseAlias(pluginDir,rel,keepByLower.get(rel.toLowerCase()))){
     try{fs.unlinkSync(path.join(pluginDir,rel));}catch{}
    }
