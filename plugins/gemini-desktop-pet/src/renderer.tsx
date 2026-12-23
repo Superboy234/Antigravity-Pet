@@ -10,7 +10,7 @@ import type {TransferPlan} from './file-transfer';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
 import type {Character} from './core';
-import {idleAction} from './idle-action';
+import {idleAction,idleTimerKey} from './idle-action';
 import {overlayRow,scaleRect,type Rect} from './geometry';
 
 declare global {
@@ -114,7 +114,6 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
   const area:Rect=d.area;
   const {toolbar}=d.placement;
   const toolbarSide=(d.placement as {toolbarSide?:'above'|'below'}|undefined)?.toolbarSide;
-  const count=data.activeCount??0;
   const menuOpen=Boolean(data.menuOpen??data.contextMenu);
   const notificationsOpen=Boolean(data.notificationsOpen??data.noticeExpanded);
   const compactBar=Boolean(data.state.settings.mini??data.compactBar);
@@ -318,14 +317,16 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
     p.x,p.y,p.width,p.height,visiblePet.x,visiblePet.y,visiblePet.width,visiblePet.height,
     showBubble,data.companionBubble,placeBubbleBelow,bubbleTop,error]);
 
+  const latest=useRef(data);
+  latest.current=data;
   useEffect(()=>{
     if(!data.state.settings.idleActions||data.state.settings.reducedMotion)return;
     const timer=setInterval(()=>{
-      const id=idleAction(data,document.hidden,Math.random());
+      const id=idleAction(latest.current,document.hidden,Math.random());
       if(id)run('action',{id}).catch(()=>{});
     },Math.max(15,data.state.settings.idleFrequency??45)*1000);
     return ()=>clearInterval(timer);
-  },[data.state.settings.idleFrequency,count,data.state.settings.idleActions,data.state.settings.reducedMotion,data.state.settings.visible,data.character.actions,data.actionBlocked]);
+  },idleTimerKey(data));
 
   useEffect(()=>{
     if(dragging)cancelCollapse();

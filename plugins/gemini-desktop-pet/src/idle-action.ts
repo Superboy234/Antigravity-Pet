@@ -4,3 +4,9 @@ export function idleAction(data:any,hidden:boolean,random:number):string|undefin
   const ids=['wave','stretch','look'].filter(id=>data.character.actions[id]);
   return ids[Math.floor(random*ids.length)];
 }
+/** What restarts the idle countdown when it changes: plain values only, because
+ * every state broadcast delivers fresh copies of all objects. */
+export function idleTimerKey(data:any):unknown[]{
+  const s=data.state.settings;
+  return [s.idleFrequency,data.activeCount??0,s.idleActions,s.reducedMotion,s.visible];
+}
