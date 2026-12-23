@@ -21,12 +21,14 @@ async function waitUntil(predicate:()=>boolean,message:string,timeout=30000){
  assert.fail(message);
 }
 
-/** Stand-in for dist/main.js: records its start and takes a while to quit, like a real pet that is saving its state. */
-function fakeMain(version:string){
+/** Stand-in for dist/main.js: records its start, reports in runtime.json and takes a while to quit, like a real pet that is saving its state. */
+function fakeMain(version:string,start='report({pid:process.pid,started:Date.now()});'){
  return `
   const fs=require('node:fs'),path=require('node:path');
   const data=process.env.GEMINI_PET_DATA,host=Number(process.env.GEMINI_PET_HOST_PID),inbox=path.join(data,'inbox');
   fs.appendFileSync(path.join(data,'starts.txt'),${JSON.stringify(version)}+' '+process.pid+'\\n');
+  const report=value=>{const file=path.join(data,'runtime.json');fs.writeFileSync(file+'.tmp',JSON.stringify(value));fs.renameSync(file+'.tmp',file);};
+  ${start}
   let quitting=false;
   setInterval(()=>{
    try{process.kill(host,0);}catch{process.exit(0);}
@@ -35,16 +37,21 @@ function fakeMain(version:string){
     if(quitting||event.event!=='quit'||event.pid!==process.pid||event.hostPid!==host)continue;
     quitting=true;
     fs.appendFileSync(path.join(data,'quits.txt'),${JSON.stringify(version)}+'\\n');
+    fs.rmSync(path.join(data,'late.txt'),{force:true});
     setTimeout(()=>process.exit(0),1500);
    }
   },25);
  `;
 }
 
-/** Loaded into the host: while fail-starts.txt holds a count, starting the pet fails at once, however busy the machine is. */
-const failingStarts=`
+/**
+ * Loaded into the host: while fail-starts.txt holds a count, starting the pet fails at once, however busy the machine is.
+ * While late.txt exists, the host's clock is past every time limit; the pet removes it when it quits.
+ */
+const hostPreload=`
  const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),spawn=cp.spawn;
- const data=process.env.GEMINI_PET_DATA,file=path.join(data,'fail-starts.txt');
+ const data=process.env.GEMINI_PET_DATA,file=path.join(data,'fail-starts.txt'),now=Date.now;
+ Date.now=()=>now()+(fs.existsSync(path.join(data,'late.txt'))?600000:0);
  cp.spawn=(exe,...rest)=>{
   let left=0;try{left=Number(fs.readFileSync(file,'utf8'));}catch{}
   if(!(left>0))return spawn(exe,...rest);
@@ -55,7 +62,7 @@ const failingStarts=`
 `;
 
 /** Runs the compiled host.js with a fake Electron below a manager process of our own, so that ending the manager makes the host stop. */
-async function startManagedHost(bridgeSource?:string){
+async function startManagedHost(bridgeSource?:string,updatedStart?:string){
  const pluginDir=createTestDirectory();
  const sourceDir=createTestDirectory();
  const dataDir=createTestDirectory();
@@ -64,12 +71,12 @@ async function startManagedHost(bridgeSource?:string){
   for(const sub of ['dist','ui'])fs.mkdirSync(path.join(dir,sub));
   for(const file of ['host.js','io.js','hot-updater.js'])fs.copyFileSync(path.join(__dirname,'..',file),path.join(dir,'dist',file));
   fs.writeFileSync(path.join(dir,'plugin.json'),JSON.stringify({id:'gemini-desktop-pet',tag:version}));
-  fs.writeFileSync(path.join(dir,'dist/main.js'),fakeMain(version));
+  fs.writeFileSync(path.join(dir,'dist/main.js'),fakeMain(version,version==='v2'?updatedStart:undefined));
   for(const file of ['dist/renderer.js','dist/preload.js','ui/style.css','ui/antigravity-settings-pane.js'])fs.writeFileSync(path.join(dir,file),`/* ${version} */`);
  }
  if(bridgeSource)fs.writeFileSync(path.join(pluginDir,'dist/cdp-settings-bridge.js'),bridgeSource);
- const preload=path.join(dataDir,'failing-starts.cjs');
- fs.writeFileSync(preload,failingStarts);
+ const preload=path.join(dataDir,'host-preload.cjs');
+ fs.writeFileSync(preload,hostPreload);
  const lines=(name:string)=>{try{return fs.readFileSync(path.join(dataDir,name),'utf8').trim().split('\n');}catch{return [];}};
  const manager=spawn(process.execPath,['-e',`
   const child=require('node:child_process').spawn(process.execPath,['--require',process.argv[2],process.argv[1]],{detached:true,windowsHide:true,stdio:'ignore'});
@@ -151,8 +158,7 @@ test('a hot update that changed no files is never rolled back when the pet fails
   host.request('hot-update',{sourceDir:host.sourceDir,force:true});
   assert.equal((await host.result()).ok,true);
   assert.equal(computeBuildHash(host.pluginDir),v2);
-  // The host accepts a living process after 2.2 s; on a busy machine it may not have run its first line yet.
-  await waitUntil(()=>host.starts().length===2,'the updated pet did not start');
+  assert.deepEqual(host.starts(),['v1','v2']);
 
   // Same source again, and the restarted pet fails once: the backup holds v1, which this update did not replace.
   host.failNextStarts(1);
@@ -176,6 +182,62 @@ test('a hot update that changed no files is never rolled back when the pet fails
   assert.deepEqual(host.starts(),['v1','v2','failed','v2','failed','failed']);
   assert.equal(computeBuildHash(host.pluginDir),v2);
   assert.equal(backupHash(),v1);
+ }finally{await host.close();}
+});
+
+test('a hot update succeeds only once the new pet has reported that it is ready',windowsOnly,async()=>{
+ const host=await startManagedHost(undefined,`setTimeout(()=>report({pid:process.pid,started:Date.now()}),3500);`);
+ try{
+  await waitUntil(()=>host.starts().length===1,'the pet did not start');
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  const updated=await host.result();
+  assert.equal(updated.ok,true,updated.error);
+  assert.equal(JSON.parse(host.lines('runtime.json').join('')).pid,updated.childPid,'the update was reported before the new pet was ready');
+  assert.deepEqual(host.starts(),['v1','v2']);
+ }finally{await host.close();}
+});
+
+test('a hot update whose new pet crashes late in its start is rolled back',windowsOnly,async()=>{
+ const host=await startManagedHost(undefined,`setTimeout(()=>process.exit(1),3500);`);
+ try{
+  const v1=computeBuildHash(host.pluginDir);
+  await waitUntil(()=>host.starts().length===1,'the pet did not start');
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  const updated=await host.result();
+  assert.equal(updated.ok,false,'a pet that never got ready was reported as a successful update');
+  assert.equal(updated.rolledBack,true);
+  assert.equal(computeBuildHash(host.pluginDir),v1);
+  await waitUntil(()=>host.starts().length===3,'the previous pet was not started again');
+  assert.deepEqual(host.starts(),['v1','v2','v1']);
+  assert.equal(isRunning(host.hostPid),true);
+ }finally{await host.close();}
+});
+
+test('a hot update whose new pet hangs before it is ready is retired and rolled back',windowsOnly,async()=>{
+ const host=await startManagedHost(undefined,'');
+ try{
+  const v1=computeBuildHash(host.pluginDir);
+  await waitUntil(()=>host.starts().length===1,'the pet did not start');
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  await waitUntil(()=>host.starts().length===2,'the hot update did not start the new pet');
+  fs.writeFileSync(path.join(host.dataDir,'late.txt'),'');
+  const updated=await host.result();
+  assert.equal(updated.ok,false,'a pet that never got ready was reported as a successful update');
+  assert.equal(updated.rolledBack,true);
+  assert.deepEqual(host.quits(),['v1','v2'],'the hung pet was left running');
+  assert.equal(computeBuildHash(host.pluginDir),v1);
+  await waitUntil(()=>host.starts().length===3,'the previous pet was not started again');
+ }finally{await host.close();}
+});
+
+test('a new pet that the user quits right after a hot update is neither rolled back nor started again',windowsOnly,async()=>{
+ const host=await startManagedHost(undefined,`report({pid:null,stopped:Date.now()});process.exit(0);`);
+ try{
+  await waitUntil(()=>host.starts().length===1,'the pet did not start');
+  host.request('hot-update',{sourceDir:host.sourceDir,force:true});
+  await waitUntil(()=>!isRunning(host.hostPid),'the host did not exit');
+  assert.deepEqual(host.starts(),['v1','v2']);
+  assert.equal(computeBuildHash(host.pluginDir),computeBuildHash(host.sourceDir),'the update was rolled back');
  }finally{await host.close();}
 });
 

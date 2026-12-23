@@ -1615,7 +1615,8 @@
     }
 
     const params = action === 'hotUpdate' ? { sourceDir: dir || undefined, force } : { force };
-    const res = await callBridge(action, params, 30000);
+    // An update waits up to 45 s for the new pet, and stops the old one or rolls back on top of that.
+    const res = await callBridge(action, params, action === 'hotUpdate' ? 90000 : 30000);
     if (state.disposed) return;
 
     state.busyHotAction = '';

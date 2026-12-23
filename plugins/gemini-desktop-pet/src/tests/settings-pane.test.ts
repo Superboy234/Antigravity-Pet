@@ -417,3 +417,14 @@ test('one missed answer does not mark the pet as stopped', async () => {
   await page.advance(20000);
   assert.equal(page.navStatus(), 'running');
 });
+
+test('a hot update that waits a minute for the new pet is not reported as failed', async () => {
+  const page = await openSettingsTab();
+  page.answering = false;
+  page.act('hot-update');
+  await page.advance(70000);
+  assert.ok(page.requests.includes('hotUpdate'));
+  assert.doesNotMatch(page.pane().innerHTML, /操作未完成/);
+  await page.advance(30000);
+  assert.match(page.pane().innerHTML, /操作未完成/);
+});

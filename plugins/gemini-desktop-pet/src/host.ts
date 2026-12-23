@@ -87,6 +87,9 @@ if(managedParent&&parentGone(managedParent))process.exit(0);
 const smoke=process.argv.includes('--smoke');
 if(smoke&&!process.env.GEMINI_PET_TEST)throw Error('冒煙測試必須使用隔離測試環境');
 
+/** A start takes seconds. One this long hangs, even on a slow machine. The settings tab waits 90 s for the whole update. */
+const UPDATE_READY_MS=45000;
+
 let bootSeq=0;
 const nextBootId=()=>`boot-${++bootSeq}-${randomUUID().slice(0,6)}`;
 let bootId=nextBootId();
@@ -243,7 +246,17 @@ async function retireChild(proc:ChildProcess|undefined):Promise<void>{
  await delay(250);
 }
 
-async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:number|null;signal?:NodeJS.Signals|null}>{
+/** The current child got ready and has quit since, normally because the user closed it: the pet notes that in runtime.json. */
+function quitWhenReady(){
+ const runtime=read<any>(path.join(DATA,'runtime.json'),{});
+ return runtime?.pid===null&&runtime.stopped>=childStartedAt;
+}
+
+/**
+ * The pet writes runtime.json at the end of its start. After an update (mustReport) nothing less counts, because the
+ * previous version is only restored from here. Otherwise there is nothing to fall back to: a pet that lives is kept.
+ */
+async function spawnAndVerifyChild(mustReport=false):Promise<{ok:boolean;pid:number|null;code?:number|null;signal?:NodeJS.Signals|null;quit?:boolean}>{
  const proc=spawnChild();
  let earlyExit:{code:number|null;signal:NodeJS.Signals|null}|undefined;
  let spawnErr=false;
@@ -251,11 +264,12 @@ async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:n
  const onErr=()=>{spawnErr=true;};
  proc.once('exit',onExit);
  proc.once('error',onErr);
- const deadline=Date.now()+3000;
+ const deadline=Date.now()+(mustReport?UPDATE_READY_MS:3000);
  try{
   while(Date.now()<deadline){
    if(ending)return {ok:false,pid:null};
    if(spawnErr)return {ok:false,pid:null,code:1};
+   if(mustReport&&quitWhenReady())return {ok:false,pid:null,quit:true};
    if(earlyExit)return {ok:false,pid:null,code:earlyExit.code,signal:earlyExit.signal};
    const elapsed=Date.now()-childStartedAt;
    if(elapsed>=1200&&proc.pid){
@@ -263,13 +277,13 @@ async function spawnAndVerifyChild():Promise<{ok:boolean;pid:number|null;code?:n
     if(runtime?.pid===proc.pid&&Number(runtime.started)>=childStartedAt-1000){
      return {ok:true,pid:proc.pid};
     }
-    if(elapsed>=2200&&isChildAlive(proc)){
+    if(!mustReport&&elapsed>=2200&&isChildAlive(proc)){
      return {ok:true,pid:proc.pid};
     }
    }
    await delay(80);
   }
-  if(!earlyExit&&!spawnErr&&isChildAlive(proc)&&proc.pid){
+  if(!mustReport&&!earlyExit&&!spawnErr&&isChildAlive(proc)&&proc.pid){
    return {ok:true,pid:proc.pid};
   }
   return {ok:false,pid:null,code:earlyExit?.code??1,signal:earlyExit?.signal??null};
@@ -379,10 +393,10 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   }
 
   bootId=nextBootId();
-  let started=await spawnAndVerifyChild();
   // An update that changed no files made no backup: the one on disk is an older version, not what ran before.
   // So there is nothing to roll back; start the same build once more instead.
   const nothingChanged=mode==='update'&&!changedFiles?.length;
+  let started=await spawnAndVerifyChild(mode==='update'&&!nothingChanged);
   if(!started.ok&&nothingChanged&&!ending){
    await delay(250);
    if(ending)return {ok:false,error:'桌寵主管正在關閉'};
@@ -392,7 +406,11 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   if(!started.ok){
    // Interrupted by stop(), which already asked the new child to quit. That is no evidence against the new version.
    if(ending)return {ok:false,error:'桌寵主管正在關閉'};
+   // The new version works, the user just does not want the pet to run: monitorTimer ends the host as after any quit.
+   if(started.quit)return {ok:false,error:'桌寵在更新完成後已結束'};
    if(mode==='update'&&!nothingChanged){
+    // Still alive but not ready: it hangs. Two pets cannot run at once, so it has to go first.
+    await retireChild(child);
     await delay(250);
     const rb=updater.rollbackFromBackup(root,DATA);
     if(ending)return {ok:false,rolledBack:rb.ok,error:'桌寵主管正在關閉'};
@@ -590,8 +608,7 @@ if(!managedParent&&process.platform==='win32')try{const result=execFileSync('pow
 const monitorTimer=setInterval(()=>{
  void pollHostControl();
  if(!restarting){
-  const runtime=read<any>(path.join(DATA,'runtime.json'),{});
-  if(runtime.pid===null&&runtime.stopped>=childStartedAt){stop();return;}
+  if(quitWhenReady()){stop();return;}
  }
  // Match Bridge's managed-lifetime rule. Another Desktop instance can outlive this sidecar.
  if(managedParent?parentGone(managedParent):appHosts.length>0&&!appHosts.some(pid=>{try{process.kill(pid,0);return true;}catch{return false;}}))stop();
