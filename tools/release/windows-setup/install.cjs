@@ -25,8 +25,11 @@ function portableLayout(home, local) {
   const config = path.join(home, '.gemini/config');
   const dataRoot = path.join(home, '.gemini/antigravity/sidecar_data');
   const runtime = path.join(local, 'GeminiPet');
+  // The setup folder holds the upgrade lock, so it must stay outside `runtime`:
+  // the process guard counts any python/node/electron process whose command line
+  // mentions the runtime root, and the lock helper is started with the lock path.
   return {
-    config, dataRoot, runtime, backups: path.join(runtime, 'setup'),
+    config, dataRoot, runtime, backups: path.join(local, 'GeminiPet-setup'),
     data: Object.fromEntries(NAMES.map((name, index) => [name, path.join(dataRoot, SIDECARS[index], 'data')])),
   };
 }
