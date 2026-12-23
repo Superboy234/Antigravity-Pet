@@ -7,7 +7,9 @@ test('native initial state is reduced to model/policy preferences before leaving
    const raw=Buffer.from(JSON.stringify({appState:{lastSelectedAgentModel:'MODEL_GOOGLE_GEMINI_2_5_PRO',privateField:'SECRET'},userConfig:{userSettings:{autoExecutionPolicy:'CASCADE_COMMANDS_AUTO_EXECUTION_OFF',artifactReviewMode:'ARTIFACT_REVIEW_MODE_ALWAYS',useAiCredits:false},secret:'SECRET'},state:{otherSecret:'SECRET'}}));const header=Buffer.alloc(5);header.writeUInt32BE(raw.length,1);res.write(header.subarray(0,2));setTimeout(()=>res.write(Buffer.concat([header.subarray(2),raw])),5);
   });res.once('close',()=>{closed=true;});
  });await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
- try{const address=server.address() as any;const value=await new LocalRpc('127.0.0.1:'+address.port).selectedPreferences();assert.deepEqual(value,{model:'MODEL_GOOGLE_GEMINI_2_5_PRO',policy:'CASCADE_COMMANDS_AUTO_EXECUTION_OFF',review:'ARTIFACT_REVIEW_MODE_ALWAYS',useAiCredits:false});assert.ok(!JSON.stringify(value).includes('SECRET'));await new Promise(resolve=>setTimeout(resolve,10));assert.equal(closed,true);}finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+ try{const address=server.address() as any;const value=await new LocalRpc('127.0.0.1:'+address.port).selectedPreferences();assert.deepEqual(value,{model:'MODEL_GOOGLE_GEMINI_2_5_PRO',policy:'CASCADE_COMMANDS_AUTO_EXECUTION_OFF',review:'ARTIFACT_REVIEW_MODE_ALWAYS',useAiCredits:false});assert.ok(!JSON.stringify(value).includes('SECRET'));
+  // The fixture never ends the stream, so only the client can close it. Wait for that instead of assuming it lands within one 10 ms tick.
+  for(const deadline=Date.now()+5000;!closed&&Date.now()<deadline;)await new Promise(resolve=>setTimeout(resolve,10));assert.equal(closed,true);}finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
 
 test('activity snapshot transport returns explicit public scalars and drops other summaries and waiting content',async()=>{

@@ -3,6 +3,9 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 import {BridgeClient,BridgeSession} from '../client';import {BridgeServer} from '../server';import {BridgeService} from '../service';import {result} from '../protocol';
 const cid='00000000-0000-4000-8000-000000000003';
 const delay=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
+// Only the unresponsive-read test wants a read to time out. Elsewhere a short read timeout just makes the session
+// reconnect whenever the machine is busy, which changes the sequence of events a test observes.
+const patientRead=5000;
 async function until(check:()=>boolean){const end=Date.now()+4000;while(!check()){if(Date.now()>end)throw Error('condition-timeout');await delay(10);}}
 async function fixture(data=createTestDirectory(),address=process.platform==='win32'?'\\\\.\\pipe\\agy-session-'+randomUUID():path.join(data,'ipc.sock')){
  const token=randomUUID(),service=new BridgeService(data,{configured:false,call:async()=>({}) as any});
@@ -10,7 +13,7 @@ async function fixture(data=createTestDirectory(),address=process.platform==='wi
 }
 
 test('subscription uses a cursor, recovers missed lifecycle once, and detects a new server epoch',async()=>{
- let f=await fixture();const client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,refreshMs:1000,readTimeoutMs:200});
+ let f=await fixture();const client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,refreshMs:1000,readTimeoutMs:patientRead});
  const ids:string[]=[],statuses:boolean[]=[],current:string[][]=[],subscriptions:any[]=[];let gaps=0;
  const handle=f.service.handle.bind(f.service);f.service.handle=async(r,o)=>{if(r.op==='events.subscribe')subscriptions.push(r.params);return handle(r,o);};
  f.service.events.accept({version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'});
@@ -25,7 +28,7 @@ test('subscription uses a cursor, recovers missed lifecycle once, and detects a 
 });
 
 test('an in-flight mutation becomes unknown on disconnect and subscription recovery never resends it',async()=>{
- const f=await fixture();const client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,refreshMs:1000,readTimeoutMs:200});let calls=0,complete:()=>void=()=>{};
+ const f=await fixture();const client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:30,refreshMs:1000,readTimeoutMs:patientRead});let calls=0,complete:()=>void=()=>{};
  const handle=f.service.handle.bind(f.service);f.service.handle=async(r,o)=>{if(r.op!=='chat.send')return handle(r,o);calls++;await new Promise<void>(resolve=>{complete=resolve;});return result(r.id,'confirmed','test-only');};
  try{session.start();await until(()=>session.connected);const request=client.request('chat.send',{cid,text:'fixture-only'});await until(()=>calls===1);client.close();const answer=await request;assert.equal(answer.status,'unknown');await until(()=>session.connected);await delay(80);assert.equal(calls,1);}finally{complete();session.close();await f.server.close();}
 });
@@ -38,7 +41,7 @@ test('a connected but unresponsive read invalidates cached capabilities without 
 
 test('subscription reconciles its snapshot before buffered events that arrived during the read',async()=>{
  const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000});
- const session=new BridgeSession(client,{retryMs:30,readTimeoutMs:200});
+ const session=new BridgeSession(client,{retryMs:30,readTimeoutMs:patientRead});
  const changes:string[]=[];
  const handle=f.service.handle.bind(f.service);
  const hook={version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'};
@@ -58,7 +61,7 @@ test('subscription reconciles its snapshot before buffered events that arrived d
 
 test('a clipped snapshot establishes a new cursor without treating gaps as complete replay',async()=>{
  const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000});
- const session=new BridgeSession(client,{retryMs:30,readTimeoutMs:200});
+ const session=new BridgeSession(client,{retryMs:30,readTimeoutMs:patientRead});
  const ids:string[]=[];let gaps=0;
  f.service.events.accept({version:1,id:'run',cid,at:1000,event:'PreInvocation',source:'hook'});
  for(let n=0;n<40;n++)f.service.events.accept({version:1,id:'p'+n,cid,at:1100+n,event:'PublicProgress',source:'public-transcript',public:'a'.repeat(32000)});
@@ -74,7 +77,7 @@ test('a clipped snapshot establishes a new cursor without treating gaps as compl
 
 test('a native health event during subscription refreshes the initial capabilities',async()=>{
  const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000});
- const session=new BridgeSession(client,{retryMs:30,refreshMs:10000,readTimeoutMs:200});
+ const session=new BridgeSession(client,{retryMs:30,refreshMs:10000,readTimeoutMs:patientRead});
  const handle=f.service.handle.bind(f.service);let nativeConnected=false,reads=0;
  f.service.handle=async(r,o)=>{
   const response=await handle(r,o);

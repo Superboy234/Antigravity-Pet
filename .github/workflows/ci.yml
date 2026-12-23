@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plugins:
+    name: Bridge and desktop pet (Node 24)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # The tests start Node in place of Electron, so the Electron binary is never needed.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            plugins/antigravity-bridge/package-lock.json
+            plugins/gemini-desktop-pet/package-lock.json
+
+      - name: Install antigravity-bridge
+        working-directory: plugins/antigravity-bridge
+        run: npm ci
+
+      - name: Type-check antigravity-bridge
+        working-directory: plugins/antigravity-bridge
+        run: npm run check
+
+      - name: Build and test antigravity-bridge
+        working-directory: plugins/antigravity-bridge
+        run: npm test
+
+      - name: Install gemini-desktop-pet
+        working-directory: plugins/gemini-desktop-pet
+        run: npm ci
+
+      # The pet build copies the Bridge SDK out of the bridge build above, and the
+      # pet type-check needs that copy, so the build-and-test step comes first.
+      - name: Build and test gemini-desktop-pet
+        working-directory: plugins/gemini-desktop-pet
+        run: npm test
+
+      - name: Type-check gemini-desktop-pet
+        working-directory: plugins/gemini-desktop-pet
+        run: npm run check
+
+      - name: Sync the Bridge SDK into local-conversation-links
+        run: node plugins/local-conversation-links/scripts/sync-bridge-sdk.cjs
+
+      - name: Build and tests leave the checkout clean
+        shell: pwsh
+        run: |
+          $changes = git status --porcelain
+          if ($changes) {
+            $changes
+            throw 'The build or the tests modified tracked files or left untracked files behind.'
+          }
+
+  links:
+    name: Local conversation links (Python ${{ matrix.python }})
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14 is the runtime the Windows installer ships.
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      # The suite needs only the standard library.
+      - name: Test local-conversation-links
+        env:
+          PYTHONUTF8: '1'
+        run: python -m unittest discover -s plugins/local-conversation-links/tests -v

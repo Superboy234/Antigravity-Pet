@@ -193,7 +193,7 @@ test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
 });
 
 test('host.js enforces pending receipt guard, supports hotRestart, and auto-rolls back crashing hotUpdate',{
- timeout:30000,
+ timeout:120000,
 },async()=>{
  const pluginDir=createTestDirectory();
  const sourceGood=createTestDirectory();
@@ -242,7 +242,7 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
     fs.writeFileSync(lockPath,'1');
     (async()=>{
      const waitReady=async()=>{
-      for(let i=0;i<80;i++){
+      for(let i=0;i<500;i++){
        const s=await host.getState();
        if(s.running && s.uiState && s.uiState.tag==='GOOD')return s;
        await new Promise(r=>setTimeout(r,40));
@@ -258,7 +258,7 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
       const ctlId='ctl-status-1';
       fs.writeFileSync(path.join(ctlDir,ctlId+'.json'),JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
       let hostControlStatus=null;
-      for(let i=0;i<80;i++){
+      for(let i=0;i<500;i++){
        const f=path.join(ctlResDir,ctlId+'.json');
        if(fs.existsSync(f)){hostControlStatus=JSON.parse(fs.readFileSync(f,'utf8'));break;}
        await new Promise(r=>setTimeout(r,40));
@@ -326,11 +326,15 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
    GEMINI_PET_ELECTRON:process.execPath,
    GEMINI_PET_TEST:'1',
    GEMINI_PET_CDP_PORT_FILE:path.join(dataDir,'dummy-port'),
-   ANTIGRAVITY_LS_ADDRESS:'',
+   // Managed mode ties this host to the test process. Left empty, host.js lists every
+   // Antigravity.exe on the machine and stops once those have exited, which includes the
+   // short-lived stand-ins that managed-lifetime.test.ts starts in parallel.
+   ANTIGRAVITY_LS_ADDRESS:'127.0.0.1:1',
   },
  });
  try{
-  const deadline=Date.now()+20000;
+  // An unloaded run takes 12 to 16 s; the deadline only matters when a step is stuck.
+  const deadline=Date.now()+90000;
   while(Date.now()<deadline&&!fs.existsSync(reportFile))await delay(50);
   assert.ok(fs.existsSync(reportFile),'bridge-report.json was not produced in time');
   const report=JSON.parse(fs.readFileSync(reportFile,'utf8'));

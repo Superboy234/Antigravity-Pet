@@ -3,6 +3,7 @@ dist/
 bridge-sdk/
 __pycache__/
 *.pyc
+.test-inbox-*/
 *.log
 *.zip
 .env
