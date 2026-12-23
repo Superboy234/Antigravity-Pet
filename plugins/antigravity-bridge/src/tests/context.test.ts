@@ -89,3 +89,22 @@ test('a connection recycles its own search results first and never the ones it i
  assert.equal(store.resolve('new',ids(arrived)).items.length,30);
  assert.throws(()=>store.resolve('quiet',[quiet[0].id]),/context-expired/);
 });
+
+test('a conversation found again by another search is checked with that search when it is sent',async()=>{
+ const cascadeId=randomUUID();
+ let recent=true;
+ const store=new ContextStore({configured:true,async call(method:string,body:any){
+  if(method!=='SearchConversations')return {} as any;
+  return {results:body.query==='foo'||recent?[{cascadeId,title:'foo'}]:[]} as any;
+ }});
+ const verified=new Set(['context.mention.conversation']),options={desktop231:true,verifiedOperations:verified};
+ const find=(query:string)=>store.candidates('pet',{kind:'mention',query},options);
+ const send=(id:string)=>code(store.prepare('pet',[id],['txt'],verified,local,false,true));
+ const [listed]=await find('conversation:');
+ assert.equal(await send(listed.id),'ok');
+ // Newer conversations push it out of the unfiltered list.
+ recent=false;
+ assert.equal(await send(listed.id),'native-context-changed');
+ const [found]=await find('conversation:foo');
+ assert.equal(await send(found.id),'ok');
+});

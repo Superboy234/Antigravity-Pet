@@ -92,7 +92,7 @@ export class ContextStore {
   let bufferedBytes=0,own:Stored|undefined,other:Stored|undefined;
   for(const [id,entry] of this.entries){
    if(now-entry.at>3600000){this.entries.delete(id);continue;}
-   if(candidate&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;candidate.add(id);return entry.item;}
+   if(candidate&&entry.owner===owner&&entry.candidateKey===candidateKey){entry.at=now;entry.query=query;candidate.add(id);return entry.item;}
    if(media&&entry.media)bufferedBytes+=sizeOf(entry.media);
    // Only search results may make room: the least recently offered one, never one this lookup returns.
    if(!entry.candidateKey||candidate&&candidate.has(id))continue;
