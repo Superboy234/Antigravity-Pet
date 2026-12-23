@@ -50,6 +50,19 @@ def finish(claim, cid, result):
     claim.unlink(missing_ok=True)
 
 
+def reject(claim, cid, code):
+    """Record a claimed request that is not dispatched."""
+    try:
+        finish(claim, cid, navigation_result('failed', code))
+    except OSError:
+        # Nothing revisits in-flight before the next broker start. Hand the
+        # request back so that a later poll records it instead.
+        try:
+            claim.rename(data() / 'inbox' / claim.name)
+        except OSError:
+            pass
+
+
 def recover_claims():
     for claim in (data() / 'in-flight').glob('*.json'):
         if not request_id(claim.stem) or claim.is_symlink():
@@ -94,10 +107,10 @@ def claim_next(now=None):
             if type(at) not in (int, float) or not math.isfinite(at) or at > now + 5:
                 raise ValueError('invalid-request')
         except (ValueError, OverflowError):
-            finish(claim, None, navigation_result('failed', 'invalid-request'))
+            reject(claim, None, 'invalid-request')
             return None
         if now - at > 120:
-            finish(claim, cid, navigation_result('failed', 'request-expired'))
+            reject(claim, cid, 'request-expired')
             return None
         return claim, cid
     return None

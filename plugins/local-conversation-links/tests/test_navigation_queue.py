@@ -74,3 +74,54 @@ class NavigationQueue(unittest.TestCase):
         atomic(data() / 'inbox' / (mismatched + '.json'), {'id': 'invalid', 'kind': 'new', 'at': time.time()})
         self.assertIsNone(claim_next())
         self.assertEqual(self.result(mismatched)['code'], 'invalid-request')
+
+    def temp_files(self):
+        return [file.name for file in data().rglob('*.tmp')]
+
+    def test_failed_receipt_write_leaves_no_temp_files(self):
+        rid = queue('agy-local://new')
+        claim, cid = claim_next()
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            for _ in range(5):
+                with self.assertRaises(PermissionError):
+                    finish(claim, cid, navigation_result('confirmed', 'navigation-confirmed'))
+        self.assertEqual(self.temp_files(), [])
+        self.assertTrue(claim.exists())
+        self.assertIsNone(self.result(rid))
+        finish(claim, cid, navigation_result('confirmed', 'navigation-confirmed'))
+        self.assertTrue(self.result(rid)['ok'])
+        self.assertFalse(claim.exists())
+
+    def test_torn_write_keeps_the_previous_file_and_leaves_no_temp_file(self):
+        target = data() / 'runtime.json'
+        atomic(target, {'pid': 1})
+
+        def torn(path, text, **_):
+            path.write_bytes(text.encode('utf-8')[:3])
+            raise OSError(28, 'No space left on device')
+
+        with patch.object(Path, 'write_text', torn):
+            with self.assertRaises(OSError):
+                atomic(target, {'pid': 2})
+        self.assertEqual(self.temp_files(), [])
+        self.assertEqual(read(target, None), {'pid': 1})
+
+    def test_unsaved_rejection_is_handed_back_and_recorded_later(self):
+        expired = queue('agy-local://new')
+        late = time.time() + 121
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            self.assertIsNone(claim_next(now=late))
+            self.assertIsNone(claim_next(now=late))
+        self.assertEqual(list((data() / 'in-flight').glob('*.json')), [])
+        self.assertEqual(self.temp_files(), [])
+        self.assertIsNone(self.result(expired))
+        self.assertIsNone(claim_next(now=late))
+        self.assertEqual(self.result(expired)['code'], 'request-expired')
+        self.assertEqual(list((data() / 'inbox').glob('*.json')), [])
+        mismatched = str(uuid.uuid4())
+        atomic(data() / 'inbox' / (mismatched + '.json'), {'id': 'invalid', 'kind': 'new', 'at': time.time()})
+        with patch('os.replace', side_effect=PermissionError(13, 'in use')):
+            self.assertIsNone(claim_next())
+        self.assertEqual(list((data() / 'in-flight').glob('*.json')), [])
+        self.assertIsNone(claim_next())
+        self.assertEqual(self.result(mismatched)['code'], 'invalid-request')
