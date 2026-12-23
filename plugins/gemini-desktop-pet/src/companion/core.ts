@@ -337,8 +337,15 @@ export class CompanionCore {
     if (this.sendRejections.delete(id)) this.changed();
   }
   async loadHistory(older = false) {
-    const loaded = await this.readHistory(older);
-    if (!older && !loaded) this.historySync = true;
+    if (older) return this.loadOlder();
+    if (!await this.readHistory(false)) this.historySync = true;
+  }
+  /** Takes its turn with polling: the native adapter admits one read at a time, and a newest page cancels an older one. */
+  private async loadOlder() {
+    const {selected} = this.state;
+    while (this.loading) await this.loading.catch(() => {});
+    if (this.disposed || this.state.selected !== selected) return;
+    return this.loading = this.readHistory(true).then(() => {}).finally(() => { this.loading = undefined; });
   }
   private async readHistory(older: boolean): Promise<boolean> {
     const slot = this.selected();

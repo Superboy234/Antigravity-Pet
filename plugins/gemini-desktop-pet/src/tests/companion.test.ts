@@ -702,6 +702,59 @@ test('history pages recover rounds missed while disconnected and reject a stale 
   assert.equal(core.view().hasOlder, false);
 });
 
+test('loading older turns and polling take turns instead of cancelling each other', async () => {
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  const conversation = {id:randomUUID(), nativeCid:randomUUID(), containerId, title:'碎碎念', updatedAt:0};
+  const turns: CompanionTurn[] = Array.from({length:PAGE_SIZE + 2}, (_, index) => ({id:randomUUID(), sequence:index + 1,
+    at:1, trigger:'native', text:'QA 輸入', reply:'QA 回覆'}));
+  for (const native of [true, false]) for (const first of ['poll', 'older'] as const) {
+    let updatedAt = 0;
+    let working = false;
+    let hold: {op: string; entered: () => void; finish: Promise<void>} | undefined;
+    const run = async <T>(op: string, value: () => T) => {
+      if (native && working) throw new BackendError('client-busy');
+      working = true;
+      try {
+        if (hold?.op === op) {
+          const {entered, finish} = hold;
+          hold = undefined;
+          entered();
+          await finish;
+        }
+        return value();
+      } finally { working = false; }
+    };
+    const {core} = fixture(backend({
+      describe:async () => native ? {...base, kind:'antigravity', capabilities:{...base.capabilities, history:live, events:live,
+        sync:live, send:live, receipt:live, persona:{supported:false, health:'unavailable', verification:'unverified'}}} : base,
+      list:() => run('list', () => [{...conversation, updatedAt}]),
+      history:(_, before) => run(before === undefined ? 'newest' : 'older', () => ({conversation,
+        turns:turns.filter(turn => before === undefined || turn.sequence < before).slice(-PAGE_SIZE)})),
+      events:() => run('events', () => ({epoch, cursor:0, revision:0, completed:[]})),
+    }));
+    await core.refresh();
+    await core.select(core.view().conversations[0].slot);
+    assert.equal(core.view().turns.length, PAGE_SIZE);
+    // A changed list makes the poll read the newest page again.
+    updatedAt = 1;
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => {entered = resolve;});
+    hold = {op:first === 'poll' ? 'list' : 'older', entered, finish:new Promise<void>(resolve => {release = resolve;})};
+    const operations = [first === 'poll' ? core.refresh() : core.loadHistory(true)];
+    await started;
+    operations.push(first === 'poll' ? core.loadHistory(true) : core.refresh());
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await Promise.all(operations);
+    const label = `${native ? 'native' : 'mock'}, ${first} first`;
+    assert.deepEqual(core.view().turns, turns, label);
+    assert.equal(core.view().error, undefined, label);
+    assert.equal(core.view().canSend, true, label);
+    await core.refresh();
+    assert.deepEqual(core.view().turns, turns, label);
+  }
+});
 test('native event recovery requires verified sync and rejects an unbound turn before moving the cursor', async () => {
   const bound = {id: randomUUID(), nativeCid: randomUUID(), containerId, title: '碎碎念', updatedAt: 0};
   const unbound = {id: randomUUID(), containerId, title: '未綁定', updatedAt: 0};
