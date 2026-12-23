@@ -436,9 +436,10 @@ export function projectNativeTurns(raw: string, idle: boolean, throughStep?: num
       if (incomplete) throw invalid();
       finish();
       if (row.source !== 'USER_EXPLICIT' || row.status !== 'DONE' || typeof row.content !== 'string') throw invalid();
-      const match = /^<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content);
-      if (!match || !isText(match[1]) || !match[1].trim()) throw invalid();
-      current = {inputStep: index, text: match[1], replies: []};
+      // The request ends at its last closing line, since the user's own text can repeat that line.
+      const text = /^<USER_REQUEST>\r?\n([\s\S]*)\n<\/USER_REQUEST>(?=\r?\n|$)/.exec(row.content)?.[1].replace(/\r$/, '');
+      if (text === undefined || !isText(text) || !text.trim()) throw invalid();
+      current = {inputStep: index, text, replies: []};
     } else if (row.type === 'PLANNER_RESPONSE' && current) {
       if (row.source !== 'MODEL') throw invalid();
       if (row.status !== 'DONE') {

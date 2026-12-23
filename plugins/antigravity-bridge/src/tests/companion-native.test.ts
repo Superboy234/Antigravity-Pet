@@ -35,6 +35,46 @@ test('native transcript keeps public text only and does not project a running ta
   assert.throws(() => projectNativeTurns(log(...first, {type:'SYSTEM_MESSAGE'}, reply('歸屬不明')), true), /history-gap/);
 });
 
+test('a user request keeps a line that repeats its closing tag and never includes the metadata after it', () => {
+  const text = '第一行\n</USER_REQUEST>\n第三行';
+  const projected = (content: string) => projectNativeTurns(log({type:'USER_INPUT', source:'USER_EXPLICIT', content}, reply('收到')), true)[0].text;
+  assert.equal(projectNativeTurns(log(input(text), reply('收到')), true)[0].text, text);
+  assert.equal(projectNativeTurns(log(input(text + '\n</USER_REQUEST>'), reply('收到')), true)[0].text, text + '\n</USER_REQUEST>');
+  assert.equal(projected(`<USER_REQUEST>\n${text}\n</USER_REQUEST>`), text);
+  // A CRLF wrapper loses only its own line ending.
+  const metadata = '<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>';
+  assert.equal(projected(`<USER_REQUEST>\r\n單行\r\n</USER_REQUEST>\r\n${metadata}`), '單行');
+  assert.equal(projected(`<USER_REQUEST>\r\n${text.replaceAll('\n', '\r\n')}\r\n</USER_REQUEST>\r\n${metadata}`), text.replaceAll('\n', '\r\n'));
+  // Text after the closing tag on its line is not a closing line.
+  assert.equal(projected(`<USER_REQUEST>\n單行\n</USER_REQUEST>\n${metadata}\n</USER_REQUEST> private`), '單行');
+});
+
+test('a Pet message containing the closing tag of a user request settles its own receipt', async () => {
+  const file = path.join(createTestDirectory(), 'native.json');
+  const binding = {id:randomUUID(), cid:randomUUID(), title:'QA'};
+  const scope = {projectId:randomUUID(), label:'QA', conversations:[binding]};
+  const trajectoryId = randomUUID();
+  const text = '貼上的紀錄\n</USER_REQUEST>\n後續說明';
+  let transcript = log(...first);
+  let clientMessageId: string | undefined;
+  const adapter = new NativeCompanion(file, scope, {
+    inspect:async () => ({idle:true, transcript, trajectoryId, stepCount:stepsIn(transcript)}),
+    prepareSend:async () => async (id: string) => {clientMessageId = id;},
+    inputIds:async () => new Map([[4, clientMessageId!]]),
+  });
+  const id = randomUUID();
+  const sent = (await adapter.handle(id, 'backend.v1.turns.submit', {target:{conversationId:binding.id}, text, trigger:'text',
+    persona:{tone:'warm', revision:1, instructions:''}, memories:[]})).value;
+  assert.ok(isReceipt(sent));
+  assert.equal(sent.status, 'unknown');
+  transcript = log(...first, input(text), reply('收到'));
+  const synchronized = await adapter.handle(randomUUID(), 'backend.v1.events.snapshot', {after:0});
+  assert.equal(synchronized.status, 'confirmed', synchronized.code);
+  assert.ok(isEventPage(synchronized.value));
+  assert.deepEqual(synchronized.value.completed.map(row => [row.turn.id, row.turn.text, row.turn.trigger]).at(-1), [sent.turnId, text, 'text']);
+  assert.deepEqual((await adapter.handle(randomUUID(), 'backend.v1.operations.get', {id})).value, {...sent, phase:'finished', status:'confirmed'});
+});
+
 test('a corrupt or newer native snapshot disables only companion operations', async () => {
   const data = createTestDirectory();
   const address = process.platform === 'win32' ? '\\\\.\\pipe\\agy-companion-store-' + randomUUID() : path.join(data, 'ipc.sock');
