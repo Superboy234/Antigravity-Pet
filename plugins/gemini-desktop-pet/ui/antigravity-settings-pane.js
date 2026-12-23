@@ -1429,6 +1429,8 @@
     if (state.draggingField) return true;
     const active = document.activeElement;
     if (active && active.id === 'gp-source-dir-input') return true;
+    // Replacing a focused select closes its dropdown.
+    if (active && active.tagName === 'SELECT' && active.closest(`#${PANE_ID}`)) return true;
     return false;
   }
 
@@ -1825,7 +1827,7 @@
         `</div>`;
     }
 
-    pane.innerHTML = `
+    const markup = `
       <div class="gp-wrap">
         <div class="gp-page-head">
           <div class="gp-page-head-left">
@@ -2267,6 +2269,19 @@
       </div>
     `;
 
+    // An unchanged pane stays as it is: a rebuild drops focus, text selections and half-finished clicks.
+    if (pane.gpMarkup !== markup) {
+      const active = document.activeElement;
+      const focusedId =
+        active && active.id && active.matches('input[type="range"], input[type="checkbox"]') && active.closest(`#${PANE_ID}`)
+          ? active.id
+          : '';
+      pane.innerHTML = markup;
+      pane.gpMarkup = markup;
+      const focused = focusedId && document.getElementById(focusedId);
+      if (focused) focused.focus({ preventScroll: true });
+    }
+
     updateHeaderFeedback();
     pane.scrollTop = prevScroll;
     window.__gp_settings_scroll_top = pane.scrollTop;
@@ -2318,6 +2333,7 @@
     pane.addEventListener('input', (ev) => {
       const target = ev.target;
       if (!target) return;
+      pane.gpMarkup = ''; // The control no longer shows what was drawn, so the next render has to redraw.
 
       if (target.id === 'gp-source-dir-input') {
         state.sourceDirDraft = target.value;
@@ -2391,6 +2407,7 @@
     pane.addEventListener('change', (ev) => {
       const target = ev.target;
       if (!target) return;
+      pane.gpMarkup = '';
 
       if (target.matches && target.matches('input[type="range"]')) {
         endDragForSlider(target);

@@ -340,3 +340,50 @@ test('removing the settings pane before the document is parsed leaves nothing be
   assert.equal(page.observing(), 0);
   assert.equal(page.window.__gpSettingsReply, undefined);
 });
+
+async function openSettingsTab() {
+  const page = openPage();
+  page.inject();
+  page.openDialog();
+  await page.advance(200);
+  page.openTab();
+  await page.advance(200);
+  return page;
+}
+
+test('polling an unchanged state leaves the open settings tab alone', async () => {
+  const page = await openSettingsTab();
+  const pane = page.pane();
+  const writes = pane.writes;
+  const select = page.byId('gp-character-select');
+  select.focus();
+  await page.advance(15000);
+  assert.equal(pane.writes, writes, 'the tab was rebuilt although nothing changed');
+  assert.equal(page.page.activeElement, select);
+});
+
+test('an open dropdown survives a poll that brings a new state', async () => {
+  const page = await openSettingsTab();
+  const select = page.byId('gp-character-select');
+  select.focus();
+  page.hostState.pendingReceipts = 2;
+  await page.advance(6000);
+  assert.equal(select.isConnected, true, 'the dropdown was replaced while in use');
+  page.page.activeElement = null;
+  await page.advance(6000);
+  assert.match(page.pane().innerHTML, /待確認送訊 2/);
+});
+
+test('a setting that the host refused is drawn back to its real value', async () => {
+  const page = await openSettingsTab();
+  const slider = page.byId('gp-scale-slider');
+  const writes = page.pane().writes;
+  page.reply = { ok: false, error: 'refused' };
+  slider.focus();
+  slider.value = '150';
+  page.pane().listeners.fire('input', { target: slider });
+  page.pane().listeners.fire('keyup', { target: slider });
+  await page.advance(1000);
+  assert.ok(page.pane().writes > writes, 'the slider still shows the refused value');
+  assert.equal(page.page.activeElement?.id, 'gp-scale-slider', 'keyboard focus was lost');
+});
