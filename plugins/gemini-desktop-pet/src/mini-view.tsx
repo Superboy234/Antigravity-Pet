@@ -61,6 +61,13 @@ const release=(items:ContextItem[])=>{
  if(ids.length)void run('release-media',{ids}).catch(()=>{});
 };
 const inlineContext=(item:ContextItem)=>item.kind==='mention'||item.kind==='operation';
+
+// Whether the open menu keeps Enter and Send for itself. A list opened by typing
+// @ or / that has loaded without anything to pick is ordinary text, not a choice.
+export function menuHoldsSend(menu:Menu,list:{typed:boolean;loaded:boolean;selectable:boolean}):boolean{
+ if((menu==='mention'||menu==='operation')&&list.typed&&list.loaded)return list.selectable;
+ return menu!==null;
+}
 const composerClip=(radius:number)=>`inset(0px round ${radius}px)`;
 function toolbarClip(panel:HTMLElement,anchor:Rect,radius:number){
  const {width,height}=panel.getBoundingClientRect();
@@ -151,6 +158,8 @@ export function MiniView({data}:{data:any}){
  const canQuery=menu==='project'?canProject&&canListProjects:menu==='browser'?canBrowser:menu&&menu!=='plus'&&menu!=='prompt'&&data.capabilities.nativePlus[menu];
  const queryKey=JSON.stringify([menu,query,project?.id,data.miniTarget,canQuery,canProject,canListProjects]);
  const candidates=results?.key===queryKey?results.rows:[];
+ const menuHolds=menuHoldsSend(menu,{typed:!!trigger.current,loaded:results?.key===queryKey,
+  selectable:candidates.some(row=>!('disabled' in row&&row.disabled))});
  const remaining=5-items.filter(item=>item.kind==='file').length;
  const transferCapacity=useRef<(source:FileTransferSource)=>number>(()=>0);
  transferCapacity.current=source=>canSend&&!busy&&!importing&&menu!=='prompt'&&data.capabilities.fileTransfers?.includes(source)?remaining:0;
@@ -406,8 +415,9 @@ export function MiniView({data}:{data:any}){
  };
 
  const submit=async()=>{
-  if(menu||pending.current||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length)return;
+  if(menuHolds||pending.current||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length)return;
   const sent=text,attached=items.map(item=>item.id);
+  trigger.current=null;
   pending.current=true;setBusy(true);setMenu(null);setInFlightNotice(false);setMessage('傳送中…');
   try{
    const result=await run('send',{text:sent,contextIds:attached,projectId:project?.id,bridgeGeneration:generation.current});
@@ -460,8 +470,8 @@ export function MiniView({data}:{data:any}){
  const status=busy?'傳送中…':importing?'加入附件中…':data.miniPreviousSend?'上一筆傳送仍在處理':
   data.miniUnknown?receipt?.status==='pending'?'正在等待 Antigravity 回執':'上一筆傳送結果未確認':
   unavailable||message||(showReceipt?'上一筆已由 Antigravity 接受':'');
- const sendDisabled=!!(menu||busy||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length);
- const sendHint=menu?'請先完成選取':busy||importing||data.miniPreviousSend||data.miniUnknown||unavailable?status:
+ const sendDisabled=!!(menuHolds||busy||importing||data.miniUnknown||!canSend||!text.trim()&&!items.length);
+ const sendHint=menuHolds?'請先完成選取':busy||importing||data.miniPreviousSend||data.miniUnknown||unavailable?status:
   sendDisabled?'請先輸入訊息':'傳送訊息 ('+(data.state.settings.sendKey==='ctrl-enter'?'Ctrl + Enter':'Enter')+')';
  const emptyHint=!canQuery?'目前無法使用這項功能':results?.key!==queryKey?'搜尋中…':
   results.failed?'未能載入，請稍後再試':query?'找不到符合的項目':'目前沒有可選項目';
@@ -521,7 +531,7 @@ export function MiniView({data}:{data:any}){
   }}
   onKeyDown={e=>{
    if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;
-   if(menu){selectByKey(e);return;}
+   if(menuHolds){selectByKey(e);return;}
    if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.metaKey&&(data.state.settings.sendKey==='ctrl-enter'?e.ctrlKey:!e.ctrlKey)){
     e.preventDefault();if(!e.repeat)void submit();
    }
