@@ -43,6 +43,8 @@ class Broker(QWidget):
                 self.status.setText('導航回執暫時無法保存')
                 return
             self.future=None;self.button.setEnabled(True)
+            # Nothing else tells the user that the link was not opened.
+            if not result.get('ok'):self.show();self.raise_()
         if self.future:return
         if self.quit_requested:QApplication.exit(0);return
         if time.monotonic()>=self.next_prune:
