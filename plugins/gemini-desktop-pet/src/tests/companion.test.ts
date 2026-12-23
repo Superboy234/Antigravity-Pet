@@ -1589,6 +1589,54 @@ test('a live touch can show its fresh reply after a brief native history gap wit
   restored.dispose();
 });
 
+test('polling reports a changed view once and stays quiet while the backend answers the same', async () => {
+  let title = '測試', down = false, listDown = false, changes = 0;
+  const conversation = {id: randomUUID(), containerId, updatedAt: 0};
+  const turn: CompanionTurn = {id: randomUUID(), sequence: 1, at: 0, trigger: 'text', text: 'QA 輸入', reply: 'QA 回覆'};
+  const description = await backend().describe();
+  const core = new CompanionCore(repository(initialCompanion()), new MemoryService(repository(initialMemory()), digest), backend({
+    describe: async () => {
+      if (down) throw new BackendError('bridge-unavailable-before-send');
+      return structuredClone(description);
+    },
+    list: async () => {
+      if (listDown) throw new BackendError('history-unavailable');
+      return [{...conversation, title}];
+    },
+    history: async () => ({conversation: {...conversation, title}, turns: [turn]}),
+  }), Date.now, randomUUID, () => {changes++;}, () => {});
+  const poll = async () => {
+    changes = 0;
+    await core.refresh();
+    return changes;
+  };
+  assert.ok(await poll() > 0);
+  await core.select(core.view().conversations[0].slot);
+  assert.deepEqual(core.view().turns, [turn]);
+  await poll();
+  const steps: Array<[string, () => void]> = [
+    ['new title', () => {title = '新標題';}],
+    ['bridge outage', () => {down = true;}],
+    ['bridge recovery', () => {down = false;}],
+    ['unreadable list', () => {listDown = true;}],
+    ['readable list', () => {listDown = false;}],
+  ];
+  for (const [step, apply] of steps) {
+    const before = structuredClone(core.view());
+    assert.equal(await poll(), 0, 'before ' + step);
+    assert.deepEqual(core.view(), before);
+    apply();
+    assert.ok(await poll() > 0, step);
+    assert.notDeepEqual(core.view(), before);
+  }
+  assert.equal(await poll(), 0);
+  // A user action always reports, and the next poll does not repeat it.
+  changes = 0;
+  core.configure({});
+  assert.equal(changes, 1);
+  assert.equal(await poll(), 0);
+});
+
 test('invalid and newer snapshots stay verbatim on disk, and legacy bridge is unavailable', async () => {
   const dir = createTestDirectory();
   const settings = path.join(dir, 'settings.json');

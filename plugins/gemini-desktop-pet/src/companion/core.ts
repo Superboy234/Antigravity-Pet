@@ -109,10 +109,11 @@ export class CompanionCore {
   private caughtUp = false;
   private more = false;
   private error?: string;
+  private shown?: string;
 
   constructor(private store: Repository<CompanionState>, private memory: MemoryService,
     private transport: CompanionBackend, private clock: () => number, private id: () => string,
-    private changed: () => void, private reaction: (turn: CompanionTurn) => void) {
+    private notify: () => void, private reaction: (turn: CompanionTurn) => void) {
     this.lastInteraction = clock();
   }
   private get state() { return this.store.get(); }
@@ -406,9 +407,17 @@ export class CompanionCore {
       this.historySync = true;
     }
   }
+  private changed() {
+    this.shown = JSON.stringify(this.view());
+    this.notify();
+  }
+  /** Polling repeats every two seconds, and each notification redraws every window. */
+  private changedByPoll() {
+    if (JSON.stringify(this.view()) !== this.shown) this.changed();
+  }
   private report(error: unknown) {
     this.error = error instanceof BackendError ? error.code : 'companion-storage-unavailable';
-    this.changed();
+    this.changedByPoll();
   }
   refresh() {
     if (this.disposed) return Promise.resolve();
@@ -464,7 +473,7 @@ export class CompanionCore {
     await this.syncMemoryRule();
     if (this.disposed) return;
     if (this.historySync) this.historySync = !await this.readHistory(false);
-    this.changed();
+    this.changedByPoll();
   }
   private async syncConversations() {
     if (this.disposed) return;
