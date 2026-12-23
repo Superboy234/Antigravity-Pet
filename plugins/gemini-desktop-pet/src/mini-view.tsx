@@ -1,6 +1,7 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {ContextItem,FileTransferSource,Project} from './bridge';
 import {PromptFields} from './prompt-fields';
+import {transferPlan} from './file-transfer';
 import {Icon} from './icons';
 import {conversationTitle} from './core';
 import type {ChatReceipt} from './chat-receipts';
@@ -319,7 +320,9 @@ export function MiniView({data}:{data:any}){
   wasMiniOpen.current=opened;
  },[data.miniOpen]);
 
- useEffect(()=>window.pet.onFileTransfer(source=>pending.current?0:transferCapacity.current(source),event=>{
+ useEffect(()=>window.pet.onFileTransfer((source,hasText)=>transferPlan({
+  source,hasText,slots:pending.current?0:transferCapacity.current(source),
+ }),event=>{
   setImporting(event.busy);
   if(event.busy)return;
   setItems(previous=>[...previous,...event.items]);

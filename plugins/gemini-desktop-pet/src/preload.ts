@@ -1,6 +1,8 @@
 import {contextBridge,ipcRenderer,webUtils} from 'electron';
+// Types only: a sandboxed preload cannot load sibling modules at run time.
+import type {TransferPlan} from './file-transfer';
 const allowed=new Set(['state','layout','proximity','dragging','drag-cancel','outside','visibility']);
-function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:unknown)=>void){
+function onFileTransfer(plan:(source:'drop'|'paste',hasText:boolean)=>TransferPlan,report:(value:unknown)=>void){
  let busy=false,disposed=false;
  const inComposer=(event:Event)=>event.target instanceof Element&&!!event.target.closest('.mini-input');
  const receive=async(event:ClipboardEvent|DragEvent)=>{
@@ -10,9 +12,11 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:u
   const data=event instanceof ClipboardEvent?event.clipboardData:event.dataTransfer;
   const files=Array.from(data?.files??[]);
   if(!files.length)return;
+  const planned=plan(source,!!data?.getData('text/plain').trim());
+  if(!planned.intercept)return;
   event.preventDefault();
   if(busy)return;
-  const slots=Math.max(0,Math.min(5,capacity(source)));
+  const slots=Math.max(0,Math.min(5,planned.slots));
   if(!slots)return;
   busy=true;
   report({busy:true});
@@ -39,7 +43,7 @@ function onFileTransfer(capacity:(source:'drop'|'paste')=>number,report:(value:u
  const dragOver=(event:DragEvent)=>{
   if(event.isTrusted&&inComposer(event)&&event.dataTransfer?.types.includes('Files')){
    event.preventDefault();
-   event.dataTransfer.dropEffect=capacity('drop')>0?'copy':'none';
+   event.dataTransfer.dropEffect=plan('drop',false).slots>0?'copy':'none';
   }
  };
  document.addEventListener('dragover',dragOver,true);

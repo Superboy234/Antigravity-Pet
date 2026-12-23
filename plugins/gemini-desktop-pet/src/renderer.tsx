@@ -6,6 +6,7 @@ import {PetArcControls,PetView,characterMask,type PetDockStatus} from './pet-vie
 import {CardView} from './card-view';
 import {MiniView,type TransferState} from './mini-view';
 import type {FileTransferSource} from './bridge';
+import type {TransferPlan} from './file-transfer';
 import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
 import type {Character} from './core';
@@ -16,7 +17,7 @@ declare global {
     pet:{
       invoke:(op:string,p?:any)=>Promise<any>;
       on:(name:string,cb:(p:any)=>void)=>()=>void;
-      onFileTransfer:(capacity:(source:FileTransferSource)=>number,report:(value:TransferState)=>void)=>()=>void;
+      onFileTransfer:(plan:(source:FileTransferSource,hasText:boolean)=>TransferPlan,report:(value:TransferState)=>void)=>()=>void;
     };
   }
 }
