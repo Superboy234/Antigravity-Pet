@@ -30,19 +30,19 @@ test('a send result only reaches the conversation it was sent to', () => {
   assert.equal(sent.drafts.a,undefined);
 });
 
-test('closing a reply box discards only its own draft', () => {
+test('discarding a reply drops only its own draft', () => {
   const state = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'for A'},
-    {type:'open',cid:'b'},{type:'edit',cid:'b',text:'for B'},{type:'close',cid:'a'});
+    {type:'open',cid:'b'},{type:'edit',cid:'b',text:'for B'},{type:'discard',cid:'a'});
   assert.equal(state.cid,'b');
   assert.equal(shown(state)?.text,'for B');
-  const closed = replyReducer(state,{type:'close',cid:'b'});
+  const closed = replyReducer(state,{type:'discard',cid:'b'});
   assert.equal(closed.cid,null);
   assert.deepEqual(closed.drafts,{});
 });
 
 test('a reply put away while sending keeps its text and error when the send fails, and stays closed', () => {
   const failed = {text:'for A',error:'refused',sending:false};
-  for(const type of ['hide','close'] as const){
+  for(const type of ['close','discard'] as const){
     const away = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'for A'},{type:'send',cid:'a'},{type,cid:'a'});
     assert.equal(away.cid,null);
     const back = replyReducer(away,{type:'failed',cid:'a',error:'refused'});
@@ -50,7 +50,7 @@ test('a reply put away while sending keeps its text and error when the send fail
     assert.deepEqual(back.drafts.a,failed);
     const reopened = replyReducer(back,{type:'open',cid:'a'});
     assert.deepEqual(shown(reopened),failed);
-    assert.deepEqual(replyReducer(reopened,{type:'hide',cid:'a'}),back);
+    assert.deepEqual(replyReducer(reopened,{type:'close',cid:'a'}),back);
     assert.deepEqual(replyReducer(away,{type:'sent',cid:'a'}),noReplies);
   }
 });
@@ -114,8 +114,41 @@ test('a send failure while the reply box is open is shown in the box', async () 
   await view.unmount();
 });
 
-test('covering a card whose reply was never sent closes the reply as before', () => {
-  assert.deepEqual(play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'x'},{type:'hide',cid:'a'}),noReplies);
+test('putting a reply box away keeps what was typed, and nothing for an empty box', () => {
+  const away = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'x'},{type:'close',cid:'a'});
+  assert.equal(away.cid,null);
+  assert.equal(shown(replyReducer(away,{type:'open',cid:'a'}))?.text,'x');
+  assert.deepEqual(play({type:'open',cid:'a'},{type:'edit',cid:'a',text:' '},{type:'close',cid:'a'}),noReplies);
+});
+
+test('a click elsewhere, the menu or a card that leaves keeps the reply; closing the box or the card drops it', async () => {
+  const view = await mountCard('a');
+  const interruptions:Array<() => Promise<unknown>> = [
+    () => view.emit('outside'),
+    async () => { await view.show([item('a')],{menuOpen:true}); await view.show([item('a')]); },
+    async () => { await view.show([]); await view.show([item('a')]); },
+  ];
+  await view.press('追問回覆');
+  await view.type(view.field()!,'half typed');
+  for(const interrupt of interruptions){
+    await interrupt();
+    assert.equal(view.fields(),0);
+    await view.press('追問回覆');
+    assert.equal(view.field()!.props.value,'half typed');
+  }
+  const drops:Array<() => Promise<unknown>> = [
+    () => view.press('關閉追問輸入框'),
+    () => view.settle(() => view.field()!.props.onKeyDown({key:'Escape',preventDefault(){},stopPropagation(){}})),
+    async () => { await view.press('忽略此活動提示'); await view.show([]); await view.show([item('a')]); },
+  ];
+  for(const drop of drops){
+    await view.type(view.field()!,'not wanted');
+    await drop();
+    assert.equal(view.fields(),0);
+    await view.press('追問回覆');
+    assert.equal(view.field()!.props.value,'');
+  }
+  await view.unmount();
 });
 
 test('the conversation being replied to stays in front unless a question is pending', () => {

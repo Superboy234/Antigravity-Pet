@@ -154,7 +154,7 @@ export interface ReplyState {
 }
 
 export type ReplyAction=
-  |{type:'open'|'close'|'hide'|'send'|'sent';cid:string}
+  |{type:'open'|'close'|'discard'|'send'|'sent';cid:string}
   |{type:'edit';cid:string;text:string}
   |{type:'failed';cid:string;error:string};
 
@@ -164,9 +164,10 @@ const emptyReply:ReplyDraft={text:'',error:'',sending:false};
 // Inline replies, one draft per conversation. `cid` is the conversation whose
 // reply box is open. A draft and its send result never leave their conversation:
 // what the box shows is always what was written for the conversation it sends to.
-// 'close' is the user putting the box away, 'hide' is the card being covered or
-// leaving. A reply that is still being sent outlives both. Only 'open' ever opens
-// a box: a reply that cannot be delivered shows its error on the card until then.
+// 'close' puts the box away and keeps what was typed; only 'discard', the user's
+// own choice, or a confirmed send drops it. A reply that is still being sent
+// outlives both. Only 'open' ever opens a box: a reply that cannot be delivered
+// shows its error on the card until then.
 export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
   const {cid}=action;
   const draft=state.drafts[cid];
@@ -177,11 +178,11 @@ export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
     case 'edit':return put({text:action.text,error:'',sending:false});
     case 'send':return put({...(draft??emptyReply),error:'',sending:true});
     case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false}):state;
-    case 'hide':
     case 'close':
+    case 'discard':
     case 'sent':{
       if(action.type==='sent'&&!draft?.sending)return state;
-      if(action.type!=='sent'&&draft?.sending||action.type==='hide'&&draft?.error)return leave(state.drafts);
+      if(action.type!=='sent'&&draft?.sending||action.type==='close'&&draft?.text.trim())return leave(state.drafts);
       const {[cid]:_,...drafts}=state.drafts;
       return leave(drafts);
     }
@@ -385,7 +386,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   // Close inline reply if the target activity disappears or switches to menu/permission/mini.
   useEffect(()=>{
     if(replyCid&&(menuOpen||data.miniOpen||!visibleActivities.some(item=>item.cid===replyCid&&!item.question))){
-      dispatchReply({type:'hide',cid:replyCid});
+      dispatchReply({type:'close',cid:replyCid});
     }
   },[replyCid,menuOpen,data.miniOpen,visibleActivities]);
 
@@ -500,7 +501,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const handleDismissItem=useCallback((item:ActivityItem)=>{
     if(item.question)return;
     setDismissed(prev=>dismissedAfter(prev,[],item));
-    dispatchReply({type:'close',cid:item.cid});
+    dispatchReply({type:'discard',cid:item.cid});
     void run('dismiss-activity',{cid:item.cid}).catch(()=>{});
   },[]);
 
@@ -548,7 +549,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     }
   };
 
-  const handleCloseReply=useCallback((cid:string)=>dispatchReply({type:'close',cid}),[]);
+  const handleDiscardReply=useCallback((cid:string)=>dispatchReply({type:'discard',cid}),[]);
 
   const handleOpenReply=useCallback((cid:string)=>dispatchReply({type:'open',cid}),[]);
 
@@ -829,7 +830,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
           if(e.key==='Escape'){
             e.preventDefault();
             e.stopPropagation();
-            handleCloseReply(targetCid);
+            handleDiscardReply(targetCid);
             return;
           }
           if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.metaKey&&!e.ctrlKey&&
@@ -944,7 +945,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
                 data-tip-pos="left"
                 aria-expanded={replyCid===activity.cid}
                 onClick={()=>{
-                  if(replyCid===activity.cid)handleCloseReply(activity.cid);
+                  if(replyCid===activity.cid)handleDiscardReply(activity.cid);
                   else handleOpenReply(activity.cid);
                 }}>
                 <Icon name="reply" size={14}/>
@@ -1033,7 +1034,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
             replyOpen={replyCid===item.cid}
             replyError={replies.drafts[item.cid]?.error}
             onOpenReply={handleOpenReply}
-            onCloseReply={()=>handleCloseReply(item.cid)}
+            onCloseReply={()=>handleDiscardReply(item.cid)}
             onDismiss={handleDismissItem}
             onNavigate={handleNavigateActivity}
             onSyncGlass={scheduleGlassSync}
