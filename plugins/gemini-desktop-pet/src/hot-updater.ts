@@ -260,6 +260,10 @@ export function syncFromSource(pluginDir:string,sourceDir:string,dataDir:string)
  if(path.resolve(pluginDir).toLowerCase()===path.resolve(check.sourceDir).toLowerCase()){
   return {ok:false,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash,error:'來源目錄與目前安裝目錄相同，請直接使用熱重啟'};
  }
+ // Nothing to copy: keep hot-backups/prev as it is, or "roll back" would restore this same build.
+ if(!check.hasChanges){
+  return {ok:true,changedFiles:[],previousHash:check.installedHash,newHash:check.installedHash};
+ }
  const installedMap=collectManagedHashes(pluginDir);
  const sourceMap=collectManagedHashes(check.sourceDir);
  let backupDir:string;

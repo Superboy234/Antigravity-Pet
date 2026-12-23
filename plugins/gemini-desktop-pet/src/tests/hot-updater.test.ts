@@ -175,6 +175,38 @@ test('syncFromSource and rollbackFromBackup strictly preserve sidecar.json and m
  assert.equal(fs.readFileSync(path.join(installed,'mcp_config.json'),'utf8'),installedMcp);
 });
 
+test('syncFromSource with nothing to change keeps the existing rollback backup',()=>{
+ const installed=createTestDirectory();
+ const source=createTestDirectory();
+ const dataDir=createTestDirectory();
+ const freshData=createTestDirectory();
+ writeTree(installed,makeBasePluginFiles('v1'));
+ writeTree(source,makeBasePluginFiles('v2'));
+ const v1Hash=computeBuildHash(installed);
+ const v2Hash=computeBuildHash(source);
+ assert.notEqual(v1Hash,v2Hash);
+ assert.equal(syncFromSource(installed,source,dataDir).ok,true);
+ const manifestPath=path.join(dataDir,'hot-backups','prev','manifest.json');
+ assert.equal(JSON.parse(fs.readFileSync(manifestPath,'utf8')).buildHash,v1Hash);
+
+ // Pressing "hot update" again with an unchanged source must not replace the only backup.
+ const again=syncFromSource(installed,source,dataDir);
+ assert.equal(again.ok,true);
+ assert.deepEqual(again.changedFiles,[]);
+ assert.equal(again.previousHash,v2Hash);
+ assert.equal(again.newHash,v2Hash);
+ assert.equal(JSON.parse(fs.readFileSync(manifestPath,'utf8')).buildHash,v1Hash,'the v1 backup was replaced by a copy of the installed v2');
+ const rb=rollbackFromBackup(installed,dataDir);
+ assert.equal(rb.ok,true);
+ assert.equal(rb.restoredHash,v1Hash);
+ assert.equal(computeBuildHash(installed),v1Hash);
+
+ // A no-op sync has nothing to roll back to, so it must not invent a backup either.
+ writeTree(installed,makeBasePluginFiles('v2'));
+ assert.equal(syncFromSource(installed,source,freshData).ok,true);
+ assert.equal(hasRollbackBackup(freshData),false);
+});
+
 test('countPendingReceipts and updater prefs persistence work cleanly',()=>{
  assert.equal(DEFAULT_SOURCE_DIR,path.join(os.homedir(),'Documents','Projects','Gemini Pet','plugins','gemini-desktop-pet'));
  const dataDir=createTestDirectory();
