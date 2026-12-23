@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useLayoutEffect,useReducer,useRef} from 'react';
 import {noticeDestination,noticeTitle,type Notice,type PetState} from './core';
 import {Icon} from './icons';
 
@@ -16,18 +16,47 @@ const SWIPE_EXIT_MS=220;
 
 const NO_SWIPE_SELECTOR='textarea,input,select,code,.activity-options,.activity-actions,.activity-dismiss-float,.cmd-copy-btn,.follow,.dismiss-notice,.notice-clear-all,.notice-collapse-btn,[data-no-swipe]';
 
+export interface SwipeState {
+  offset:number;
+  swiping:boolean;
+  exiting:boolean;
+}
+
+export type SwipeEvent=
+  |{type:'start'}
+  |{type:'move';offset:number}
+  |{type:'settle'}
+  |{type:'exit';width:number}
+  |{type:'dismissed'}
+  |{type:'target'};
+
+export const SWIPE_REST:SwipeState={offset:0,swiping:false,exiting:false};
+
+// Every change of the swipe state goes through here. `exit` hides the element
+// while it slides out, so each way out of a swipe has to lead back to rest.
+export function swipeTransition(state:SwipeState,event:SwipeEvent):SwipeState{
+  const next:SwipeState=event.type==='start'?{...state,swiping:true}
+    :event.type==='move'?{...state,offset:event.offset}
+    :event.type==='settle'?{...state,offset:0,swiping:false}
+    :event.type==='exit'?{offset:event.width+28,swiping:false,exiting:true}
+    :SWIPE_REST;
+  return next.offset===state.offset&&next.swiping===state.swiping&&next.exiting===state.exiting?state:next;
+}
+
 export interface SwipeDismissOptions {
   enabled:boolean;
   reduced?:boolean;
-  onDismiss:()=>void;
+  // Identity of the swiped element when one hook instance outlives it.
+  resetKey?:string;
+  // A returned promise keeps the element hidden until it settles.
+  onDismiss:()=>void|PromiseLike<unknown>;
 }
 
-export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOptions){
-  const [offset,setOffset]=useState(0);
-  const [swiping,setSwiping]=useState(false);
-  const [exiting,setExiting]=useState(false);
+export function useSwipeDismiss({enabled,reduced=false,resetKey,onDismiss}:SwipeDismissOptions){
+  const [{offset,swiping,exiting},dispatch]=useReducer(swipeTransition,SWIPE_REST);
   const onDismissRef=useRef(onDismiss);
   onDismissRef.current=onDismiss;
+  const target=useRef(resetKey);
 
   const drag=useRef<{
     id:number;
@@ -49,10 +78,19 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
   useEffect(()=>{
     if(!enabled){
       drag.current=undefined;
-      setSwiping(false);
-      setOffset(0);
+      dispatch({type:'settle'});
     }
   },[enabled]);
+
+  // A swipe belongs to the element it started on: drop it, and its pending
+  // dismissal, before the replacement is painted.
+  useLayoutEffect(()=>{
+    if(target.current===resetKey)return;
+    target.current=resetKey;
+    drag.current=undefined;
+    clearTimeout(exitTimer.current);
+    dispatch({type:'target'});
+  },[resetKey]);
 
   const finish=useCallback((element:HTMLElement|null,pointerId:number,commit:boolean)=>{
     const current=drag.current;
@@ -62,29 +100,30 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
       try{element.releasePointerCapture(pointerId);}catch{}
     }
     if(!current.active){
-      setSwiping(false);
+      dispatch({type:'settle'});
       return;
     }
     const dx=current.lastX-current.startX;
     const width=Math.max(120,current.width);
     const shouldDismiss=commit&&(dx>=width*SWIPE_RATIO||(dx>=SWIPE_FLICK_OFFSET_PX&&current.velocity>=SWIPE_FLICK_VELOCITY));
-    setSwiping(false);
     suppressClick.current=true;
     window.setTimeout(()=>{suppressClick.current=false;},0);
     if(shouldDismiss){
       if(reduced){
-        setOffset(0);
+        dispatch({type:'settle'});
         onDismissRef.current();
         return;
       }
-      setExiting(true);
-      setOffset(width+28);
+      dispatch({type:'exit',width});
       clearTimeout(exitTimer.current);
       exitTimer.current=window.setTimeout(()=>{
-        onDismissRef.current();
+        const delivered=()=>dispatch({type:'dismissed'});
+        const pending=onDismissRef.current() as PromiseLike<unknown>|undefined;
+        if(typeof pending?.then==='function')void pending.then(delivered,delivered);
+        else delivered();
       },SWIPE_EXIT_MS);
     }else{
-      setOffset(0);
+      dispatch({type:'settle'});
     }
   },[reduced]);
 
@@ -117,7 +156,7 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
         if(Math.abs(dx)<SWIPE_START_PX||Math.abs(dx)<=Math.abs(dy)*1.2)return;
         current.active=true;
         try{e.currentTarget.setPointerCapture(e.pointerId);}catch{}
-        setSwiping(true);
+        dispatch({type:'start'});
       }
       const now=e.timeStamp||performance.now();
       const dt=now-current.lastTime;
@@ -130,7 +169,7 @@ export function useSwipeDismiss({enabled,reduced=false,onDismiss}:SwipeDismissOp
         current.lastX=e.clientX;
       }
       const visualOffset=dx>=0?dx:SWIPE_MAX_LEFT_OVERFLOW*Math.tanh(dx/SWIPE_MAX_LEFT_OVERFLOW);
-      setOffset(visualOffset);
+      dispatch({type:'move',offset:visualOffset});
     },
     onPointerUp:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,true),
     onPointerCancel:(e:React.PointerEvent<HTMLElement>)=>finish(e.currentTarget,e.pointerId,false),
@@ -161,7 +200,7 @@ interface NoticeRowProps {
   opening:boolean;
   busy:boolean;
   reduced:boolean;
-  onAction:(op:string,payload?:unknown)=>void;
+  onAction:(op:string,payload?:unknown)=>Promise<unknown>;
   onSyncGlass?:()=>void;
 }
 
@@ -242,9 +281,7 @@ export function NoticeList({
   state,openingId,busy,reduced=false,onScrollTopChange,onSyncGlass,onError,
 }:NoticeListProps){
   const {notices}=state;
-  const action=useCallback((op:string,p?:unknown)=>{
-    void window.pet.invoke(op,p).catch(onError);
-  },[onError]);
+  const action=useCallback((op:string,p?:unknown):Promise<unknown>=>window.pet.invoke(op,p).catch(onError),[onError]);
 
   if(!notices.length)return null;
   const ordered=notices.slice().reverse();

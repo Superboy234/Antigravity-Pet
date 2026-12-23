@@ -74,6 +74,17 @@ function sameGlassRects(a:GlassRect[],b:GlassRect[]):boolean{
   return true;
 }
 
+// Swipe attributes of the front activity card. A permission card cannot be
+// swiped away, so swipe state must never hide it or drop its glass rect.
+export function frontCardSwipeAttrs(swipe:{swiping:boolean;exiting:boolean},isPermission:boolean){
+  const exiting=!isPermission&&swipe.exiting;
+  return {
+    'data-glass-id':exiting?undefined:'activity-front',
+    'data-swiping':!isPermission&&swipe.swiping?'true':undefined,
+    'data-dismissing':exiting?'true':undefined,
+  };
+}
+
 interface CardLayoutState {
   visible:boolean;
   width:number;
@@ -392,6 +403,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const activitySwipe=useSwipeDismiss({
     enabled:Boolean(activity&&!isPermission&&!replyOpen&&!isExpandedActivityStack),
     reduced,
+    resetKey:activity?.cid,
     onDismiss:handleDismissFront,
   });
 
@@ -795,13 +807,11 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         <section
           key={activity.cid}
           className={isPermission?'activity-card permission-card codex-glass glass':'activity-card codex-glass glass'}
-          data-glass-id={activitySwipe.exiting?undefined:'activity-front'}
           data-glass-radius="32"
           data-loading={isLoading?'true':undefined}
           data-active-count={totalStackCount}
           data-stackable={frontCanExpand?'true':undefined}
-          data-swiping={activitySwipe.swiping?'true':undefined}
-          data-dismissing={activitySwipe.exiting?'true':undefined}
+          {...frontCardSwipeAttrs(activitySwipe,isPermission)}
           style={!isPermission?activitySwipe.style:undefined}
           {...(!isPermission?activitySwipe.handlers:{})}>
           {!isPermission&&<button
