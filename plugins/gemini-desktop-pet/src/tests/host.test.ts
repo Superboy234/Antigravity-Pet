@@ -90,7 +90,10 @@ async function startManagedHost(bridgeSource?:string){
   quits:()=>lines('quits.txt'),
   lines,
   request(action:string,payload:object={}){
-   fs.writeFileSync(path.join(dataDir,'host-control','request.json'),JSON.stringify({id:'request',action,payload,at:Date.now()}));
+   // Renamed into place like the pet does it: the host deletes a request that it finds half-written, and never answers it.
+   const file=path.join(dataDir,'host-control','request.json');
+   fs.writeFileSync(file+'.tmp',JSON.stringify({id:'request',action,payload,at:Date.now()}));
+   fs.renameSync(file+'.tmp',file);
   },
   async result(){
    const file=path.join(dataDir,'host-control-results','request.json');

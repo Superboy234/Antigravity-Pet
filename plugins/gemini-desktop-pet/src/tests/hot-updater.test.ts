@@ -462,7 +462,10 @@ test('host.js enforces pending receipt guard, supports hotRestart, and auto-roll
       const ctlResDir=path.join(initial.dataDir,'host-control-results');
       fs.mkdirSync(ctlDir,{recursive:true});
       const ctlId='ctl-status-1';
-      fs.writeFileSync(path.join(ctlDir,ctlId+'.json'),JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
+      // Renamed into place like the pet does it: the host drops a request that it finds half-written.
+      const ctlFile=path.join(ctlDir,ctlId+'.json');
+      fs.writeFileSync(ctlFile+'.tmp',JSON.stringify({id:ctlId,action:'host-status',payload:{},at:Date.now()}));
+      fs.renameSync(ctlFile+'.tmp',ctlFile);
       let hostControlStatus=null;
       for(let i=0;i<500;i++){
        const f=path.join(ctlResDir,ctlId+'.json');
