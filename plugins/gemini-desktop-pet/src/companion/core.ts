@@ -685,12 +685,12 @@ export class CompanionCore {
     await this.loadHistory();
   }
   async editMemory(id: string, text: string) {
-    this.memory.edit(id, text);
+    this.memory.edit(id, text, this.clock());
     this.changed();
     if (this.memory.state.ruleSync) await this.refresh();
   }
   async forgetMemory(id: string) {
-    this.memory.forget(id);
+    this.memory.forget(id, this.clock());
     this.changed();
     if (this.memory.state.ruleSync) await this.refresh();
   }

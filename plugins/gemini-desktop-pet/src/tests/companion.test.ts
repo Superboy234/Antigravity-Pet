@@ -830,6 +830,49 @@ test('learned preferences survive chat removal and forgetting defeats replay, in
   assert.deepEqual(memory.recall('咖啡'), []);
 });
 
+test('a forgotten or edited memory can be taught again later while older turns stay suppressed', async () => {
+  let now = 0;
+  const conversationId = randomUUID();
+  const said = (at: number, text = '記住：週末想多休息') => ({conversationId,
+    turn:{id:randomUUID(), sequence:at, at, trigger:'native' as const, text, reply:'好'}});
+  const page = (...completed: CompanionEventPage['completed']): CompanionEventPage =>
+    ({epoch:randomUUID(), cursor:completed.length, revision:completed.length, completed});
+  for (const change of ['forget', 'edit'] as const) {
+    const {core, memory} = fixture(backend(), () => now);
+    const first = said(1000);
+    memory.consume(page(first), true);
+    now = 2000;
+    if (change === 'forget') await core.forgetMemory(first.turn.id);
+    else await core.editMemory(first.turn.id, '週末要早起');
+    const kept = change === 'forget' ? [] : ['週末要早起'];
+    const texts = () => memory.state.entries.map(entry => entry.text);
+    // A new epoch gives the old turn a new id.
+    memory.consume(page(said(1000), said(2000)), true);
+    assert.deepEqual(texts(), kept, change);
+    const backup = structuredClone(memory.state);
+    const again = said(3000);
+    memory.consume(page(said(1000), again), true);
+    assert.deepEqual(texts(), [...kept, '週末想多休息'], change);
+    assert.equal(memory.state.entries.at(-1)!.source.turnId, again.turn.id);
+
+    // The staged restore keeps the time of the latest suppression.
+    now = 4000;
+    await core.forgetMemory(again.turn.id);
+    assert.equal(isMemoryState(memory.state), true);
+    const restored = new MemoryService(repository(restoreMemorySnapshot(memory.state, backup, digest)), digest);
+    restored.consume(page(said(3500)), true);
+    assert.deepEqual(restored.state.entries.map(entry => entry.text), kept);
+    restored.consume(page(said(5000)), true);
+    assert.deepEqual(restored.state.entries.map(entry => entry.text), [...kept, '週末想多休息']);
+
+    // A file from an earlier version has no times, and its suppressions stay permanent.
+    const {suppressedAt: _, ...legacy} = memory.state as typeof memory.state & {suppressedAt?: unknown};
+    const old = new MemoryService(repository(legacy), digest);
+    old.consume(page(said(5000)), true);
+    assert.deepEqual(old.state.entries.map(entry => entry.text), kept);
+    core.dispose();
+  }
+});
 test('memory rule snapshots version learned, edited and forgotten entries without exporting chat identifiers', async () => {
   const state = repository(initialMemory());
   let memory = new MemoryService(state, digest);
