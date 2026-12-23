@@ -17,6 +17,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,migrate,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch} from './io';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
+import {requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -822,8 +823,8 @@ function miniBounds(mode?:string,composerHeight?:number){
  const y=Math.max(area.y,Math.min(toolbar.y+toolbar.height-height,area.y+area.height-height));
  return {x:bounds.x+x,y:bounds.y+y,width,height};
 }
-function openMini(cid?:string,fallbackDraft?:string){
- if(cid&&!UUID.test(cid))throw Error('Invalid conversation');
+function openMini(requested?:unknown,fallbackDraft?:string){
+ const cid=requestedConversation(requested);
  if(mini&&!mini.isDestroyed()){
   if(mini.isVisible()){
    if(miniReady&&!miniClosing)showAuxiliary(mini,'mini');
