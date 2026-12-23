@@ -306,7 +306,19 @@ export class EventHub extends EventEmitter {
     this.watcher=undefined;watcher.close();this.setHealth('inbox-watch',false,'polling-fallback');
    });
   }catch{this.setHealth('inbox-watch',false,'polling-fallback');}
+  this.removeAbandoned(dir);
   this.drain();this.poll=setInterval(()=>{this.drain();this.pollPublic();},1500);this.poll.unref();
+ }
+ // A hook killed between writing and renaming its event leaves the temporary
+ // file behind. Hooks live for seconds, so an hour-old one has no writer.
+ private removeAbandoned(dir:string){
+  try{
+   for(const name of fs.readdirSync(dir)){
+    if(!/^[a-zA-Z0-9-]+\.json\.[0-9a-f-]{36}\.tmp$/.test(name))continue;
+    const file=path.join(dir,name);
+    try{if(Date.now()-fs.statSync(file).mtimeMs>3600000)fs.unlinkSync(file);}catch{/* Retry on the next start. */}
+   }
+  }catch{/* An unreadable inbox is reported by drain(). */}
  }
  pollPublic(now=Date.now()){
   for(const [cid,c] of this.active){

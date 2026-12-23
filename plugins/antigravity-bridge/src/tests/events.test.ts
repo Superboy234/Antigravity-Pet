@@ -92,6 +92,14 @@ test('a hook backlog is examined once per file, not once per file and round, and
  }finally{hub.close();}
 });
 
+test('starting removes temporary files that killed hooks left in the inbox, but not one being written',()=>{
+ const data=createTestDirectory(),dir=path.join(data,'inbox'),hub=new EventHub(data,()=>({}));fs.mkdirSync(dir);
+ const abandoned='event-1.json.00000000-0000-4000-8000-000000000001.tmp',writing='event-2.json.00000000-0000-4000-8000-000000000002.tmp',foreign='notes.tmp';
+ for(const name of [abandoned,writing,foreign])fs.writeFileSync(path.join(dir,name),'{');
+ const old=Date.now()/1000-2*3600;for(const name of [abandoned,foreign])fs.utimesSync(path.join(dir,name),old,old);
+ try{hub.start();assert.deepEqual(fs.readdirSync(dir).sort(),[writing,foreign]);}finally{hub.close();}
+});
+
 test('bounded snapshots report an initial gap and include latest lifecycle without public content',()=>{
  const hub=new EventHub(createTestDirectory(),()=>({}));
  hub.accept({version:1,id:'start',cid,at:1000,event:'PreInvocation',source:'hook'});
