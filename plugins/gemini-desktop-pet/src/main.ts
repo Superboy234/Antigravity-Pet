@@ -17,7 +17,7 @@ import {pathToFileURL} from 'node:url';
 import {initial,migrate,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
 import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch} from './io';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
-import {addedNotice,replyMayUseComposer,requestedConversation} from './main-rules';
+import {addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
 import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
@@ -823,7 +823,7 @@ function miniBounds(mode?:string,composerHeight?:number){
  const y=Math.max(area.y,Math.min(toolbar.y+toolbar.height-height,area.y+area.height-height));
  return {x:bounds.x+x,y:bounds.y+y,width,height};
 }
-function openMini(requested?:unknown,fallbackDraft?:string){
+function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
  const cid=requestedConversation(requested);
  if(mini&&!mini.isDestroyed()){
   if(mini.isVisible()){
@@ -832,7 +832,8 @@ function openMini(requested?:unknown,fallbackDraft?:string){
    return;
   }
   endDrag();setMenuOpen(false);
-  if(cid!==undefined&&cid!==miniTarget&&!miniBusy){miniTarget=cid;miniCreateOperation=undefined;}
+  const target=composerTarget(miniTarget,{cid,fresh},miniBusy);
+  if(target!==miniTarget){miniTarget=target;miniCreateOperation=undefined;miniFallbackDraft=undefined;}
   if(fallbackDraft!==undefined)miniFallbackDraft=fallbackDraft;
   miniClosing=false;mini.setIgnoreMouseEvents(false);
   mini.setBounds(miniBounds(miniLastMode,miniLastHeight));
@@ -1348,7 +1349,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     if(op==='menu-close'){if(source===win||source===cardWin)dismissContextMenu();return;}
     if(op==='hide'){companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty();win.hide();syncCardWindow();updateTrayMenu();broadcast();return;}
     if(op==='settings'){endDrag();setMenuOpen(false);openSettings();broadcast();return;}
-    if(op==='chat'||op==='new'){openMini(p?.cid);return;}
+    if(op==='chat'||op==='new'){openMini(p?.cid,undefined,op==='new');return;}
     if(op==='toggle-notifications'){
       if(!miniActive()){
         const next=typeof p?.open==='boolean'?p.open:!noticeExpanded;
@@ -1433,6 +1434,8 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         return {ok:false,inFlight:true};
       }
       if(p?.keepDraft===true){
+        // Only drafts for other conversations are left, so this one is finished with.
+        if(p.finished===true){miniTarget=undefined;miniCreateOperation=undefined;miniFallbackDraft=undefined;}
         miniClosing=false;mini.setIgnoreMouseEvents(false);
         dcomp.hidePrefix('mini');
         mini.hide();

@@ -75,6 +75,16 @@ export function menuHoldsSend(menu:Menu,list:{typed:boolean;loaded:boolean;selec
 export function mergeFallbackDraft(current:string,fallback:string):string{
  return current.trim()?current.replace(/\n$/,'')+'\n'+fallback:fallback;
 }
+
+interface ComposerState {target?:string;receipt?:{operationId:string;status:string};}
+// Whether the mini chat now addresses another conversation than the one its draft
+// was written for. A new chat that has just been created is still the same one.
+export function draftBelongsElsewhere(before:ComposerState,now:ComposerState):boolean{
+ if(before.target===now.target)return false;
+ const created=before.target===undefined&&['pending','unknown'].includes(before.receipt?.status??'')&&
+  now.receipt?.operationId===before.receipt?.operationId&&now.receipt?.status==='confirmed';
+ return !created;
+}
 const composerClip=(radius:number)=>`inset(0px round ${radius}px)`;
 function toolbarClip(panel:HTMLElement,anchor:Rect,radius:number){
  const {width,height}=panel.getBoundingClientRect();
@@ -109,6 +119,8 @@ export function MiniView({data}:{data:any}){
  const generation=useRef(data.bridgeGeneration);
  const appliedMiniDraft=useRef<string|undefined>(typeof data.miniDraft==='string'&&data.miniDraft?data.miniDraft:undefined);
  const receipt=data.receipt as ChatReceipt|undefined;
+ const composer=useRef<ComposerState>({target:data.miniTarget,receipt});
+ const otherDrafts=useRef(new Map<string,{text:string;items:ContextItem[];project:Project|null}>());
  const panel=useRef<HTMLElement>(null);
  const opening=useRef<Animation|undefined>(undefined);
  const closing=useRef(false);
@@ -221,8 +233,9 @@ export function MiniView({data}:{data:any}){
     await exitClip.finished;
    }
   }finally{
-   const result=await run('mini-close',keepDraft?{keepDraft:true}:undefined).catch(()=>undefined);
-   if(keepDraft||result?.ok===false){
+   const keepOthers=!keepDraft&&otherDrafts.current.size>0;
+   const result=await run('mini-close',keepDraft?{keepDraft:true}:keepOthers?{keepDraft:true,finished:true}:undefined).catch(()=>undefined);
+   if(keepDraft||keepOthers||result?.ok===false){
     exitClip?.cancel();
     exitControls?.cancel();
     node.inert=false;
@@ -329,11 +342,25 @@ export function MiniView({data}:{data:any}){
   setMessage(event.code?attachmentMessage(event.code):'');
  }),[data.bridgeGeneration]);
 
+ // A draft belongs to one conversation. It is set aside before the composer is
+ // shown for another one, and returns with its own.
+ useLayoutEffect(()=>{
+  const before=composer.current,now={target:data.miniTarget as string|undefined,receipt};
+  composer.current=now;
+  if(!draftBelongsElsewhere(before,now))return;
+  if(hasDraft)otherDrafts.current.set(before.target??'new',{text,items,project});
+  const kept=otherDrafts.current.get(now.target??'new');
+  otherDrafts.current.delete(now.target??'new');
+  setText(kept?.text??'');setItems(kept?.items??[]);setProject(kept?.project??null);
+  setMessage('');setMenu(null);setPrompt(undefined);setQuery('');trigger.current=null;
+ },[data.miniTarget,receipt?.operationId,receipt?.status]);
+
  useLayoutEffect(()=>{
   if(generation.current===data.bridgeGeneration)return;
   generation.current=data.bridgeGeneration;
   if(items.length||prompt||importing)setMessage(attachmentMessage('attachment-reconnect'));
   setItems([]);setPrompt(undefined);setMenu(null);setResults(undefined);setImporting(false);trigger.current=null;
+  for(const draft of otherDrafts.current.values())draft.items=[];
  },[data.bridgeGeneration]);
 
  useEffect(()=>{

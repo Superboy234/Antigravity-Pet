@@ -8,6 +8,12 @@ export function requestedConversation(value:unknown):string|undefined{
  return value;
 }
 
+/** The conversation a hidden quick chat turns to when it is opened again. Plain
+ * opening returns to its draft; a new chat must not go to the previous conversation. */
+export function composerTarget(current:string|undefined,asked:{cid?:string;fresh?:boolean},busy:boolean):string|undefined{
+ return busy?current:asked.cid??(asked.fresh?undefined:current);
+}
+
 /** The notice an activity update just added. An update that only restores a known
  * state reports a change too, while the last notice is still the one before it. */
 export function addedNotice(notices:Notice[],prior:string|undefined):Notice|undefined{

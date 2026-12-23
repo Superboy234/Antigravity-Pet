@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {apply,initial,markUnconfirmed,reconcileActivity,type PetEvent} from '../core';
-import {addedNotice,replyMayUseComposer,requestedConversation} from '../main-rules';
+import {addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from '../main-rules';
 
 const cid='00000000-0000-4000-8000-000000000001';
 
@@ -41,4 +41,13 @@ test('a failed card reply never points another conversation\'s draft at its own 
  assert.equal(replyMayUseComposer({target:other},cid),false);
  assert.equal(replyMayUseComposer({target:undefined},cid),false);
  assert.equal(replyMayUseComposer({target:other},undefined),false);
+});
+
+test('a new chat never opens on the conversation of a hidden draft', () => {
+ const other='00000000-0000-4000-8000-000000000002';
+ assert.equal(composerTarget(cid,{fresh:true},false),undefined);
+ assert.equal(composerTarget(cid,{},false),cid);
+ assert.equal(composerTarget(cid,{cid:other},false),other);
+ assert.equal(composerTarget(cid,{fresh:true},true),cid);
+ assert.equal(composerTarget(cid,{cid:other},true),cid);
 });
