@@ -315,6 +315,8 @@ export function CompanionView({data, sendKey, avatarDataUri}: {data?: Snapshot; 
         sendRejectionText[data.sendRejection] ?? '訊息未送出。'}草稿已保留。</p>}
       {!data.pending && data.replyFailed && <p role="status">上一筆訊息未能完成。{data.draft && '草稿已保留。'}</p>}
       {data.conversationBusy && <p role="status">這段對話正在等待回覆，可以先編輯草稿。</p>}
+      {data.selected && !data.pending && !data.error && data.sendBlocked === 'persona-not-written' &&
+        <p role="status">角色設定尚未同步至 Antigravity，暫時無法傳送。請到「陪伴設定」按「儲存並同步角色指引」。</p>}
       {data.selected && <Composer key={data.selected} data={data} run={run} sendKey={sendKey}/>}
     </>}
   </div>;

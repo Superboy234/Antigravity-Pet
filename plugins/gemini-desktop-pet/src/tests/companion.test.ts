@@ -227,6 +227,37 @@ test('saved instructions stay local when the native connection has no persona ru
     assert.equal(core.settings.instructions, '叫我小雪');
   }
 });
+test('changing the persona reports why sending is blocked until the rule is written again', async () => {
+  const local = await backend().describe();
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  let written = 0;
+  const {core} = fixture(backend({
+    describe:async () => ({...local, kind:'antigravity', capabilities:{...local.capabilities,
+      persona:live, personaStatus:live, create:live, send:live, receipt:live}}),
+    containers:async () => [{id:containerId, kind:'antigravity', label:'QA'}],
+    applyPersona:async (_, persona) => {
+      written = persona.revision;
+      return {containerId, revision:written, state:'written'};
+    },
+    personaStatus:async (_, persona) => persona.revision === written ? {containerId, revision:written, state:'written'} : undefined,
+  }));
+  assert.equal(core.view().sendBlocked, undefined);
+  await core.refresh();
+  core.newChat();
+  assert.equal(core.view().sendBlocked, 'persona-not-written');
+  await core.applyPersona();
+  assert.equal(core.view().sendBlocked, undefined);
+  assert.equal(core.view().canSend, true);
+  for (const tone of ['playful', 'warm'] as const) {
+    core.configure({tone});
+    await core.refresh();
+    assert.equal(core.view().canSend, false);
+    assert.equal(core.view().sendBlocked, 'persona-not-written');
+  }
+  await core.applyPersona();
+  assert.equal(core.view().sendBlocked, undefined);
+  assert.equal(core.view().canSend, true);
+});
 test('native memory is only sent when the backend specifically supports verified memory context', async () => {
   const description = await backend().describe();
   const live = {supported:true, health:'ready', verification:'live-validated'} as const;

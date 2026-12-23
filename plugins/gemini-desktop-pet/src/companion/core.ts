@@ -75,6 +75,8 @@ export interface CompanionView {
   sendRejection?: string;
   conversationBusy: boolean;
   canSend: boolean;
+  /** Set when the user has to act before any chat can send. */
+  sendBlocked?: 'persona-not-written';
   canRemove: boolean;
   conversations: Array<{slot: string; title: string}>;
   turns: CompanionTurn[];
@@ -190,6 +192,9 @@ export class CompanionCore {
       sendRejection: slot && this.sendRejections.get(slot.id),
       conversationBusy: !!slot && !pending && this.conversationBusy(slot),
       canSend: !!slot && this.canSend(slot) && !pending && !this.queued.has(slot.id) && !this.conversationBusy(slot),
+      // Same conditions as applyPersona(), so the user can always follow the hint.
+      sendBlocked: this.nativePersona() && companionCan(this.backend, 'persona') && this.containers.length === 1 &&
+        this.personaWritten?.revision !== this.settings.revision ? 'persona-not-written' : undefined,
       canRemove: !!slot && this.canRemove(slot),
       conversations: this.state.slots.slice().reverse().map(row => ({
         slot: row.id, title: this.conversations.find(c => c.id === row.conversationId)?.title ?? (row.conversationId ? '已儲存對話' : '新對話'),
