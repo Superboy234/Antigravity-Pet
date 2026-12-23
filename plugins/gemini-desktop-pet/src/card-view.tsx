@@ -165,27 +165,23 @@ const emptyReply:ReplyDraft={text:'',error:'',sending:false};
 // reply box is open. A draft and its send result never leave their conversation:
 // what the box shows is always what was written for the conversation it sends to.
 // 'close' is the user putting the box away, 'hide' is the card being covered or
-// leaving. A reply that is still being sent outlives both, and when it cannot be
-// delivered its box opens again as soon as no other reply box is open.
+// leaving. A reply that is still being sent outlives both. Only 'open' ever opens
+// a box: a reply that cannot be delivered shows its error on the card until then.
 export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
   const {cid}=action;
   const draft=state.drafts[cid];
   const put=(next:ReplyDraft):ReplyState=>({...state,drafts:{...state.drafts,[cid]:next}});
-  const leave=(drafts:ReplyState['drafts']):ReplyState=>({
-    cid:state.cid===cid?Object.keys(drafts).find(id=>drafts[id].error)??null:state.cid,drafts,
-  });
+  const leave=(drafts:ReplyState['drafts']):ReplyState=>({cid:state.cid===cid?null:state.cid,drafts});
   switch(action.type){
     case 'open':return {...state,cid};
     case 'edit':return put({text:action.text,error:'',sending:false});
     case 'send':return put({...(draft??emptyReply),error:'',sending:true});
-    case 'failed':return draft?.sending
-      ?{...put({...draft,error:action.error,sending:false}),cid:state.cid??cid}
-      :state;
+    case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false}):state;
     case 'hide':
     case 'close':
     case 'sent':{
-      if(action.type==='sent'?!draft?.sending:action.type==='hide'&&draft?.error)return state;
-      if(action.type!=='sent'&&draft?.sending)return leave(state.drafts);
+      if(action.type==='sent'&&!draft?.sending)return state;
+      if(action.type!=='sent'&&draft?.sending||action.type==='hide'&&draft?.error)return leave(state.drafts);
       const {[cid]:_,...drafts}=state.drafts;
       return leave(drafts);
     }
@@ -211,6 +207,7 @@ interface ExpandedActivityRowProps {
   busy:boolean;
   reduced:boolean;
   replyOpen:boolean;
+  replyError?:string;
   onOpenReply:(cid:string)=>void;
   onCloseReply:()=>void;
   onDismiss:(item:ActivityItem)=>void;
@@ -219,8 +216,13 @@ interface ExpandedActivityRowProps {
   replyForm?:React.ReactNode;
 }
 
+// Shown whether or not the reply box is open, so that a late failure is noticed.
+function ReplyError({text}:{text?:string}){
+  return text?<p className="activity-reply-error" role="alert">{text}</p>:null;
+}
+
 function ExpandedActivityRow({
-  item,busy,reduced,replyOpen,onOpenReply,onCloseReply,onDismiss,onNavigate,onSyncGlass,replyForm,
+  item,busy,reduced,replyOpen,replyError,onOpenReply,onCloseReply,onDismiss,onNavigate,onSyncGlass,replyForm,
 }:ExpandedActivityRowProps){
   const isLoading=['thinking','working'].includes(item.status);
   const caption=item.answering?'正在提交回答…'
@@ -293,6 +295,7 @@ function ExpandedActivityRow({
       </div>
     </div>
     {replyOpen&&replyForm}
+    <ReplyError text={replyError}/>
   </article>;
 }
 
@@ -314,7 +317,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const [copiedCmd,setCopiedCmd]=useState(false);
   const [replies,dispatchReply]=useReducer(replyReducer,noReplies);
   const replyCid=replies.cid;
-  const replyError=(replyCid&&replies.drafts[replyCid]?.error)||'';
+  const replyErrors=Object.values(replies.drafts).map(draft=>draft.error).join('\n');
   const [dismissed,setDismissed]=useState<Record<string,string>>({});
   const [stackExpanded,setStackExpanded]=useState(false);
 
@@ -350,7 +353,10 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     setDismissed(prev=>dismissedAfter(prev,rawActivities));
   },[rawActivities]);
 
-  const activity=frontActivity(visibleActivities,replyCid);
+  // An undelivered reply brings its card to the front unless another one is being written.
+  const activity=frontActivity(visibleActivities,
+    replyCid??visibleActivities.find(item=>replies.drafts[item.cid]?.error)?.cid??null);
+  const activityError=activity&&replies.drafts[activity.cid]?.error;
   const question=activity?.question;
   const isPermission=Boolean(question);
   const isLoading=Boolean(activity&&!isPermission&&['thinking','working'].includes(activity.status));
@@ -790,7 +796,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       observer.disconnect();
     };
   },[visible,targetWidth,radius,menuOpen,Boolean(activity),visibleActivities.length,totalStackCount,
-    isPermission,replyOpen,replyError,showNotices,isExpandedActivityStack,notices.length,error,
+    isPermission,replyOpen,replyErrors,showNotices,isExpandedActivityStack,notices.length,error,
     reportLayout,reportGlassRects,syncGlassRects]);
 
   const busy=Boolean(data.openingActivityCid||data.openingNoticeId);
@@ -798,15 +804,14 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   // When notices are expanded, hide a duplicate non-permission front activity if its cid is already shown in notices.
   const showFrontActivity=Boolean(
     !data.miniOpen&&!menuOpen&&!isExpandedActivityStack&&activity&&
-    (!showNotices||isPermission||!notices.some((n:any)=>n.cid===activity.cid))
+    (!showNotices||isPermission||activityError||!notices.some((n:any)=>n.cid===activity.cid))
   );
   const backLayers=(showFrontActivity&&!showNotices&&!replyOpen)?Math.min(2,Math.max(0,totalStackCount-1)):0;
   const frontCanExpand=backLayers>0&&!isPermission&&!replyOpen;
 
   const renderInlineReply=(targetCid:string)=>{
-    const {text,error:sendError,sending}=replies.drafts[targetCid]??emptyReply;
-    return <>
-    <form
+    const {text,sending}=replies.drafts[targetCid]??emptyReply;
+    return <form
       className="activity-inline-reply"
       onSubmit={e=>{e.preventDefault();void handleSubmitReply(targetCid);}}>
       <textarea
@@ -842,9 +847,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
         disabled={sending||!text.trim()}>
         <Icon name="send" size={14}/>
       </button>
-    </form>
-    {sendError&&<p className="activity-reply-error" role="alert">{sendError}</p>}
-    </>;
+    </form>;
   };
 
   const mode=menuOpen?'menu':(showNotices||isExpandedActivityStack)?'notices':activity?'activity':'empty';
@@ -994,6 +997,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
           </div>}
 
           {!isPermission&&replyCid===activity.cid&&renderInlineReply(activity.cid)}
+          {!isPermission&&<ReplyError text={activityError}/>}
         </section>
       </div>
     </div>}
@@ -1027,6 +1031,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
             busy={busy}
             reduced={reduced}
             replyOpen={replyCid===item.cid}
+            replyError={replies.drafts[item.cid]?.error}
             onOpenReply={handleOpenReply}
             onCloseReply={()=>handleCloseReply(item.cid)}
             onDismiss={handleDismissItem}

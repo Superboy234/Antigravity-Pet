@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {frontActivity,noReplies,replyReducer,type ActivityItem,type ReplyAction} from '../card-view';
+import {createElement} from 'react';
+import {CardView,frontActivity,noReplies,replyReducer,type ActivityItem,type ReplyAction} from '../card-view';
+import {mountWindow} from './window-dom';
 
 const play = (...actions:ReplyAction[]) => actions.reduce(replyReducer,noReplies);
 const shown = (state:ReturnType<typeof play>) => state.cid===null?undefined:state.drafts[state.cid];
@@ -38,28 +40,78 @@ test('closing a reply box discards only its own draft', () => {
   assert.deepEqual(closed.drafts,{});
 });
 
-test('a reply whose card is covered or closed while sending returns with its text when the send fails', () => {
+test('a reply put away while sending keeps its text and error when the send fails, and stays closed', () => {
   const failed = {text:'for A',error:'refused',sending:false};
   for(const type of ['hide','close'] as const){
-    const covered = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'for A'},{type:'send',cid:'a'},{type,cid:'a'});
-    const back = replyReducer(covered,{type:'failed',cid:'a',error:'refused'});
-    assert.equal(back.cid,'a');
-    assert.deepEqual(shown(back),failed);
-    // The mini chat or menu is still open: the undelivered text waits for its card.
-    assert.equal(replyReducer(back,{type:'hide',cid:'a'}),back);
-    assert.deepEqual(replyReducer(back,{type:'close',cid:'a'}),noReplies);
-    assert.deepEqual(replyReducer(covered,{type:'sent',cid:'a'}),noReplies);
+    const away = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'for A'},{type:'send',cid:'a'},{type,cid:'a'});
+    assert.equal(away.cid,null);
+    const back = replyReducer(away,{type:'failed',cid:'a',error:'refused'});
+    assert.equal(back.cid,null);
+    assert.deepEqual(back.drafts.a,failed);
+    const reopened = replyReducer(back,{type:'open',cid:'a'});
+    assert.deepEqual(shown(reopened),failed);
+    assert.deepEqual(replyReducer(reopened,{type:'hide',cid:'a'}),back);
+    assert.deepEqual(replyReducer(away,{type:'sent',cid:'a'}),noReplies);
   }
 });
 
-test('an undelivered reply waits until the reply box of another conversation is closed', () => {
+test('an undelivered reply never opens its box when another reply box is closed', () => {
   const state = play({type:'open',cid:'a'},{type:'edit',cid:'a',text:'for A'},{type:'send',cid:'a'},{type:'close',cid:'a'},
     {type:'open',cid:'b'},{type:'edit',cid:'b',text:'for B'},{type:'failed',cid:'a',error:'refused'});
   assert.equal(state.cid,'b');
   assert.deepEqual(shown(state),{text:'for B',error:'',sending:false});
   const next = replyReducer(state,{type:'close',cid:'b'});
-  assert.equal(next.cid,'a');
-  assert.equal(shown(next)?.text,'for A');
+  assert.equal(next.cid,null);
+  assert.equal(next.drafts.a.text,'for A');
+});
+
+const item = (cid:string):ActivityItem => ({cid,status:'working',title:cid});
+
+/** Mounts the real card. `finish` answers the reply being sent; `focus` lists the card-focus requests. */
+async function mountCard(...cids:string[]) {
+  const focus:boolean[] = [];
+  let finish:(result:unknown)=>void = () => {};
+  const view = await mountWindow((operation,value) => {
+    if(operation==='card-focus')focus.push(value.focusable);
+    if(operation==='inline-reply')return new Promise(resolve => { finish = resolve; });
+  });
+  const show = (activities:ActivityItem[],extra={}) => view.render(createElement(CardView,{onError(){},data:{
+    state:{settings:{notifications:true},notices:[]},activities,...extra}}));
+  await show(cids.map(item));
+  return {...view,focus,show,finish:(result:unknown) => view.settle(() => finish(result))};
+}
+
+test('a late send failure is shown on the closed card without taking the focus', async () => {
+  const view = await mountCard('a','b');
+  await view.press('追問回覆');
+  await view.type(view.field()!,'for A');
+  await view.submit(view.field()!);
+  await view.emit('outside');
+  assert.equal(view.fields(),0);
+  // Another task has moved to the front by the time the result arrives.
+  await view.show([item('b'),item('a')]);
+  await view.finish({ok:false,error:'refused'});
+  assert.equal(view.fields(),0);
+  assert.deepEqual(view.focus,[false,true,false]);
+  assert.deepEqual(view.alerts(),['refused']);
+  assert.equal(view.host.all('STRONG')[0].textContent,'a');
+
+  await view.press('追問回覆');
+  assert.equal(view.field()!.props.value,'for A');
+  assert.deepEqual(view.alerts(),['refused']);
+  await view.unmount();
+});
+
+test('a send failure while the reply box is open is shown in the box', async () => {
+  const view = await mountCard('a');
+  await view.press('追問回覆');
+  await view.type(view.field()!,'for A');
+  await view.submit(view.field()!);
+  await view.finish({ok:false,error:'refused'});
+  assert.equal(view.field()!.props.value,'for A');
+  assert.deepEqual(view.alerts(),['refused']);
+  assert.deepEqual(view.focus,[false,true]);
+  await view.unmount();
 });
 
 test('covering a card whose reply was never sent closes the reply as before', () => {
