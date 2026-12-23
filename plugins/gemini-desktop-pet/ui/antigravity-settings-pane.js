@@ -3,10 +3,20 @@
  * Styled after Codex native Pets & Settings design language with star-cat avatar branding.
  * Coexists cleanly with native tabs, Codex Theme (#ag-settings-nav-divider), and CLI Sync.
  */
-(() => {
+(function installSettingsPane() {
   'use strict';
 
-  if (typeof document === 'undefined' || !document.documentElement) {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  if (!document.body) {
+    // After a page reload this script runs before the document is parsed: there is nothing to observe yet.
+    if (typeof window.__gpSettingsCleanup === 'function') window.__gpSettingsCleanup();
+    document.addEventListener('DOMContentLoaded', installSettingsPane, { once: true });
+    window.__gpSettingsCleanup = () => {
+      document.removeEventListener('DOMContentLoaded', installSettingsPane);
+      delete window.__gpSettingsCleanup;
+    };
     return;
   }
 
@@ -2737,7 +2747,7 @@
         })
       : null;
 
-  if (observer && document.body) {
+  if (observer) {
     observer.observe(document.body, { childList: true, subtree: true });
   }
   document.addEventListener('click', onDocClick, true);
