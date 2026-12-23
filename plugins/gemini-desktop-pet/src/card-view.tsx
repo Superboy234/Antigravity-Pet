@@ -89,7 +89,14 @@ export function cardStack(activities:ActivityItem[],noticeCids:string[],noticeCo
       total++;
     }
   }
-  return {total,expand:noticeCount>0?'notifications':activities.length>1?'stack':'none'};
+  return {total,expand:noticeCount>0?'notifications':activities.length>1&&!activities[0].question?'stack':'none'};
+}
+
+// Whether the expanded activity list takes the place of the front card.
+// `covered` is true while the mini chat, the menu or the notice list is shown.
+// Its rows have no answer buttons, so a question or permission card stays in front.
+export function expandedStackShown(stackExpanded:boolean,activities:ActivityItem[],covered:boolean):boolean{
+  return !covered&&stackExpanded&&activities.length>1&&!activities[0].question;
 }
 
 // Swipe attributes of the front activity card. A permission card cannot be
@@ -268,14 +275,15 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     [visibleActivities,notices,noticeCount]);
   const totalStackCount=stack.total;
 
-  // Collapse local activity stack automatically if <= 1 activity or switching to menu/mini/notices.
+  // Collapse local activity stack automatically if <= 1 activity, a question takes the front,
+  // or switching to menu/mini/notices.
   useEffect(()=>{
-    if(data.miniOpen||menuOpen||showNotices||visibleActivities.length<=1){
+    if(data.miniOpen||menuOpen||showNotices||isPermission||visibleActivities.length<=1){
       setStackExpanded(false);
     }
-  },[data.miniOpen,menuOpen,showNotices,visibleActivities.length]);
+  },[data.miniOpen,menuOpen,showNotices,isPermission,visibleActivities.length]);
 
-  const isExpandedActivityStack=!data.miniOpen&&!menuOpen&&!showNotices&&stackExpanded&&visibleActivities.length>1;
+  const isExpandedActivityStack=expandedStackShown(stackExpanded,visibleActivities,Boolean(data.miniOpen||menuOpen||showNotices));
   const replyOpen=Boolean(replyCid&&visibleActivities.some(item=>item.cid===replyCid&&!item.question));
 
   // Close inline reply if the target activity disappears or switches to menu/permission/mini.
