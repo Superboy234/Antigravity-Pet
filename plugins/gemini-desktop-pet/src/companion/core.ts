@@ -101,6 +101,8 @@ export class CompanionCore {
   private historySync = false;
   private loading?: Promise<void>;
   private sending = new Set<string>();
+  /** Slots whose text message waits for the current native poll. */
+  private queued = new Set<string>();
   private liveOperations = new Set<string>();
   private liveReplies = new Set<string>();
   private sendRejections = new Map<string, string>();
@@ -180,11 +182,12 @@ export class CompanionCore {
       settings: this.settings, backend: this.backend, error: this.error, selected: slot?.id, draft: slot?.draft ?? '',
       personaWritten: this.personaWritten?.revision === this.settings.revision ? this.personaWritten : undefined,
       memoryRule: this.memoryRuleView(),
-      pending: pending ? (pending.unknown || !this.sending.has(pending.id) && !companionCan(this.backend, 'receipt') ? 'unknown' : 'sending') : undefined,
+      pending: pending ? (pending.unknown || !this.sending.has(pending.id) && !companionCan(this.backend, 'receipt') ? 'unknown' : 'sending') :
+        slot && this.queued.has(slot.id) ? 'sending' : undefined,
       replyFailed: slot?.replyFailed,
       sendRejection: slot && this.sendRejections.get(slot.id),
       conversationBusy: !!slot && !pending && this.conversationBusy(slot),
-      canSend: !!slot && this.canSend(slot) && !pending && !this.conversationBusy(slot),
+      canSend: !!slot && this.canSend(slot) && !pending && !this.queued.has(slot.id) && !this.conversationBusy(slot),
       canRemove: !!slot && this.canRemove(slot),
       conversations: this.state.slots.slice().reverse().map(row => ({
         slot: row.id, title: this.conversations.find(c => c.id === row.conversationId)?.title ?? (row.conversationId ? '已儲存對話' : '新對話'),
@@ -556,18 +559,34 @@ export class CompanionCore {
     this.historySync ||= page.completed.length > 0;
   }
   send(id: string) { return this.sendTurn(id, 'text'); }
+  private turnTarget(slot: Slot): TurnInput['target'] {
+    const target = slot.conversationId ? {conversationId: slot.conversationId} : this.containers[0] && {containerId: this.containers[0].id};
+    if (!target || !this.canSend(slot)) throw Error('目前無法傳送，草稿已保留');
+    if (this.conversationBusy(slot)) throw Error('對話正在處理上一筆訊息');
+    return target;
+  }
   private async sendTurn(id: string, trigger: TurnInput['trigger'], automaticText?: string,
     schedule?: CompanionState['schedule']) {
     if (this.disposed) return;
     const row = this.slot(id);
     const text = (trigger === 'text' ? row.draft : automaticText ?? '').trim();
-    if (!text || row.pending) return;
+    if (!text || row.pending || this.queued.has(id)) return;
     if (trigger !== 'text' && (!row.conversationId || !this.canSendAutomatic())) return;
-    const target = row.conversationId ? {conversationId: row.conversationId} : this.containers[0] && {containerId: this.containers[0].id};
-    if (!target || !this.canSend(row)) {
-      throw Error('目前無法傳送，草稿已保留');
+    let target = this.turnTarget(row);
+    if (trigger === 'text' && this.backend?.kind === 'antigravity' && this.loading) {
+      // The native adapter rejects a submission while a poll is reading. Send this draft version once the poll ends.
+      this.queued.add(id);
+      this.changed();
+      try {
+        while (this.loading) await this.loading.catch(() => {});
+        if (this.disposed) return;
+        target = this.turnTarget(this.slot(id));
+      } catch (error) {
+        this.queued.delete(id);
+        this.changed();
+        throw error;
+      } finally { this.queued.delete(id); }
     }
-    if (this.conversationBusy(row)) throw Error('對話正在處理上一筆訊息');
     const {tone, instructions, revision} = this.settings;
     const operationId = this.id();
     let memories: string[] = [];
@@ -653,7 +672,7 @@ export class CompanionCore {
   private automaticTarget(context: IdleContext) {
     const slot = this.selected();
     if (!slot?.conversationId || slot.draft || !this.caughtUp || !this.settings.enabled ||
-        !context.visible || context.blocked || context.editing || this.hasPendingOperation ||
+        !context.visible || context.blocked || context.editing || this.hasPendingOperation || this.queued.size ||
         !this.canSendAutomatic() || !this.canSend(slot) || this.conversationBusy(slot)) return;
     return slot;
   }

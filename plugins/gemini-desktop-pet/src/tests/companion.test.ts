@@ -1421,6 +1421,68 @@ test('native touch waits out an overlapping poll only while the original interac
   }
 });
 
+test('a text message sent during a native poll waits for it and is submitted exactly once', async () => {
+  const live = {supported:true, health:'ready', verification:'live-validated'} as const;
+  const base = await backend().describe();
+  const description: CompanionDescription = {...base, kind:'antigravity', capabilities:{...base.capabilities,
+    history:live, events:live, sync:live, send:live, receipt:live,
+    persona:{supported:false, health:'unavailable', verification:'unverified'}}};
+  const conversation = {id:randomUUID(), nativeCid:randomUUID(), containerId, title:'碎碎念', updatedAt:0};
+
+  for (const change of ['none', 'edit', 'native-busy', 'dispose'] as const) {
+    let busy = false;
+    let polling = false;
+    let hold: {entered: () => void; finish: Promise<void>} | undefined;
+    const seen: string[] = [];
+    const {core, store} = fixture(backend({
+      describe:async () => description,
+      list:async () => {
+        if (hold) {
+          polling = true;
+          hold.entered();
+          await hold.finish;
+          hold = undefined;
+          polling = false;
+        }
+        return [{...conversation, busy}];
+      },
+      submit:async (operationId, input) => {
+        seen.push(input.text);
+        if (polling) throw new BackendError('client-busy');
+        return {operationId, conversationId:conversation.id, turnId:randomUUID(), phase:'finished', status:'confirmed'};
+      },
+    }));
+    await core.refresh();
+    const slot = core.view().conversations[0].slot;
+    await core.select(slot);
+    core.draft(slot, '輪詢中送出');
+
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => {entered = resolve;});
+    hold = {entered, finish:new Promise<void>(resolve => {release = resolve;})};
+    const poll = core.refresh();
+    await started;
+    const sending = core.send(slot);
+    const repeat = core.send(slot);
+    const outcome = Promise.allSettled([sending, repeat]);
+    assert.deepEqual(seen, [], change);
+    assert.equal(core.view().pending, 'sending');
+    assert.equal(core.view().canSend, false);
+    if (change === 'edit') core.draft(slot, '下一筆草稿');
+    if (change === 'native-busy') busy = true;
+    if (change === 'dispose') core.dispose();
+    release();
+    await poll;
+    const [first, second] = await outcome;
+    assert.equal(second.status, 'fulfilled');
+    assert.equal(first.status, change === 'native-busy' ? 'rejected' : 'fulfilled');
+    const sent = change === 'none' || change === 'edit';
+    assert.deepEqual(seen, sent ? ['輪詢中送出'] : [], change);
+    assert.equal(store.get().slots[0].draft, change === 'none' ? '' : change === 'edit' ? '下一筆草稿' : '輪詢中送出');
+    assert.equal(core.view().pending, undefined);
+    assert.equal(core.view().sendRejection, undefined);
+  }
+});
 test('native automatic turns require their own verified capability and do not create memories', async () => {
   const id = randomUUID();
   const nativeCid = randomUUID();
