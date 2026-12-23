@@ -177,7 +177,10 @@ export function apply(s:PetState,e:PetEvent,foregroundCid?:string):boolean {
     e.tool?`工具：${e.tool.slice(0,140)}`:e.public?e.public.replace(/\s+/g,' ').slice(0,180):c.state==='done'?'工作已完成':c.state==='error'?'工作發生錯誤':'思考中';
   if(['error','waiting'].includes(c.state)&&previous!==c.state){c.attentionAt=e.at;if(foregroundCid===c.cid)c.handledAt=e.at;}
   if(previous!==c.state)addNotice(s,c,e.at,e.id,foregroundCid);
-  if(!s.trackedCid&&['working','thinking'].includes(c.state))s.trackedCid=c.cid;
+  if(['working','thinking'].includes(c.state)){
+   const tracked=s.conversations[s.trackedCid??''];
+   if(!tracked||['done','error','idle'].includes(tracked.state))s.trackedCid=c.cid;
+  }
   c.history=[...c.history,{at:e.at,text:c.caption,source:e.source}].slice(-40);return true;
 }
 export function notificationIds(s:PetState,cid:string){return s.notices.filter(n=>n.cid===cid).map(n=>n.id);}
@@ -194,8 +197,12 @@ export function activities(s:PetState):Conversation[]{return Object.values(s.con
 export function preferred(s:PetState,all=activities(s)):Conversation|undefined{
  const urgent=all.find(c=>['waiting','error'].includes(c.state)&&(c.attentionAt??c.at)>(c.handledAt??0));
  if(urgent)return urgent;
- return all.find(c=>c.cid===s.trackedCid&&['working','thinking','unknown'].includes(c.state))??
-  all.find(c=>['working','thinking','unknown'].includes(c.state))??all[0];
+ // An unconfirmed target must not hide work that is known to be running.
+ for(const states of [['working','thinking'],['unknown']]){
+  const candidates=all.filter(c=>states.includes(c.state));
+  if(candidates.length)return candidates.find(c=>c.cid===s.trackedCid)??candidates[0];
+ }
+ return all[0];
 }
 // Keep this projection local to a synchronous update. Conversation objects are mutable.
 export function activitySummary(s:PetState){

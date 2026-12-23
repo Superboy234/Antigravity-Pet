@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {initial,apply,activities,migrate,ActionScheduler,validateCharacter,Character,PetEvent} from '../core';import {transform} from '../hook';
+import test from 'node:test';import assert from 'node:assert/strict';import {initial,apply,activities,activitySummary,markUnconfirmed,migrate,preferred,ActionScheduler,validateCharacter,Character,PetEvent} from '../core';import {transform} from '../hook';
 const cid='57e2d580-df43-4eda-b90f-a05b06594033';let seq=0;
 function event(extra:Partial<PetEvent>={}):PetEvent{return {version:1,id:String(++seq),cid,at:Date.now()+seq,event:'PreInvocation',source:'hook',...extra};}
 const character:Character={apiVersion:1,id:'test',name:'Test',image:'assets/test.png',columns:2,rows:2,cellWidth:100,cellHeight:100,anchor:[.5,1],hitbox:[0,0,1,1],fallback:'idle',actions:{idle:{frames:[0,1],fps:5,loop:true},wave:{frames:[2,3],fps:5,loop:false},waiting:{frames:[0],fps:5,loop:true}}};
@@ -46,4 +46,30 @@ test('an undeclared action is still a caller error, and playAction still throws 
  a.setActivity('waiting');
  assert.throws(()=>a.requestAction('exec'),/角色未宣告此動作/);
  assert.throws(()=>a.playAction('wave',1),/優先顯示待處理狀態/);
+});
+test('an unconfirmed tracked target yields to work in progress and is kept when nothing else runs',()=>{
+ const second='9c65da71-b4c2-4ef0-961a-b5a3c853a725',s=initial();
+ apply(s,event());apply(s,event({cid:second}));
+ markUnconfirmed(s);
+ assert.equal(s.trackedCid,cid);
+ assert.equal(preferred(s)?.cid,cid);
+ apply(s,event({cid:second,event:'PreToolUse',tool:'read_file'}));
+ assert.equal(preferred(s)?.cid,second);
+ assert.equal(activitySummary(s).primary?.state,'working');
+ apply(s,event());
+ assert.equal(preferred(s)?.cid,cid);
+});
+test('a finished tracked target hands over to the next working conversation',()=>{
+ const second='9c65da71-b4c2-4ef0-961a-b5a3c853a725',third='00000000-0000-4000-8000-000000000003',s=initial();
+ apply(s,event());apply(s,event({event:'Stop',fullyIdle:true}));
+ apply(s,event({cid:second}));
+ assert.equal(s.trackedCid,second);
+ apply(s,event({cid:third}));
+ assert.equal(preferred(s)?.cid,second);
+ // A question does not end the tracked work.
+ apply(s,event({cid:second,event:'PreToolUse',tool:'request_user_input'}));
+ apply(s,event({cid:third}));
+ apply(s,event({cid:second,event:'PostToolUse'}));
+ apply(s,event({cid:third}));
+ assert.equal(preferred(s)?.cid,second);
 });
