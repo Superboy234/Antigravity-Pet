@@ -652,6 +652,7 @@ export class CompanionCore {
     this.interact();
     const slot = this.automaticTarget(context());
     const now = this.clock();
+    this.lastTouch = Math.min(this.lastTouch, now);
     if (!slot || now - this.lastTouch < 60000) return;
     if (this.backend?.kind === 'antigravity' && this.loading) {
       const personaRevision = this.settings.revision;
@@ -681,6 +682,9 @@ export class CompanionCore {
     const now = this.clock(), time = new Date(now), minutes = time.getHours() * 60 + time.getMinutes();
     const quiet = quietFrom < quietTo ? minutes >= quietFrom && minutes < quietTo :
       quietFrom > quietTo && (minutes >= quietFrom || minutes < quietTo);
+    // After the wall clock is set back, wait from now instead of until it catches up.
+    this.lastInteraction = Math.min(this.lastInteraction, now);
+    if (this.state.schedule.last > now) this.update(state => { state.schedule.last = now; });
     const day = [time.getFullYear(), time.getMonth() + 1, time.getDate()].map(n => String(n).padStart(2, '0')).join('-');
     const previous = this.state.schedule;
     const count = previous.day === day ? previous.count : 0;

@@ -1155,6 +1155,53 @@ test('proactive quota survives a same-day restart and resets on the next local d
   restored.dispose();
 });
 
+test('automatic messages resume after one interval when a fast wall clock is set back', async () => {
+  const minute = 60000;
+  let now = +new Date(2026, 10, 15, 12, 0);
+  const conversationId = randomUUID();
+  const deliveries: Array<[string, number]> = [];
+  const transport = backend({
+    list: async () => [{id: conversationId, containerId, title: '碎碎念', updatedAt: 0}],
+    submit: async (operationId, input) => {
+      deliveries.push([input.trigger, now]);
+      return {operationId, conversationId, turnId: randomUUID(), phase: 'finished', status: 'confirmed'};
+    },
+  });
+  const {core, store, memory} = fixture(transport, () => now);
+  await core.refresh();
+  await core.select(core.view().conversations[0].slot);
+  core.configure({enabled: true, proactive: true});
+  await core.touch('head', () => ready);
+  now += 30 * minute;
+  await core.tick(ready);
+  assert.deepEqual(deliveries.splice(0).map(([trigger]) => trigger), ['touch', 'proactive']);
+
+  // The saved schedule and the in-memory timestamps are now a day ahead.
+  now = +new Date(2026, 10, 14, 12, 0);
+  await core.tick(ready);
+  assert.equal(deliveries.length, 0);
+  now += 30 * minute;
+  await core.tick(ready);
+  assert.deepEqual(deliveries, [['proactive', now]]);
+  await core.touch('head', () => ready);
+  now += minute;
+  await core.touch('head', () => ready);
+  assert.deepEqual(deliveries.splice(0).map(([trigger]) => trigger), ['proactive', 'touch']);
+  core.dispose();
+
+  // A restart only has the saved schedule.
+  store.put({...store.get(), schedule: {day: '2026-11-15', count: 1, last: +new Date(2026, 10, 15, 12, 0)}});
+  const restored = new CompanionCore(store, memory, transport, () => now, randomUUID, () => {}, () => {});
+  await restored.refresh();
+  await restored.tick(ready);
+  assert.equal(deliveries.length, 0);
+  now += 30 * minute;
+  await restored.tick(ready);
+  assert.deepEqual(deliveries, [['proactive', now]]);
+  assert.deepEqual(store.get().schedule, {day: '2026-11-14', count: 1, last: now});
+  restored.dispose();
+});
+
 test('a receipt finished between scheduler checks starts a fresh interval before proactive delivery', async () => {
   const minute = 60000;
   let now = +new Date(2026, 10, 14, 12, 0);
