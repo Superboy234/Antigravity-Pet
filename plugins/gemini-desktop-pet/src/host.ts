@@ -354,6 +354,8 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
  let changedFiles:string[]|undefined;
  try{
   await retireChild(child);
+  // stop() arrived while the old child was quitting: change no files and start nothing on the way out.
+  if(ending)return {ok:false,error:'桌寵主管正在關閉'};
   if(mode==='update'){
    const synced=updater.syncFromSource(root,sourceDir,DATA);
    if(!synced.ok){
@@ -372,9 +374,12 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   bootId=nextBootId();
   const started=await spawnAndVerifyChild();
   if(!started.ok){
+   // Interrupted by stop(), which already asked the new child to quit. That is no evidence against the new version.
+   if(ending)return {ok:false,error:'桌寵主管正在關閉'};
    if(mode==='update'){
     await delay(250);
     const rb=updater.rollbackFromBackup(root,DATA);
+    if(ending)return {ok:false,rolledBack:rb.ok,error:'桌寵主管正在關閉'};
     bootId=nextBootId();
     const recovered=await spawnAndVerifyChild();
     const freshUpdater=getHotUpdater(true);
@@ -407,6 +412,8 @@ async function performHotCycle(mode:'restart'|'update'|'rollback',options?:{sour
   return {ok:false,error:(error as Error).message};
  }finally{
   restarting=false;
+  // The exit of a child is ignored while restarting, so nobody else ends the host if the last one is already gone.
+  if(ending&&!isChildAlive())exitHost(exitCode);
  }
 }
 
