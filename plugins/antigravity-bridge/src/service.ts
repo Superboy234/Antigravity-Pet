@@ -13,6 +13,7 @@ import {conversationRoute,listProjects,localProject,OUTSIDE_PROJECT} from './pro
 import {startConversation,verifyCreatedRoute,registerConversation} from './conversation-create';
 import path from 'node:path';import {randomUUID} from 'node:crypto';import {LocalRpc} from './rpc';import {ContextStore,ImageBytes,RpcClient,VideoBytes} from './context';import {EventHub} from './events';import {read} from './storage';import {OperationJournal} from './journal';import {Capabilities,Capability,CapabilityName,BridgeRequest,BridgeResult,FileTransferSource,OperationPhase,SendInput,UUID,assertSend,result} from './protocol';
 type Checkpoint=(phase:OperationPhase,cid?:string)=>void;
+const publicCode=(code:string)=>/^[a-z0-9-]{1,100}$/.test(code)?code:'operation-failed';
 export interface Platform {
  open(cid?:string,readProject?:()=>Promise<string|undefined>,allowHistory?:boolean):Promise<{observedAt:number}>;
  foreground():Promise<void>;observe():Promise<any>;available():boolean;
@@ -108,7 +109,7 @@ export class BridgeService {
  }
  private allow(name:CapabilityName){return this.capabilities().capabilities[name]?.state==='available'||this.legacyValidation&&name!==BROWSER_PROOF&&this.nativeReady;}
  async handle(request:BridgeRequest,owner:string,signal?:AbortSignal):Promise<BridgeResult>{
-  const action=async(checkpoint?:Checkpoint)=>{try{return await this.execute(request,owner,signal,checkpoint);}catch(e){const code=(e as Error).message;return result(request.id,/timeout|result-unknown/.test(code)?'unknown':'failed',/^[a-z0-9-]{1,100}$/.test(code)?code:'operation-failed');}};
+  const action=async(checkpoint?:Checkpoint)=>{try{return await this.execute(request,owner,signal,checkpoint);}catch(e){const code=(e as Error).message;return result(request.id,/timeout|result-unknown/.test(code)?'unknown':'failed',publicCode(code));}};
   return ['chat.create','chat.send'].includes(request.op)?this.journal.run(request,action):action();
  }
  private async execute(r:BridgeRequest,owner:string,signal?:AbortSignal,checkpoint?:Checkpoint):Promise<BridgeResult>{const p=r.params as any;
@@ -280,7 +281,9 @@ export class BridgeService {
    checkpoint('sending',cid);messageAttempted=true;
    try{await this.rpc.call('SendUserCascadeMessage',{cascadeId:cid,cascadeConfig:nativeConfig,items:[...context.items,{text:input.text}],...(media.length?{media}:{})},40000);}catch{return result(id,'unknown','send-result-unknown',{cid});}
    return result(id,'confirmed','accepted-by-antigravity',{cid});
-  }catch(e){if(createAttempted)return cid?result(id,'unknown','created-send-unconfirmed',{cid}):result(id,'unknown','create-result-unknown');throw e;}
+  }catch(e){if(createAttempted)return cid?result(id,'unknown','created-send-unconfirmed',{cid}):result(id,'unknown','create-result-unknown');
+   // Neither the conversation nor the message was dispatched, so even a timeout is a definite failure.
+   return result(id,'failed',publicCode((e as Error).message));}
   finally{
    // An unconfirmed send may already reference these artifacts.
    if(!messageAttempted&&stagedUris.size)await Promise.allSettled([...stagedUris].map(async uri=>this.rpc.call('DeleteMediaArtifact',{uri},1500)));

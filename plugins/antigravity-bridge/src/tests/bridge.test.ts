@@ -403,3 +403,31 @@ test('live proof requires matching App and bridge versions, and health loss disa
  const proof={apiVersion:1,bridgeVersion:'0.3.0',appVersion:'2.29.0',appHash:DESKTOP_229_HASH,capabilities:['chat.send','chat.createOutside']};const file=path.join(data,'validated-capabilities.json');
  try{fs.writeFileSync(file,JSON.stringify(proof));assert.equal(service.capabilities().capabilities['chat.send'].state,'available');fs.writeFileSync(file,JSON.stringify({...proof,bridgeVersion:'0.4.0'}));assert.equal(service.capabilities().capabilities['chat.send'].state,'unverified');fs.writeFileSync(file,JSON.stringify({...proof,appHash:'wrong'}));assert.equal(service.capabilities().capabilities['chat.createOutside'].state,'unverified');fs.writeFileSync(file,JSON.stringify(proof));healthy=false;await service.refreshNative();assert.equal(service.capabilities().capabilities['chat.send'].state,'unavailable');assert.equal(service.capabilities().capabilities['chat.send'].transport,'native-rpc');}finally{service.close();}
 });
+
+test('a timeout before anything is dispatched is a definite failure, a timeout while creating stays unknown',async()=>{
+ const dispatched:string[]=[];
+ let slow='';
+ const rpc={configured:true,async call(method:string){
+  if(['StartCascade','SendUserCascadeMessage'].includes(method))dispatched.push(method);
+  if(method===slow)throw Error('rpc-timeout');
+  if(method==='ListProjects')return {projectIds:[]};
+  if(method==='GetConversationMetadata')return {metadata:{projectId:'outside-of-project'}};
+  if(method==='GetUserSettings')return {userSettings:{lastSelectedCascadeModel:246}};
+  return {};
+ }};
+ const service=new BridgeService(temp(),rpc as any,undefined,true,async()=>DESKTOP_229_HASH);
+ await service.initialize();
+ const run=async(op:'chat.send'|'chat.create',params:unknown)=>{
+  const request=req(op,params),answer=await service.handle(request,'owner');
+  const receipt=(await service.handle(req('chat.receipt',{operationId:request.id}),'owner')).value as {status:string;phase:string};
+  return [answer.status,answer.code,receipt.status,receipt.phase,dispatched.splice(0)];
+ };
+ try{
+  slow='GetConversationMetadata';
+  assert.deepEqual(await run('chat.send',{cid,text:'fixture'}),['failed','rpc-timeout','failed','finished',[]]);
+  slow='StartCascade';
+  assert.deepEqual(await run('chat.create',{text:'fixture'}),['unknown','create-result-unknown','unknown','creating',['StartCascade']]);
+  slow='SendUserCascadeMessage';
+  assert.deepEqual(await run('chat.send',{cid,text:'fixture'}),['unknown','send-result-unknown','unknown','sending',['SendUserCascadeMessage']]);
+ }finally{service.close();}
+});
