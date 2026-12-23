@@ -58,3 +58,14 @@ test('a recovered create keeps its first known CID across restart and conflictin
  assert.equal(reopened.latest()?.cid,cid);
  assert.throws(()=>reopened.begin(cid),/確認上一筆/);
 });
+
+test('a target that could not be read back is refused before it is written',()=>{
+ const file=path.join(createTestDirectory(),'chat-receipts.json');
+ const receipts=new ChatReceipts(file);
+ for(const target of ['',0,false,null,'not-a-conversation',[cid]])
+  assert.throws(()=>receipts.begin(target as any),/無效的對話/);
+ assert.equal(fs.existsSync(file),false);
+ receipts.begin(cid);
+ receipts.begin();
+ assert.equal(new ChatReceipts(file).pending().length,2);
+});
