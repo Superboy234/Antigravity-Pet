@@ -13,7 +13,8 @@ export class BridgeClient extends EventEmitter {
   if(this.connected)return;if(this.connecting)return this.connecting;
   this.connecting=new Promise<void>((resolve,reject)=>{
    let token:string;try{token=JSON.parse(fs.readFileSync(path.join(this.options.data||bridgeData(),'access.json'),'utf8')).token;if(typeof token!=='string'||token.length<16||token.length>256)throw Error();}catch{reject(Error('bridge-not-running'));return;}
-   const socket=net.createConnection(this.options.address||pipeAddress());this.socket=socket;
+   // A destroyed socket that has not reported 'close' yet must not lend its handshake to this one.
+   const socket=net.createConnection(this.options.address||pipeAddress());this.socket=socket;this.authenticated=false;
    socket.setEncoding('utf8');let settled=false,authenticated=false,buffer='';
    const fail=(code:string)=>{if(!settled){settled=true;clearTimeout(startup);reject(Error(code));}socket.destroy();};
    const startup=setTimeout(()=>fail('bridge-connect-timeout'),3000);

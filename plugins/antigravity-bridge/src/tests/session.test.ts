@@ -33,6 +33,19 @@ test('an in-flight mutation becomes unknown on disconnect and subscription recov
  try{session.start();await until(()=>session.connected);const request=client.request('chat.send',{cid,text:'fixture-only'});await until(()=>calls===1);client.close();const answer=await request;assert.equal(answer.status,'unknown');await until(()=>session.connected);await delay(80);assert.equal(calls,1);}finally{complete();session.close();await f.server.close();}
 });
 
+test('requests issued while a replacement connection is still authenticating wait for its handshake',async()=>{
+ const f=await fixture(),client=new BridgeClient({data:f.data,address:f.address,timeout:1000});
+ try{
+  assert.equal((await client.request('health')).status,'confirmed');
+  // The closed socket has not reported 'close' yet when the next request replaces it.
+  client.close();
+  const first=client.request('health'),connectedBeforeHandshake=client.connected,second=client.request('health');
+  const outcome=(await Promise.allSettled([first,second])).map(r=>r.status==='rejected'?'rejected/'+r.reason.message:r.value.status==='confirmed'?'confirmed':r.value.status+'/'+r.value.code);
+  assert.deepEqual({connectedBeforeHandshake,outcome},{connectedBeforeHandshake:false,outcome:['confirmed','confirmed']});
+  assert.equal(client.connected,true);
+ }finally{client.close();await f.server.close();}
+});
+
 test('a connected but unresponsive read invalidates cached capabilities without waiting for socket closure',async()=>{
  const f=await fixture();const client=new BridgeClient({data:f.data,address:f.address,timeout:1000}),session=new BridgeSession(client,{retryMs:1000,refreshMs:20,readTimeoutMs:60});let hang=false;
  const handle=f.service.handle.bind(f.service);f.service.handle=async(r,o)=>{if(hang&&r.op==='capabilities')await new Promise(()=>{});return handle(r,o);};
