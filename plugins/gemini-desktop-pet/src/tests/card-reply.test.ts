@@ -70,16 +70,17 @@ const item = (cid:string):ActivityItem => ({cid,status:'working',title:cid});
 
 /** Mounts the real card. `finish` answers the reply being sent; `focus` lists the card-focus requests. */
 async function mountCard(...cids:string[]) {
-  const focus:boolean[] = [], banner:string[] = [];
+  const focus:boolean[] = [], banner:string[] = [], sent:any[] = [];
   let finish:(result:unknown)=>void = () => {};
   const view = await mountWindow((operation,value) => {
     if(operation==='card-focus')focus.push(value.focusable);
+    if(operation==='inline-reply')sent.push(value);
     if(operation==='inline-reply')return new Promise(resolve => { finish = resolve; });
   });
   const show = (activities:ActivityItem[],extra={}) => view.render(createElement(CardView,{onError(error:Error){ banner.push(error.message); },data:{
     state:{settings:{notifications:true},notices:[]},activities,...extra}}));
   await show(cids.map(item));
-  return {...view,focus,banner,show,finish:(result:unknown) => view.settle(() => finish(result))};
+  return {...view,focus,banner,sent,show,finish:(result:unknown) => view.settle(() => finish(result))};
 }
 
 test('a late send failure is shown on the closed card without taking the focus', async () => {
@@ -127,6 +128,26 @@ test('a send failure while the reply box is open is shown in the box', async () 
   assert.equal(view.field()!.props.value,'for A');
   assert.deepEqual(view.alerts(),['refused']);
   assert.deepEqual(view.focus,[false,true]);
+  await view.unmount();
+});
+
+test('sending a reply again names its unconfirmed send, but only while the words are the same', async () => {
+  const view = await mountCard('a');
+  const send = async (result:object) => { await view.submit(view.field()!); await view.finish(result); };
+  await view.press('追問回覆');
+  await view.type(view.field()!,'for A');
+  await send({ok:false,error:'unconfirmed',operationId:'send-1'});
+  await view.type(view.field()!,'for A and more');
+  await send({ok:false,error:'waiting'});
+  await view.type(view.field()!,'for A ');
+  await send({ok:false,error:'waiting'});
+  await send({ok:true});
+  assert.deepEqual(view.sent.map(p => p.retryOf),[undefined,undefined,'send-1','send-1']);
+  // Written again after it was delivered: a new message.
+  await view.press('追問回覆');
+  await view.type(view.field()!,'for A');
+  await send({ok:true});
+  assert.equal(view.sent.at(-1).retryOf,undefined);
   await view.unmount();
 });
 

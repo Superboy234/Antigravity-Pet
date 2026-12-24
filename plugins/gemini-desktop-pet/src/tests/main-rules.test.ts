@@ -72,7 +72,7 @@ test('the card of a child conversation opens the same conversation as its notice
 /** Runs continueReplyInMini as compiled into main.js, which cannot be loaded without Electron. `opened` lists the handovers. */
 async function replyHandover(state:{visible?:boolean;ready?:boolean;suppressed?:boolean;busy?:boolean;selecting?:boolean}) {
  const source=fs.readFileSync(path.join(__dirname,'../main.js'),'utf8');
- const code=['miniActive','continueReplyInMini'].map(name=>{
+ const code=['miniActive','miniMayTurnTo','continueReplyInMini'].map(name=>{
   const found=new RegExp(`^(?:async )?function ${name}\\(.*?^\\}`,'ms').exec(source);
   assert.ok(found,`main.js has no function ${name}`);
   return found[0];

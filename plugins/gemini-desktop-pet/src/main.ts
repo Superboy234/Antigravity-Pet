@@ -1008,9 +1008,12 @@ function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
  });
  broadcast();checkMiniReceipt();
 }
+function miniMayTurnTo(cid:string|undefined){
+ return replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:miniActive()||visibility.active||miniBusy||miniSelecting}:undefined,cid);
+}
 /** Without fallbackMini the card keeps the reply in its own input. */
 async function continueReplyInMini(cid:string|undefined,text:string,reason:string){
- if(!replyMayUseComposer(mini&&!mini.isDestroyed()?{target:miniTarget,inUse:miniActive()||visibility.active||miniBusy||miniSelecting}:undefined,cid))
+ if(!miniMayTurnTo(cid))
   return {ok:false,error:reason+'；迷你聊天正用於其他對話，內容已保留在卡片'};
  return await offerMiniDraft(cid,text)?{ok:false,error:reason+'，已為你開啟迷你聊天保留草稿',fallbackMini:true}
   :{ok:false,error:reason+'，內容已保留在卡片'};
@@ -1448,6 +1451,19 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       const cid=rawCid&&UUID.test(rawCid)?rawCid:undefined;
       const text=typeof p?.text==='string'?p.text.trim():'';
       if(!text||text.length>16000)return {ok:false,error:'訊息格式不合法'};
+      // The card kept these words because their result was unknown. They may have arrived since.
+      const repeated=cid?receipts.sentTo(cid,p.retryOf):undefined;
+      if(cid&&repeated){
+        await checkReceipt(repeated.operationId)?.catch(()=>setHealth('chat-receipts',false,'write-failed'));
+        if(quitting)return {ok:false,error:'傳送結果待確認，內容已保留在卡片'};
+        const now=receipts.sentTo(cid,repeated.operationId);
+        if(now?.status==='confirmed')return {ok:true};
+        if(now&&!now.dismissed&&now.status!=='failed'){
+          // A second copy in the quick chat could be sent again after this one is confirmed. It only offers the lookup.
+          if(miniMayTurnTo(cid))openMini(cid,undefined,true);
+          return {ok:false,error:'傳送結果待確認，內容已保留在卡片，可在迷你聊天查詢結果',operationId:now.operationId};
+        }
+      }
       const cap=capabilities();
       const latest=cid?receipts.latest(cid):undefined;
       const unconfirmed=!!latest&&!latest.dismissed&&['pending','unknown'].includes(latest.status);
@@ -1463,9 +1479,9 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         const confirmed=typeof confirmedCid==='string'&&UUID.test(confirmedCid)&&confirmedCid===cid;
         const result=reply.status==='confirmed'&&!confirmed?{...reply,status:'unknown' as const,code:'send-target-unconfirmed'}:reply;
         try{receipts.complete(receipt.operationId,result);}
-        catch{setHealth('chat-receipts',false,'write-failed');return {ok:false,error:'傳送結果待確認，請開啟原對話查看'};}
+        catch{setHealth('chat-receipts',false,'write-failed');return {ok:false,error:'傳送結果待確認，請開啟原對話查看',operationId:receipt.operationId};}
         if(result.status==='confirmed'){void nativeObserver?.refresh();return {ok:true};}
-        if(result.status==='unknown')return {ok:false,error:'傳送結果待確認，請開啟原對話查看'};
+        if(result.status==='unknown')return {ok:false,error:'傳送結果待確認，請開啟原對話查看',operationId:receipt.operationId};
       }catch{
       }finally{
         inFlight.delete(cid);broadcast();

@@ -1,7 +1,7 @@
 import React,{useCallback,useEffect,useLayoutEffect,useMemo,useReducer,useRef,useState} from 'react';
 import type {QuestionView} from './bridge';
 import {cardStack,dismissedAfter,emptyReply,expandedStackShown,frontActivity,frontCardSwipeAttrs,listVisibleActivities,newWheelGesture,noReplies,
-  replyReducer,rowsKey,stepWheel,trackListScroll,type ListScroll,type WheelGesture} from './card-logic';
+  replyReducer,retryOf,rowsKey,stepWheel,trackListScroll,type ListScroll,type WheelGesture} from './card-logic';
 import {Icon} from './icons';
 import {NoticeList,StatusIcon,useSwipeDismiss} from './notice-list';
 
@@ -449,14 +449,14 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     if(!text||draft.sending)return;
     dispatchReply({type:'send',cid});
     // The error belongs on the card. Only a conversation without one falls back to the banner.
-    const fail=(error:string)=>{
-      dispatchReply({type:'failed',cid,error});
+    const fail=(error:string,operationId?:string)=>{
+      dispatchReply({type:'failed',cid,error,operationId});
       if(!latestActivities.current.some(item=>item.cid===cid))onError(Error(error));
     };
     try{
-      const result=await run('inline-reply',{conversationId:cid,text});
+      const result=await run('inline-reply',{conversationId:cid,text,retryOf:retryOf(draft)});
       if(result?.ok||result?.fallbackMini)dispatchReply({type:'sent',cid});
-      else fail(typeof result?.error==='string'&&result.error?result.error:'無法送出追問');
+      else fail(typeof result?.error==='string'&&result.error?result.error:'無法送出追問',result?.operationId);
     }catch(err:any){
       fail(err?.message||'無法送出追問');
     }

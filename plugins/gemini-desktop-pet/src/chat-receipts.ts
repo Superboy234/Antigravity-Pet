@@ -38,6 +38,8 @@ export class ChatReceipts {
   const matching=this.rows.filter(r=>r.target===target||target!==undefined&&r.cid===target);
   return matching.find(unresolved)??matching[0];
  }
+ /** The send with this id, if it went to this conversation. */
+ sentTo(target:string,operationId:unknown){return this.rows.find(r=>r.operationId===operationId&&r.target===target);}
  pending(){return this.rows.filter(unresolved);}
  begin(target?:string){
   // The constructor refuses a stored target that is not a conversation id.

@@ -275,6 +275,35 @@ test('a failed inline reply never reaches another composer and is not reported a
  await call(overlay,'chat');await call(b,'mini-close');assert.equal(minis().length,0);
 });
 
+test('a card reply with an unknown result is looked up before it is sent again, and never copied to the quick chat',async()=>{
+ const text='reply for 22',sends=()=>requests.filter(r=>r.op==='chat.send').length;
+ let receipt:any={status:'failed',code:'test'};
+ reply=op=>op==='chat.receipt'?receipt:{status:'unknown',code:'timeout'};requests.length=0;
+ const send=(retryOf?:string,words=text)=>call(card,'inline-reply',{conversationId:cid(22),text:words,retryOf});
+ const first=await send();
+ assert.equal(first.ok,false);assert.match(first.operationId,/^[0-9a-f-]{36}$/);
+ // Still unknown: the card keeps the only copy, and the quick chat offers the lookup.
+ let result=await send(first.operationId);
+ assert.equal(result.ok,false);assert.ok(!result.fallbackMini);assert.match(result.error,/保留在卡片/);
+ assert.equal(result.operationId,first.operationId);
+ const w=minis().at(-1);await ready(w);
+ const shown=await frame(w);
+ assert.equal(shown.miniTarget,cid(22));assert.equal(shown.miniDraft,undefined);assert.equal(shown.miniUnknown,true);
+ await call(w,'mini-close');
+ const settled=(status:string,id=first.operationId)=>({status:'confirmed',code:'ok',value:{operationId:id,cid:cid(22),status,phase:'finished',code:'ok'}});
+ receipt=settled('confirmed');
+ assert.deepEqual(await send(first.operationId),{ok:true});
+ assert.equal(sends(),1);
+ // The same words without that link are a new message, and one that failed may be sent again.
+ const second=await send();assert.equal(sends(),2);
+ receipt=settled('failed',second.operationId);
+ reply=op=>op==='chat.receipt'?receipt:{status:'confirmed',code:'ok',value:{cid:cid(22)}};
+ assert.deepEqual(await send(second.operationId),{ok:true});assert.equal(sends(),3);
+ // A send of another conversation proves nothing about this one.
+ await call(card,'inline-reply',{conversationId:cid(23),text,retryOf:first.operationId});assert.equal(sends(),4);
+ assert.equal(minis().length,0);
+});
+
 test('closing the focused card only dismisses it, and locking survives a destroyed window',async()=>{
  await call(card,'card-layout',{visible:true,width:300,height:60,radius:20});
  await call(card,'menu',{open:true});assert.equal((await frame(card)).menuOpen,true);

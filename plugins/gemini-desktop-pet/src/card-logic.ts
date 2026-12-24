@@ -93,6 +93,8 @@ export interface ReplyDraft {
   text:string;
   error:string;
   sending:boolean;
+  /** A send of these words whose result is unknown. They may have arrived already. */
+  unconfirmed?:{operationId:string;text:string};
 }
 
 export interface ReplyState {
@@ -103,10 +105,14 @@ export interface ReplyState {
 export type ReplyAction=
   |{type:'open'|'close'|'discard'|'send'|'sent';cid:string}
   |{type:'edit';cid:string;text:string}
-  |{type:'failed';cid:string;error:string};
+  |{type:'failed';cid:string;error:string;operationId?:string};
 
 export const noReplies:ReplyState={cid:null,drafts:{}};
 export const emptyReply:ReplyDraft={text:'',error:'',sending:false};
+
+/** The unconfirmed send that sending this draft would repeat. Other words are a new message. */
+export const retryOf=(draft:ReplyDraft):string|undefined=>
+  draft.unconfirmed?.text===draft.text.trim()?draft.unconfirmed.operationId:undefined;
 
 // Inline replies, one draft per conversation. `cid` is the conversation whose
 // reply box is open. A draft and its send result never leave their conversation:
@@ -122,9 +128,10 @@ export function replyReducer(state:ReplyState,action:ReplyAction):ReplyState{
   const leave=(drafts:ReplyState['drafts']):ReplyState=>({cid:state.cid===cid?null:state.cid,drafts});
   switch(action.type){
     case 'open':return {...state,cid};
-    case 'edit':return put({text:action.text,error:'',sending:false});
+    case 'edit':return put({...draft,text:action.text,error:'',sending:false});
     case 'send':return put({...(draft??emptyReply),error:'',sending:true});
-    case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false}):state;
+    case 'failed':return draft?.sending?put({...draft,error:action.error,sending:false,
+      ...(action.operationId?{unconfirmed:{operationId:action.operationId,text:draft.text.trim()}}:{})}):state;
     case 'close':
     case 'discard':
     case 'sent':{

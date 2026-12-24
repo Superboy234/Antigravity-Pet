@@ -76,6 +76,12 @@ export function menuHoldsSend(menu:Menu,list:{typed:boolean;loaded:boolean;selec
 export function mergeFallbackDraft(current:string,fallback:string):string{
  return current.trim()?current.replace(/\n$/,'')+'\n'+fallback:fallback;
 }
+/** What is left to send once `sent` has arrived: nothing, or what was added below it, such as a card reply. */
+export function withoutDelivered(current:string,sent:string):string{
+ if(current===sent)return '';
+ const joined=sent.replace(/\n$/,'')+'\n';
+ return sent.trim()&&current.startsWith(joined)?current.slice(joined.length):current;
+}
 
 interface ComposerState {target?:string;receipt?:{operationId:string;status:string};}
 // Whether the mini chat now addresses another conversation than the one its draft
@@ -403,7 +409,7 @@ export function MiniView({data}:{data:any}){
   if(!draft||receipt.status==='pending'||receipt.status==='unknown'&&!receipt.dismissed)return;
   unconfirmedDrafts.current.delete(receipt.operationId);
   if(receipt.status!=='confirmed')return;
-  setText(value=>value===draft.text?'':value);
+  setText(value=>withoutDelivered(value,draft.text));
   setItems(old=>old.filter(item=>!draft.attached.includes(item.id)));
   setProject(null);setMessage('已送達 Antigravity');
  },[receipt?.operationId,receipt?.status,receipt?.dismissed]);

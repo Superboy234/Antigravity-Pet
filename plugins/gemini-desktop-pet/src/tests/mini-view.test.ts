@@ -97,6 +97,19 @@ test('failed card replies join their own conversation, even with the same words 
   await view.unmount();
 });
 
+test('a confirmed send leaves only the card reply that joined its draft', async () => {
+  const receipt = (status:string) => ({operationId:'send-x',target:X,cid:X,status});
+  const view = await mountMini(X,() => ({status:'unknown',id:'send-x'}));
+  await view.write('for X');
+  await view.press('傳送訊息');
+  await view.update({receipt:receipt('unknown'),miniUnknown:true});
+  await view.update({miniDraft:'from the card'});
+  assert.equal(view.text(),'for X\nfrom the card');
+  await view.update({receipt:receipt('confirmed'),miniUnknown:false});
+  assert.equal(view.text(),'from the card');
+  await view.unmount();
+});
+
 test('two unconfirmed sends each clear their own draft once they are confirmed', async () => {
   const receipt = (id:string,cid:string,status:string) => ({operationId:id,target:cid,cid,status});
   let id = 'send-x';
