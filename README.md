@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="plugins/gemini-desktop-pet/assets/preview.png" alt="Gemini Pet 桌寵角色預覽" width="144" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp">
+  <img src="docs/media/hero-light.webp" width="100%" alt="Gemini Pet，Windows 桌寵，看她就知道 Antigravity 在忙什麼。紫色長髮的貓耳角色捧著一顆金色星星，活動卡片寫著「跑完測試，背景執行中」">
+</picture>
 
 # Gemini Pet（`Antigravity-Pet`）
 
@@ -25,6 +28,10 @@
 ## 專案簡介
 
 **Gemini Pet** 是運行於 Windows x64 的 **Google Antigravity** 桌面寵物與本機輔助套件。它由三個協同運作的官方格式插件組成——受管理的本機橋接服務（Bridge）、基於 Electron 與 MCP 的桌面寵物介面，以及 `agy-local://` 本機對話連結代理——在不讀取私有思考鏈、不掃描系統憑證的前提下，提供對話狀態通知、快速送訊、角色動畫互動與一鍵切回本機對話的能力。
+
+<a href="docs/media/promo.mp4"><img src="docs/media/promo-preview.webp" width="100%" alt="角色站在活動卡片上捧著星星，視窗一扇扇經過、天色變暗，星光把她的影子大大映在牆上；卡片詢問是否允許執行 npm run test:e2e，點選「僅允許這次」後天亮，她繼續工作"></a>
+
+<sub>點圖觀看完整影片（有聲）。主圖與影片中的對話、指令皆為示範資料。從桌面對既有對話送訊、回覆權限請求，僅限 Antigravity 2.35.1（見[版本支援](#antigravity-版本支援)）；在其他版本上，她只能察覺目前在 Antigravity 視窗中開啟的對話是否需要你決定。</sub>
 
 ## 核心特色
 

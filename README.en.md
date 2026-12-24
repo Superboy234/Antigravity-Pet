@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="plugins/gemini-desktop-pet/assets/preview.png" alt="Gemini Pet desktop companion character preview" width="144" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp">
+  <img src="docs/media/hero-light.webp" width="100%" alt="Gemini Pet, a desktop pet for Windows: one look at her tells you what Antigravity is doing. A cat-eared character with long purple hair holds a gold star; an activity card says, in Chinese, that the tests are running in the background">
+</picture>
 
 # Gemini Pet (`Antigravity-Pet`)
 
@@ -25,6 +28,10 @@
 ## Overview
 
 **Gemini Pet** brings a lightweight, privacy-conscious desktop companion to **Google Antigravity** on Windows x64. Rather than scraping private reasoning or running intrusive background scanners, it pairs three coordinated Antigravity plugins—a managed local bridge, an Electron desktop pet with an MCP character-action server, and a local `agy-local://` URI protocol handler—so you can monitor public agent progress, reply quickly, interact with an animated character, and jump straight back into local conversations.
+
+<a href="docs/media/promo.mp4"><img src="docs/media/promo-preview.webp" width="100%" alt="The character stands on an activity card and holds a star. Windows pass, night falls, and the star throws her large shadow on the wall. The card asks, in Chinese, whether npm run test:e2e may run; after a click on &quot;allow once&quot; morning comes and she goes on working"></a>
+
+<sub>Click to watch the full film with sound. The conversations and commands in the banner and the film are sample data. Sending a message to an existing conversation and answering permission requests from the desktop work only on Antigravity 2.35.1 (see [version support](#antigravity-version-support)). On other versions she notices a pending decision only in the conversation that is open in the Antigravity window.</sub>
 
 ## Key Features
 
