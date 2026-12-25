@@ -11,7 +11,8 @@ using Windows.UI.Composition.Desktop;
 
 namespace GeminiPetDcomp {
   // Pure-GPU Windows.UI.Composition HostBackdropBrush + Saturation + GaussianBlur underlay.
-  // Zero screen readback, zero CPU pixel loops, 0.0% idle CPU, 120fps atomic BeginDeferWindowPos drag move.
+  // Zero screen readback, zero CPU pixel loops. Dragged windows and underlays move in one BeginDeferWindowPos batch.
+  // Build: scripts/build-dcomp.ps1
   [ComImport, Guid("29E691FA-4567-4DCA-B319-D0F207EB6807"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface ICompositorDesktopInterop {
     void CreateDesktopWindowTarget(IntPtr hwndTarget, [MarshalAs(UnmanagedType.Bool)] bool isTopmost, out IntPtr result);
@@ -464,6 +465,72 @@ namespace GeminiPetDcomp {
       }
     }
 
+    sealed class GroupMove { public string Prefix; public IntPtr Owner; public int X, Y, Dx, Dy; }
+
+    static List<GroupMove> _pendingGroup;
+
+    // MOVE_GROUP (<prefix> <ownerHwnd> <x> <y> <dx> <dy>)+
+    static List<GroupMove> ParseGroup(string line) {
+      if (line == null || !line.StartsWith("MOVE_GROUP ", StringComparison.Ordinal)) return null;
+      var p = line.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+      if (p.Length < 7 || (p.Length - 1) % 6 != 0) return null;
+      var group = new List<GroupMove>();
+      for (int i = 1; i < p.Length; i += 6) {
+        long owner; int x, y, dx, dy;
+        if (!long.TryParse(p[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out owner) ||
+            !int.TryParse(p[i + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out x) ||
+            !int.TryParse(p[i + 3], NumberStyles.Integer, CultureInfo.InvariantCulture, out y) ||
+            !int.TryParse(p[i + 4], NumberStyles.Integer, CultureInfo.InvariantCulture, out dx) ||
+            !int.TryParse(p[i + 5], NumberStyles.Integer, CultureInfo.InvariantCulture, out dy)) return null;
+        group.Add(new GroupMove { Prefix = p[i], Owner = new IntPtr(owner), X = x, Y = y, Dx = dx, Dy = dy });
+      }
+      return group;
+    }
+
+    static void QueueGroup(List<GroupMove> next) {
+      if (_pendingGroup != null) {
+        foreach (var n in next) {
+          var old = _pendingGroup.Find(g => g.Prefix == n.Prefix && g.Owner == n.Owner);
+          if (old == null) { _pendingGroup.Add(n); continue; }
+          old.X = n.X; old.Y = n.Y; old.Dx += n.Dx; old.Dy += n.Dy;
+        }
+      } else _pendingGroup = next;
+    }
+
+    // The windows and their underlays change place in one batch, so every composed frame shows them together.
+    static void FlushGroup() {
+      var group = _pendingGroup;
+      if (group == null) return;
+      _pendingGroup = null;
+      try { MoveGroup(group); } finally {
+        Console.WriteLine("MOVED");
+        Console.Out.Flush();
+      }
+    }
+
+    static void MoveGroup(List<GroupMove> group) {
+      var hwnds = new List<IntPtr>();
+      var points = new List<int>();
+      foreach (var g in group) {
+        if (IsWindow(g.Owner)) { hwnds.Add(g.Owner); points.Add(g.X); points.Add(g.Y); }
+        foreach (var kv in _slots) {
+          var s = kv.Value;
+          if (!s.Visible || !kv.Key.StartsWith(g.Prefix, StringComparison.Ordinal) || !IsWindow(s.Hwnd)) continue;
+          s.X += g.Dx; s.Y += g.Dy;
+          hwnds.Add(s.Hwnd); points.Add(s.X); points.Add(s.Y);
+        }
+      }
+      if (hwnds.Count == 0) return;
+      _moveCount++;
+      const uint flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+      IntPtr hdwp = BeginDeferWindowPos(hwnds.Count);
+      for (int i = 0; i < hwnds.Count && hdwp != IntPtr.Zero; i++)
+        hdwp = DeferWindowPos(hdwp, hwnds[i], IntPtr.Zero, points[i * 2], points[i * 2 + 1], 0, 0, flags);
+      if (hdwp != IntPtr.Zero && EndDeferWindowPos(hdwp)) return;
+      for (int i = 0; i < hwnds.Count; i++)
+        SetWindowPos(hwnds[i], IntPtr.Zero, points[i * 2], points[i * 2 + 1], 0, 0, flags);
+    }
+
     static void HandleCommand(string line) {
       if (string.IsNullOrWhiteSpace(line)) return;
       var parts = line.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -606,8 +673,15 @@ namespace GeminiPetDcomp {
         if (msg == WM_APP_DRAIN) {
           string line;
           while (_queue.TryDequeue(out line)) {
-            try { HandleCommand(line); } catch { }
+            try {
+              // A drag that outruns the desktop only needs its latest position.
+              var group = ParseGroup(line);
+              if (group != null) { QueueGroup(group); continue; }
+              FlushGroup();
+              HandleCommand(line);
+            } catch { }
           }
+          try { FlushGroup(); } catch { }
           return IntPtr.Zero;
         }
         if (msg == WM_TIMER && wParam == TIMER_ZORDER) {

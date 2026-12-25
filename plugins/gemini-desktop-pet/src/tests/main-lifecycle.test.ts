@@ -20,6 +20,7 @@ fs.mkdirSync(data,{recursive:true});
 fs.writeFileSync(path.join(data,'state.json'),JSON.stringify({schemaVersion:3,seen:[],notices:[],settings:{notifications:false},
  conversations:{[cid(90)]:conversation(90,'error',5*24*hour)}}));
 
+let cursor={x:5000,y:5000};
 let ids=0,reloads=0;const windows:any[]=[],glass:string[]=[];
 class Contents extends EventEmitter {
  id=++ids;sent:any[][]=[];mainFrame={};session={setPermissionRequestHandler(){}};
@@ -51,11 +52,13 @@ const electron={app,BrowserWindow:Window,nativeTheme,powerMonitor,
  Menu:{setApplicationMenu(){},buildFromTemplate:(items:any[])=>items},
  Tray:class{constructor(){return quiet(new EventEmitter());}},
  clipboard:{},nativeImage:{createFromPath:()=>image},net:{},
- screen:Object.assign(new EventEmitter(),{getCursorScreenPoint:()=>({x:5000,y:5000}),getDisplayNearestPoint:()=>display,getDisplayMatching:()=>display,getAllDisplays:()=>[display]}),
+ screen:Object.assign(new EventEmitter(),{getCursorScreenPoint:()=>({...cursor}),getDisplayNearestPoint:()=>display,getDisplayMatching:()=>display,getAllDisplays:()=>[display]}),
  ipcMain:{handle:(_:string,handler:typeof invoke)=>{invoke=handler;}},
  dialog:{showMessageBox:async()=>({response:0})},protocol:{registerSchemesAsPrivileged(){},handle(){},unhandle(){}},
 };
-class Glass {supported=true;start(){return true;}moveWindow(){return true;}syncWindow(prefix:string){glass.push('sync:'+prefix);}hidePrefix(prefix:string){glass.push('hide:'+prefix);}removePrefix(){}dispose(){}}
+class Glass {supported=true;start(){return true;}moveWindow(){return true;}syncWindow(prefix:string){glass.push('sync:'+prefix);}hidePrefix(prefix:string){glass.push('hide:'+prefix);}removePrefix(){}dispose(){}settle(){settled++;}
+ moveTogether(moves:any[]){if(!together)return false;grouped.push(moves);return true;}}
+let together=false,settled=0;const grouped:any[][]=[];
 let glassAllowed=true,caps:any={send:true,createWithoutProject:true};
 let events:(e:any)=>void,status:(connected:boolean)=>void,reconcile:(values:any[])=>void;
 const requests:Array<{op:string;params:any}>=[];
@@ -302,6 +305,83 @@ test('a card reply with an unknown result is looked up before it is sent again, 
  // A send of another conversation proves nothing about this one.
  await call(card,'inline-reply',{conversationId:cid(23),text,retryOf:first.operationId});assert.equal(sends(),4);
  assert.equal(minis().length,0);
+});
+
+test('a drag asks for one grouped move per position, and ends there even if the windows lag behind',async()=>{
+ await call(overlay,'character-bounds',{id:(await call(overlay,'snapshot')).character.id,bounds:null});
+ const from={...overlay.bounds};
+ cursor={x:from.x+10,y:from.y+10};
+ const step=async(dx:number)=>{cursor={x:cursor.x+dx,y:cursor.y};await wait(80);};
+ together=true;grouped.length=0;
+ await call(overlay,'drag-start',{x:10,y:10});
+ await step(30);await step(20);
+ assert.deepEqual(grouped.map(m=>m.find(v=>v.prefix==='win').x),[from.x+30,from.x+50]);
+ // Only the helper moves them, and it has not done so yet.
+ assert.equal(overlay.bounds.x,from.x);
+ // Without the helper the pet still follows.
+ together=false;await step(20);
+ assert.equal(overlay.bounds.x,from.x+70);
+ together=true;await step(10);
+ await call(overlay,'drag-end',{released:true});
+ together=false;
+ assert.equal(overlay.bounds.x,from.x+80);
+ await until(()=>stored().settings.x===from.x+80);
+ cursor={x:5000,y:5000};
+});
+
+test('a card that reports a pixel more than it was given still moves with the pet, and is not resized again',async()=>{
+ const report=Window.prototype.getBounds;
+ let resizes=0;
+ let extra=1;
+ card.getBounds=()=>{const b=report.call(card);return {...b,width:b.width+extra,height:b.height+extra};};
+ card.setBounds=(next:any)=>{resizes++;Window.prototype.setBounds.call(card,next);};
+ const show=(height:number)=>call(card,'card-layout',{visible:true,width:350,height,radius:32});
+ try{
+  await show(80);assert.equal(card.visible,true);
+  await show(80);assert.equal(resizes,1);
+  const from={...overlay.bounds};
+  cursor={x:from.x+10,y:from.y+10};
+  together=true;grouped.length=0;
+  await call(overlay,'drag-start',{x:10,y:10});
+  cursor={x:cursor.x-30,y:cursor.y};await until(()=>grouped.length);
+  assert.deepEqual(grouped[0].map(m=>m.prefix),['win','card']);
+  // Resized halfway: moved one by one, so the glass must forget where the helper was taking them.
+  settled=0;extra=9;cursor={x:cursor.x-20,y:cursor.y};
+  await until(()=>overlay.bounds.x===from.x-50);assert.equal(settled,1);
+  extra=1;
+  await call(overlay,'drag-end',{released:true});
+  resizes=0;await show(120);assert.ok(resizes>0);assert.equal(card.bounds.height,120);
+ }finally{
+  together=false;cursor={x:5000,y:5000};
+  delete card.getBounds;delete card.setBounds;
+  await call(card,'card-layout',{visible:false});
+ }
+});
+
+test('the menu opens at the pointer, and the card window never shows content that belongs to its other place',async()=>{
+ const activity={visible:true,width:350,height:80,radius:32,menu:false},menu={visible:true,width:208,height:127,radius:16,menu:true};
+ await call(card,'card-layout',activity);
+ const home={...card.bounds};
+ cursor={x:overlay.bounds.x+40,y:overlay.bounds.y+60};
+ try{
+  await call(overlay,'menu');
+  // The activity must not flash at the pointer, nor the menu above the pet.
+  assert.equal(card.visible,false);
+  await call(card,'card-layout',{...activity,height:90});assert.equal(card.visible,false);
+  await call(card,'card-layout',menu);
+  assert.equal(card.visible,true);
+  assert.deepEqual([card.bounds.x+10,card.bounds.y+8],[cursor.x,cursor.y]);
+  await call(card,'menu-close');assert.equal(card.visible,false);
+  await call(card,'card-layout',activity);
+  assert.equal(card.visible,true);assert.deepEqual(card.bounds,home);
+  // Asked for with the keyboard, the pointer says nothing about where it belongs.
+  cursor={x:5000,y:5000};
+  await call(overlay,'menu');await call(card,'card-layout',menu);
+  assert.ok(card.bounds.x>=overlay.bounds.x&&card.bounds.x<=overlay.bounds.x+overlay.bounds.width);
+ }finally{
+  cursor={x:5000,y:5000};
+  await call(card,'menu-close');await call(card,'card-layout',{visible:false});
+ }
 });
 
 test('closing the focused card only dismisses it, and locking survives a destroyed window',async()=>{

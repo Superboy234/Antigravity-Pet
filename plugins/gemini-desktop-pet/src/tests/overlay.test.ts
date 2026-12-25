@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {activityCardHeight,cardWindowBounds,clampOrigin,noticeRange,notificationWidth,overlayPlacement,overlayRow,petRect,physicalCard,questionCardHeight,scaleRect} from '../geometry';
+import {activityCardHeight,cardWindowBounds,menuWindowBounds,clampOrigin,noticeRange,notificationWidth,overlayPlacement,overlayRow,petRect,physicalCard,questionCardHeight,scaleRect} from '../geometry';
 
 test('bottom toolbar, permission and notification stack cleanly without squashing permission cards',()=>{
   assert.equal(activityCardHeight,56);
@@ -33,6 +33,19 @@ test('cards use Codex 330px proportion and stay inside both the window and displ
     assert.equal(width,330);
   }
 });
+test('the menu opens at the pointer and turns towards the side with room',()=>{
+ const area={x:0,y:0,width:1700,height:1000},card={width:208,height:127};
+ // The window is larger than the menu by its shadow, so the menu's own corner is what meets the pointer.
+ const corner=(point:{x:number;y:number},workArea=area)=>{const b=menuWindowBounds(point,workArea,card);return {left:b.x+10,top:b.y+8,right:b.x+198,bottom:b.y+111};};
+ assert.deepEqual(corner({x:500,y:400}),{left:500,top:400,right:688,bottom:503});
+ const far=corner({x:1650,y:980});
+ assert.deepEqual([far.right,far.bottom],[1650,980]);
+ const edge=corner({x:1699,y:999});
+ assert.deepEqual([edge.right,edge.bottom],[1692,992]);
+ const left=corner({x:-1919,y:2},{x:-1920,y:0,width:1920,height:1040});
+ assert.deepEqual([left.left,left.top],[-1912,8]);
+});
+
 test('cardWindowBounds hugs above pet, flips below near top edge, and falls back to safe side when tall',()=>{
   const area={x:0,y:0,width:1920,height:1040};
   // Default: floats snugly above pet.

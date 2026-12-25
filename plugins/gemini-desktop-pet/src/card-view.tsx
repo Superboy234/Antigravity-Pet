@@ -77,6 +77,8 @@ interface CardLayoutState {
   width:number;
   height:number;
   radius:number;
+  /** Whether the menu is what was measured. */
+  menu:boolean;
 }
 
 export interface CardViewProps {
@@ -213,7 +215,6 @@ export function CardView({data,onError,error,clear}:CardViewProps){
   const copyTimer=useRef<number|undefined>(undefined);
   const menuOpen=Boolean(data.menuOpen??data.contextMenu);
   const notificationsOpen=Boolean(data.notificationsOpen??data.noticeExpanded);
-  const compactBar=Boolean(data.state?.settings?.mini??data.compactBar);
   const reduced=Boolean(data.state?.settings?.reducedMotion||matchMedia('(prefers-reduced-motion: reduce)').matches);
   const notices=data.state?.settings?.notifications===false?[]:(data.state?.notices??[]);
   const noticeCount=data.state?.settings?.notifications===false?0:(data.noticeCount??notices.length);
@@ -462,15 +463,6 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     }
   };
 
-  const handleToggleCompact=async()=>{
-    try{
-      await run('configure',{compactBar:!compactBar});
-      await run('menu-close');
-    }catch(err){
-      onError(err);
-    }
-  };
-
   const handleNavigateActivity=useCallback((cid:string)=>{
     void run('navigate-activity',{cid}).catch(onError);
   },[onError]);
@@ -608,7 +600,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   const reportLayout=useCallback((next:CardLayoutState)=>{
     const prev=lastLayout.current;
-    if(prev&&prev.visible===next.visible&&prev.width===next.width&&prev.height===next.height&&prev.radius===next.radius){
+    if(prev&&prev.visible===next.visible&&prev.width===next.width&&prev.height===next.height&&prev.radius===next.radius&&prev.menu===next.menu){
       return;
     }
     lastLayout.current=next;
@@ -629,7 +621,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
 
   useLayoutEffect(()=>{
     if(!visible){
-      reportLayout({visible:false,width:0,height:0,radius:0});
+      reportLayout({visible:false,width:0,height:0,radius:0,menu:false});
       reportGlassRects([]);
       return;
     }
@@ -690,7 +682,7 @@ export function CardView({data,onError,error,clear}:CardViewProps){
     const commitMeasure=()=>{
       const height=measureIntrinsicHeight();
       if(targetWidth<=0||height<=0)return;
-      reportLayout({visible:true,width:targetWidth,height,radius});
+      reportLayout({visible:true,width:targetWidth,height,radius,menu:menuOpen});
       syncGlassRects();
     };
 
@@ -789,21 +781,17 @@ export function CardView({data,onError,error,clear}:CardViewProps){
       data-glass-radius="16"
       role="menu"
       aria-label="桌寵選單">
-      <button type="button" role="menuitem" className="menu-item" onClick={()=>void run('chat').catch(onError)}>
-        <Icon name="starChat" size={15.5} strokeWidth={1.7}/><span>快速聊天</span>
-      </button>
       <button type="button" role="menuitem" className="menu-item" onClick={()=>void run('companion-open').catch(onError)}>
-        <Icon name="murmur" size={15.5} strokeWidth={1.7}/><span>碎碎念</span>
+        <Icon name="chat" size={15.5} strokeWidth={1.7}/><span>碎碎念</span>
       </button>
-      <button type="button" role="menuitem" className="menu-item" onClick={()=>void handleToggleCompact()}>
-        <Icon name={compactBar?'eye':'compactBar'} size={15.5} strokeWidth={1.7}/><span>{compactBar?'顯示角色':'只顯示控制列'}</span>
-      </button>
-      <div className="menu-sep" role="separator"/>
       <button type="button" role="menuitem" className="menu-item" onClick={()=>void run('settings').catch(onError)}>
         <Icon name="settings" size={15.5} strokeWidth={1.7}/><span>設定</span>
       </button>
       <button type="button" role="menuitem" className="menu-item" onClick={()=>void run('hide').catch(onError)}>
         <Icon name="hide" size={15.5} strokeWidth={1.7}/><span>隱藏桌寵</span>
+      </button>
+      <button type="button" role="menuitem" className="menu-item menu-close" aria-label="關閉選單" onClick={()=>void run('menu-close').catch(onError)}>
+        <Icon name="close" size={13} strokeWidth={1.85}/>
       </button>
     </div>}
 

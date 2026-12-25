@@ -20,13 +20,11 @@ function block(source:string,header:string){
 }
 const overlay=css('overlay.css'),style=css('style.css');
 
-test('the shimmer pauses in a hidden card window and is replaced by plain text in forced colors',()=>{
-  const paused=rules(overlay,':root[data-window-hidden] .activity-card');
-  assert.equal(paused.length,1);
-  assert.match(paused[0],/animation-play-state: paused/);
+test('the shimmer is no endless CSS animation and is replaced by plain text in forced colors',()=>{
+  assert.doesNotMatch(overlay,/animation:[^;]*infinite/);
   const forced=rules(block(overlay,'@media (forced-colors: active)'),'.card-copy').join();
   assert.match(forced,/-webkit-text-fill-color: currentColor/);
-  assert.match(forced,/animation: none/);
+  assert.match(forced,/background-image: none/);
 });
 
 test('notice rows are promoted only while swiping or leaving and skip offscreen rendering',()=>{

@@ -404,26 +404,13 @@ export function PetArcControls({
      type="button"
      className="star-dock-btn star-chat-btn"
      tabIndex={expanded?0:-1}
-     aria-label="快速聊天"
-     onPointerEnter={e=>showTip('chat','快速聊天',e.currentTarget)}
-     onPointerLeave={()=>hideTip('chat')}
-     onFocus={e=>showTip('chat','快速聊天',e.currentTarget)}
-     onBlur={()=>hideTip('chat')}
-     onClick={()=>void invoke('chat')}>
-     <Icon name="starChat" size={18} strokeWidth={1.75}/>
-    </button>
-    <span className="dock-sep" aria-hidden="true"/>
-    <button
-     type="button"
-     className="star-dock-btn star-orb-btn"
-     tabIndex={expanded?0:-1}
-     aria-label="碎碎念"
-     onPointerEnter={e=>showTip('companion','碎碎念',e.currentTarget)}
-     onPointerLeave={()=>hideTip('companion')}
-     onFocus={e=>showTip('companion','碎碎念',e.currentTarget)}
-     onBlur={()=>hideTip('companion')}
-     onClick={()=>void invoke('companion-open')}>
-     <Icon name="murmur" size={18} strokeWidth={1.75}/>
+     aria-label="新對話"
+     onPointerEnter={e=>showTip('new','新對話',e.currentTarget)}
+     onPointerLeave={()=>hideTip('new')}
+     onFocus={e=>showTip('new','新對話',e.currentTarget)}
+     onBlur={()=>hideTip('new')}
+     onClick={()=>void invoke('new')}>
+     <Icon name="plus" size={18} strokeWidth={1.75}/>
     </button>
     {showNoticeBtn&&<>
      <span className="dock-sep" aria-hidden="true"/>
@@ -461,6 +448,21 @@ export function PetArcControls({
       <Icon name="arrow" size={17} strokeWidth={1.75}/>
      </button>
     </>}
+    <span className="dock-sep" aria-hidden="true"/>
+    <button
+     type="button"
+     className="star-dock-btn star-orb-btn"
+     tabIndex={expanded?0:-1}
+     aria-label="更多操作"
+     aria-haspopup="menu"
+     aria-expanded={menuOpen}
+     onPointerEnter={e=>showTip('more','更多操作',e.currentTarget)}
+     onPointerLeave={()=>hideTip('more')}
+     onFocus={e=>showTip('more','更多操作',e.currentTarget)}
+     onBlur={()=>hideTip('more')}
+     onClick={openContextMenu}>
+     <Icon name="more" size={18} strokeWidth={2.25}/>
+    </button>
    </div>
   </div>
 

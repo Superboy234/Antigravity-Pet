@@ -54,7 +54,7 @@ const electron={app,BrowserWindow:Window,Notification:Toast,
  powerMonitor:Object.assign(new EventEmitter(),{getSystemIdleState:()=>'active'}),
  dialog:{showMessageBox:async()=>({response:0})},protocol:{registerSchemesAsPrivileged(){},handle(){},unhandle(){}},
 };
-class Glass {supported=true;start(){return true;}moveWindow(prefix:string){if(prefix==='win')winMoves++;return true;}syncWindow(){}hidePrefix(){}removePrefix(){}dispose(){}}
+class Glass {supported=true;start(){return true;}moveWindow(prefix:string){if(prefix==='win')winMoves++;return true;}syncWindow(){}hidePrefix(){}removePrefix(){}dispose(){}settle(){}moveTogether(){return false;}}
 let events:(e:any)=>void,status:(connected:boolean)=>void;
 const load=(Module as any)._load;
 (Module as any)._load=function(request:string,...rest:unknown[]){

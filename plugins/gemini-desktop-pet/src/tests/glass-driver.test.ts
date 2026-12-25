@@ -70,6 +70,48 @@ test('glass driver sends SET once, atomic moves, and nothing for unchanged geome
  assert.deepEqual(helpers[0].take(),['HIDE_PREFIX win:','REMOVE_PREFIX win:']);
 });
 
+test('a drag moves the windows with their glass in one command, and follow-up events add nothing',win32,t=>{
+ const {glass,helpers}=setup(t),win=new FakeWindow(9,100,100),card=new FakeWindow(8,120,20);
+ const drag=(x:number,y:number)=>glass.moveTogether([{prefix:'win',win:asWin(win),x,y},{prefix:'card',win:asWin(card),x:x+20,y:y-80}]);
+ glass.start();
+ // Before READY there is nobody to move them.
+ assert.equal(drag(101,100),false);
+ helpers[0].ready();
+ scale=1.5;
+ glass.syncWindow('win',asWin(win),[rect('a')],12);
+ helpers[0].take();
+ assert.equal(drag(110,104),true);
+ // The card shows no glass right now, and still has to come along.
+ assert.deepEqual(helpers[0].take(),['MOVE_GROUP win: 9 165 156 15 6 card: 8 195 36 0 0']);
+ // The windows have not arrived yet: neither their position nor a new rect may pull the glass back.
+ assert.equal(glass.moveWindow('win',asWin(win)),true);
+ assert.equal(drag(110,104),true);
+ glass.syncWindow('win',asWin(win),[rect('a')],12);
+ assert.deepEqual(helpers[0].take(),[]);
+ win.x=110;win.y=104;card.x=130;card.y=24;
+ glass.settle();
+ glass.syncWindow('win',asWin(win),[rect('a')],12);
+ assert.deepEqual(helpers[0].take(),[]);
+});
+
+test('a helper that stops confirming, dies or meets another DPI gives the drag back',win32,t=>{
+ const {glass,helpers,tick}=setup(t),win=new FakeWindow();
+ let x=0;
+ const drag=()=>glass.moveTogether([{prefix:'win',win:asWin(win),x:++x,y:0}]);
+ glass.syncWindow('win',asWin(win),[rect('a')],12);helpers[0].ready();
+ assert.equal(drag(),true);
+ tick(200);assert.equal(drag(),true);
+ tick(51);assert.equal(drag(),false);
+ helpers[0].stdout.emit('data',Buffer.from('MOVED\r\n'));
+ assert.equal(drag(),true);
+ scale=1.25;assert.equal(drag(),false);
+ scale=1;helpers[0].die();assert.equal(drag(),false);
+ // Handed back, positions come from the window again.
+ win.x=50;tick(250);helpers[1].ready();
+ glass.syncWindow('win',asWin(win),[rect('a')],12);
+ assert.equal(helpers[1].take().at(-1),'SET win:a 9 50 0 40 40 20 12 1');
+});
+
 test('glass changes made before READY collapse into one SET per visible key',win32,t=>{
  const {glass,helpers}=setup(t),win=new FakeWindow();
  glass.syncWindow('win',asWin(win),[rect('a'),rect('gone')],12);

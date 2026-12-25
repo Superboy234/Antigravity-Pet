@@ -21,7 +21,7 @@ import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch,UnreadableData} 
 import {foreground,ForegroundTracker} from './foreground';
 import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
 import {randomUUID} from 'node:crypto';
-import {DragController,activityCardHeight,cardWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
+import {DragController,activityCardHeight,cardWindowBounds,menuWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
 const retentionTimer=setInterval(()=>{pruneDiagnostics();pruneData();},3600000);retentionTimer.unref();pruneDiagnostics();
 const VERSION:string=require('../plugin.json').version;
@@ -287,7 +287,7 @@ const completedTools=new Map<string,string>();
 const titleReads=new Map<string,number>();
 let state:PetState;let win:BrowserWindow;let cardWin:BrowserWindow|undefined;let tray:Tray;let settingsWin:BrowserWindow|undefined;let companionWin:BrowserWindow|undefined;let scheduler:ActionScheduler;let receipts:ChatReceipts;
 let cardMaterial:'dcomp'|'acrylic'|'css'='css';
-let cardLayoutState={visible:false,width:0,height:0,radius:32};
+let cardLayoutState={visible:false,width:0,height:0,radius:32,menu:false};
 let cardFocusRequested=false;
 let selectedActivityCid:string|undefined;
 let desktopTypeface:DesktopTypeface|undefined;let fontSyncRevision=0;
@@ -348,7 +348,8 @@ function refreshPointerSampling(){
  clearInterval(pointerTimer);pointerTimer=undefined;pointerMode=next;
  if(next==='off'){setProximity(false);return;}
  if(next==='hover')sampleHover();
- else pointerTimer=setInterval(sampleDrag,16).unref();
+ // Windows timers wake on a coarse grid, so 16ms often lasts two steps. Moving the windows from here takes longer than 8ms.
+ else pointerTimer=setInterval(sampleDrag,useDcomp&&!glassPaused?8:16).unref();
 }
 function overlayCenter(bounds:Electron.Rectangle,pet:Electron.Rectangle){
  const anchor=state.settings.mini?toolbarRect(pet,true):characterSilhouette?scaleRect(pet,characterSilhouette):pet;
@@ -419,8 +420,11 @@ function activityCard(summary=activitySummary(state),cap=capabilities()){
  const list=activityList(summary,cap);
  return list[resolveActivityIndex(list)];
 }
+// While the glass helper drags the windows, getBounds() trails the position already asked for.
+let dragOrigin:{x:number;y:number}|undefined;
+function viewportBounds(){return {...win.getBounds(),...dragOrigin};}
 function petScreenAnchor(){
- const bounds=win.getBounds(),l=layout(),pet=l.pet,display=screen.getDisplayNearestPoint(overlayCenter(bounds,pet));
+ const bounds=viewportBounds(),l=layout(),pet=l.pet,display=screen.getDisplayNearestPoint(overlayCenter(bounds,pet));
  const visible=characterSilhouette?scaleRect(pet,characterSilhouette):pet;
  let localAnchor=state.settings.mini?toolbarRect(pet,true):visible;
  // If the toolbar flipped above the pet at the physical display bottom, lift the card anchor above it.
@@ -433,11 +437,29 @@ function petScreenAnchor(){
   workArea:display.workArea,
  };
 }
+/** Where the menu was asked for. */
+let menuPoint:{x:number;y:number}|undefined;
+function cardShouldShow(){
+ // The menu opens elsewhere than the cards, so the window waits until its content matches the place.
+ return cardLayoutState.menu===menuOpen&&!quitting&&!visibility.active&&state.settings.visible&&win?.isVisible()===true&&!miniActive()&&
+  cardLayoutState.visible&&cardLayoutState.width>0&&cardLayoutState.height>0;
+}
+function nextCardBounds(){
+ if(menuOpen&&menuPoint)return menuWindowBounds(menuPoint,screen.getDisplayNearestPoint(menuPoint).workArea,cardLayoutState);
+ const {anchor,workArea}=petScreenAnchor();
+ return cardWindowBounds(anchor,workArea,{width:cardLayoutState.width,height:cardLayoutState.height},state.settings.mini);
+}
+// At fractional DPI a window reports up to a pixel more than it was given, so its size only counts as changed
+// when another one is wanted or it no longer reports what it did after the last resize.
+let cardSize:{asked:Electron.Rectangle;got:Electron.Rectangle}|undefined;
+function cardSizeMatches(next:Electron.Rectangle,current:Electron.Rectangle){
+ const same=(a:Electron.Rectangle,b:Electron.Rectangle)=>a.width===b.width&&a.height===b.height;
+ if(same(next,current))return true;
+ return !!cardSize&&same(next,cardSize.asked)&&Math.abs(current.width-cardSize.got.width)<=1&&Math.abs(current.height-cardSize.got.height)<=1;
+}
 function syncCardWindow(fastMove=false){
  if(!cardWin||cardWin.isDestroyed())return;
- const shouldShow=!quitting&&!visibility.active&&state.settings.visible&&win?.isVisible()===true&&!miniActive()&&
-  cardLayoutState.visible&&cardLayoutState.width>0&&cardLayoutState.height>0;
- if(!shouldShow){
+ if(!cardShouldShow()){
   dcomp.hidePrefix('card');
   if(cardWin.isVisible()){
    if(cardFocusRequested||menuOpen)cardWin.setFocusable(false);
@@ -446,16 +468,16 @@ function syncCardWindow(fastMove=false){
   return;
  }
  const isWindows=process.platform==='win32';
- const {anchor,workArea}=petScreenAnchor();
- const next=cardWindowBounds(anchor,workArea,{width:cardLayoutState.width,height:cardLayoutState.height},state.settings.mini);
+ const next=nextCardBounds();
  const current=cardWin.getBounds();
  const wasVisible=cardWin.isVisible();
- if(fastMove&&wasVisible&&current.width===next.width&&current.height===next.height){
+ const sized=cardSizeMatches(next,current);
+ if(fastMove&&wasVisible&&sized){
   if(current.x!==next.x||current.y!==next.y)cardWin.setPosition(next.x,next.y,false);
   if(useDcomp&&!dcomp.moveWindow('card',cardWin))syncDcompFor('card');
   return;
  }
- if(current.x!==next.x||current.y!==next.y||current.width!==next.width||current.height!==next.height)cardWin.setBounds(next);
+ if(current.x!==next.x||current.y!==next.y||!sized){cardWin.setBounds(next);cardSize={asked:next,got:cardWin.getBounds()};}
  const wantsFocus=menuOpen||cardFocusRequested;
  if(wantsFocus){
   cardWin.setFocusable(true);
@@ -475,7 +497,7 @@ function syncCardWindow(fastMove=false){
 // rebuild the current card and recheck capability and question identity.
 let displayedActivityHeight=0;
 function layout(activityHeight=displayedActivityHeight){
- const b=win.getBounds(),pet=viewportPet(),d=screen.getDisplayNearestPoint(overlayCenter(b,pet)),a=d.workArea,full=d.bounds;
+ const b=viewportBounds(),pet=viewportPet(),d=screen.getDisplayNearestPoint(overlayCenter(b,pet)),a=d.workArea,full=d.bounds;
  const area={x:a.x-b.x,y:a.y-b.y,width:a.width,height:a.height};
  const displayArea={x:full.x-b.x,y:full.y-b.y,width:full.width,height:full.height};
  const cardHeight=physicalCard(d.scaleFactor).height;
@@ -487,23 +509,53 @@ function layout(activityHeight=displayedActivityHeight){
 }
 function sendLayout(){win.webContents.send('pet:layout',layout());frames.invalidate(win.webContents);}
 let draggingViewport=false;
+/** Moves the pet, its card and their glass in one step. False when they have to be moved one by one. */
+function dragTogether(position:{x:number;y:number}){
+ // Moved from here instead, positions come from the windows again.
+ const separately=()=>{dragOrigin=undefined;dcomp.settle();return false;};
+ if(!useDcomp||glassPaused)return separately();
+ const moves=[{prefix:'win',win,...position}];
+ if(cardWin&&!cardWin.isDestroyed()){
+  const shown=cardWin.isVisible();
+  if(shown!==cardShouldShow())return separately();
+  if(shown){
+   dragOrigin=position;
+   const next=nextCardBounds(),current=cardWin.getBounds();
+   if(!cardSizeMatches(next,current))return separately();
+   moves.push({prefix:'card',win:cardWin,x:next.x,y:next.y});
+  }
+ }
+ if(!dcomp.moveTogether(moves))return separately();
+ dragOrigin=position;
+ return true;
+}
+/** Puts the pet where the drag left it, also if the helper has not got there yet. */
+function settleDrag(){
+ const last=dragOrigin;
+ dragOrigin=undefined;dcomp.settle();
+ if(!last||win.isDestroyed())return;
+ const {x,y}=win.getBounds();
+ if(x!==last.x||y!==last.y){draggingViewport=true;try{positionViewport(last);}finally{draggingViewport=false;}}
+}
 function sampleDrag(){
  if(!pointer.armed||!win||win.isDestroyed())return;
  if(measureResources)resourceCounters.dragSamples++;
- const cursor=screen.getCursorScreenPoint(),bounds=win.getBounds(),wasActive=pointer.active;
+ const cursor=screen.getCursorScreenPoint(),bounds=viewportBounds(),wasActive=pointer.active;
  const position=pointer.move(cursor,viewportPet(),screen.getDisplayNearestPoint(cursor).workArea,state.settings.mini,characterSilhouette);
  if(!position)return;
  const moved=position.x!==bounds.x||position.y!==bounds.y;
+ const together=(moved||!wasActive)&&dragTogether(position);
  // The move event would repeat the card and glass sync done below.
- if(moved){draggingViewport=true;try{positionViewport(position);}finally{draggingViewport=false;}}
+ if(moved&&!together){draggingViewport=true;try{positionViewport(position);}finally{draggingViewport=false;}}
  if(!wasActive){
   if(process.platform==='win32')win.moveTop();
-  syncCardWindow(true);
-  if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');
+  if(!together){
+   syncCardWindow(true);
+   if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');
+  }
   shape();win.webContents.send('pet:dragging',true);
   if(bubble)broadcast();
- }else if(moved){
-  // 120fps zero-lag drag follow via atomic MOVE_PREFIX + cardWin.setPosition().
+ }else if(moved&&!together){
   syncCardWindow(true);
   if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');
  }
@@ -513,6 +565,7 @@ function endDrag({released=false, notifyRenderer=true}={}){
  // Capture loss, a menu and window hiding keep the last accepted position.
  if(released)sampleDrag();
  const result=pointer.finish(released);
+ settleDrag();
  refreshPointerSampling();
  if(result.moved){constrain();saveBounds();}
  syncCardWindow();
@@ -870,9 +923,19 @@ function showAuxiliary(window:BrowserWindow,kind:'settings'|'companion'|'mini'){
  else if(visibility.defer(kind==='settings'?'panel':'mini',window))return;
  window.show();window.moveTop();window.focus();
 }
+function menuOrigin(){
+ const cursor=screen.getCursorScreenPoint(),bounds=win.getBounds();
+ if(cursor.x>=bounds.x&&cursor.x<bounds.x+bounds.width&&cursor.y>=bounds.y&&cursor.y<bounds.y+bounds.height)return cursor;
+ // Opened with the keyboard while the pointer is elsewhere.
+ const {toolbar}=layout().placement;
+ return {x:Math.round(bounds.x+toolbar.x+toolbar.width/2),y:Math.round(bounds.y+toolbar.y+toolbar.height)};
+}
 function setMenuOpen(open:boolean){
  if(menuOpen===open)return;
  menuOpen=open;
+ menuPoint=open?menuOrigin():undefined;
+ // Hidden until the card reports the content that belongs to its next place.
+ syncCardWindow();
  if(!open){
   menuOpenedAt=0;
   if(!cardFocusRequested&&cardWin&&!cardWin.isDestroyed()){
@@ -882,13 +945,6 @@ function setMenuOpen(open:boolean){
   return;
  }
  menuOpenedAt=Date.now();
- if(cardWin&&!cardWin.isDestroyed()&&!visibility.active){
-  // Pre-warm hidden cardWin with safe menu dimensions so Chromium immediately renders & refines via card-layout.
-  if(!cardLayoutState.visible||cardLayoutState.width<=0||cardLayoutState.height<=0){
-   cardLayoutState={visible:true,width:208,height:184,radius:16};
-  }
-  syncCardWindow();
- }
 }
 function dismissContextMenu(){if(menuOpen){setMenuOpen(false);broadcast();}}
 function miniBounds(mode?:string,composerHeight?:number){
@@ -1361,7 +1417,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
   const cardCrashes:number[]=[];
   cardWin.webContents.on('render-process-gone',()=>{
    if(quitting||!cardWin||cardWin.isDestroyed())return;
-   cardLayoutState={visible:false,width:0,height:0,radius:32};cardFocusRequested=false;
+   cardLayoutState={visible:false,width:0,height:0,radius:32,menu:false};cardFocusRequested=false;
    lastGlassRects.delete('card');dcomp.removePrefix('card');cardWin.hide();
    const delay=crashReloadDelay(cardCrashes);
    if(delay===0){cardWin.webContents.reload();return;}
@@ -1369,7 +1425,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    if(delay!==undefined)setTimeout(()=>{if(!quitting&&cardWin&&!cardWin.isDestroyed())cardWin.webContents.reload();},delay).unref();
   });
   secure(win);win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});resizeViewport(false);
-  win.on('blur',()=>{endDrag();if(menuOpen&&Date.now()-menuOpenedAt>=320)dismissContextMenu();});win.on('resize',()=>{shape();syncDcompFor('win');});win.on('move',()=>{if(draggingViewport)return;if(pointer.active){syncCardWindow(true);if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');return;}shape();syncCardWindow();syncDcompFor('win');sendLayout();});
+  win.on('blur',()=>{endDrag();if(menuOpen&&Date.now()-menuOpenedAt>=320)dismissContextMenu();});win.on('resize',()=>{shape();syncDcompFor('win');});win.on('move',()=>{if(draggingViewport||dragOrigin)return;if(pointer.active){syncCardWindow(true);if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');return;}shape();syncCardWindow();syncDcompFor('win');sendLayout();});
   win.on('hide',()=>{companion?.interact();clearCompanionBubble();cancelCompanionAction();cancelExternalAction('角色目前未顯示');endDrag();dismissContextMenu();dcomp.hidePrefix('win');dcomp.hidePrefix('card');syncCardWindow();refreshPointerSampling();win.webContents.send('pet:visibility',false);scheduleUiStateWrite();});
   win.on('show',()=>{
     companion?.interact();
@@ -1423,7 +1479,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       const width=Number.isFinite(p?.width)?Math.max(0,Math.min(600,Math.ceil(p.width))):0;
       const height=Number.isFinite(p?.height)?Math.max(0,Math.min(800,Math.ceil(p.height))):0;
       const radius=Number.isFinite(p?.radius)?Math.max(0,Math.min(200,Math.round(p.radius))):28;
-      cardLayoutState=visible&&width>0&&height>0?{visible:true,width,height,radius}:{visible:false,width:0,height:0,radius:0};
+      cardLayoutState=visible&&width>0&&height>0?{visible:true,width,height,radius,menu:p.menu===true}:{visible:false,width:0,height:0,radius:0,menu:false};
       if(visible&&visibility.active)auxVisibility.deferMain();
       syncCardWindow();
       return {ok:true};

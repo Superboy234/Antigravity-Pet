@@ -60,6 +60,8 @@ function windowPhysOrigin(win:BrowserWindow,bounds:Electron.Rectangle,scale:numb
 const RETRY_DELAYS=[250,1000,4000,60000];
 const HEALTHY_MS=30000;
 const MAX_ROW_SLOTS=32;
+// A helper that has not confirmed a move for this long no longer gets to move the windows.
+const MOVE_ACK_MS=250;
 export type SpawnHelper=(exe:string,args:string[],options:SpawnOptions)=>ChildProcess;
 
 export class DcompGlassManager {
@@ -73,6 +75,9 @@ export class DcompGlassManager {
  private lastWindowState=new Map<string,{physX:number;physY:number;scale:number}>();
  private ownerWindows=new Map<string,BrowserWindow>();
  private rowKeys=new Set<string>();
+ // Where the helper is taking each window, in DIP. getBounds() lags behind until it arrives.
+ private targets=new Map<string,{x:number;y:number}>();
+ private unconfirmedMoveAt?:number;
  private failures=0;
  private readyAt=0;
  private cooldown?:NodeJS.Timeout;
@@ -120,6 +125,7 @@ export class DcompGlassManager {
   if(this.disposed||this.child!==proc)return;
   this.child=undefined;
   this.ready=false;
+  this.unconfirmedMoveAt=undefined;
   this.lastSent.clear();
   if(this.readyAt&&Date.now()-this.readyAt>=HEALTHY_MS)this.failures=0;
   this.readyAt=0;
@@ -141,6 +147,7 @@ export class DcompGlassManager {
    for(const [key,entry] of this.lastRectCmds)this.sendSet(key,entry);
    return;
   }
+  if(line==='MOVED'){this.unconfirmedMoveAt=undefined;return;}
   if(line.startsWith('RAISE ')){
    const parts=line.split(' ');
    const ownerKey=parts[2];
@@ -199,7 +206,7 @@ export class DcompGlassManager {
    this.pruneOwners();
    this.ownerWindows.set(ownerHwnd,win);
   }
-  const bounds=win.getBounds();
+  const bounds={...win.getBounds(),...this.targets.get(cleanPrefix)};
   const display=screen.getDisplayMatching(bounds);
   const scale=display?.scaleFactor||1;
   const clampedSigma=Math.max(0,Math.min(60,Math.round(sigma*10)/10));
@@ -266,7 +273,7 @@ export class DcompGlassManager {
   const keys=this.activeKeys.get(cleanPrefix);
   const prev=this.lastWindowState.get(cleanPrefix);
   if(!keys||!keys.size||!prev)return false;
-  const bounds=win.getBounds();
+  const bounds={...win.getBounds(),...this.targets.get(cleanPrefix)};
   const display=screen.getDisplayMatching(bounds);
   const scale=display?.scaleFactor||1;
   if(Math.abs(scale-prev.scale)>0.01)return false;
@@ -274,9 +281,15 @@ export class DcompGlassManager {
   const dx=Math.round(next.x-prev.physX);
   const dy=Math.round(next.y-prev.physY);
   if(dx===0&&dy===0)return true;
-  prev.physX+=dx;
-  prev.physY+=dy;
-  for(const key of keys){
+  this.shiftCached(cleanPrefix,dx,dy);
+  this.sendRaw(`MOVE_PREFIX ${cleanPrefix}: ${dx} ${dy}`);
+  return true;
+ }
+
+ private shiftCached(prefix:string,dx:number,dy:number){
+  const state=this.lastWindowState.get(prefix);
+  if(state){state.physX+=dx;state.physY+=dy;}
+  for(const key of this.activeKeys.get(prefix)??[]){
    const cached=this.lastRectCmds.get(key);
    if(cached){
     cached.physX+=dx;
@@ -284,9 +297,40 @@ export class DcompGlassManager {
     if(this.ready)this.lastSent.set(key,formatSetCommand(key,cached));
    }
   }
-  this.sendRaw(`MOVE_PREFIX ${cleanPrefix}: ${dx} ${dy}`);
+ }
+
+ // Drag path: the helper moves the windows and their underlays in one DeferWindowPos batch, so no composed
+ // frame shows one without the other. Moving a window from Electron first leaves its glass behind for several
+ // frames. Returns false, with nothing sent, when the caller has to move the windows itself.
+ moveTogether(moves:ReadonlyArray<{prefix:string;win:BrowserWindow;x:number;y:number}>):boolean{
+  const stuck=this.unconfirmedMoveAt!==undefined&&Date.now()-this.unconfirmedMoveAt>MOVE_ACK_MS;
+  if(this.disposed||!this.ready||stuck){this.targets.clear();return false;}
+  const next=[];
+  for(const {prefix,win,x,y} of moves){
+   const clean=sanitizeId(prefix,'w'),owner=win.isDestroyed()?'0':hwndToString(win);
+   if(owner==='0'){this.targets.clear();return false;}
+   const bounds=win.getBounds(),known=this.targets.get(clean)??bounds;
+   const scaleAt=(p:{x:number;y:number})=>screen.getDisplayMatching({...bounds,x:p.x,y:p.y})?.scaleFactor||1;
+   const scale=scaleAt({x,y}),state=this.lastWindowState.get(clean);
+   // Electron has to resize the window itself when the DPI changes.
+   if(Math.abs(scale-(state?.scale??scaleAt(known)))>0.01){this.targets.clear();return false;}
+   const phys=windowPhysOrigin(win,{...bounds,x,y},scale);
+   next.push({clean,owner,x,y,phys,moved:known.x!==x||known.y!==y,dx:state?phys.x-state.physX:0,dy:state?phys.y-state.physY:0});
+  }
+  if(!next.some(m=>m.moved||m.dx||m.dy))return true;
+  const line=['MOVE_GROUP'];
+  for(const {clean,owner,x,y,phys,dx,dy} of next){
+   this.targets.set(clean,{x,y});
+   this.shiftCached(clean,dx,dy);
+   line.push(`${clean}: ${owner} ${phys.x} ${phys.y} ${dx} ${dy}`);
+  }
+  this.unconfirmedMoveAt??=Date.now();
+  this.sendRaw(line.join(' '));
   return true;
  }
+
+ /** The drag is over: positions come from the windows again. */
+ settle(){this.targets.clear();}
 
  hidePrefix(prefix:string){
   const cleanPrefix=sanitizeId(prefix,'w');
@@ -329,6 +373,7 @@ export class DcompGlassManager {
   this.lastWindowState.clear();
   this.ownerWindows.clear();
   this.rowKeys.clear();
+  this.targets.clear();
   const proc=this.child;
   this.child=undefined;
   this.ready=false;

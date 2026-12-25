@@ -11,6 +11,7 @@ import {SettingsView} from './settings-view';
 import {CompanionView} from './companion-view';
 import type {Character} from './core';
 import {silhouetteRows,unmeasuredMask,type CharacterMask} from './character-render';
+import {startShimmer} from './shimmer';
 import {animationsHidden,IdleActionTimer,useErrorBanner} from './renderer-lifecycle';
 import {overlayRow,scaleRect,type Rect} from './geometry';
 
@@ -256,7 +257,7 @@ function Overlay({data,onError,error,clear}:{data:any;onError:(e:any)=>void;erro
       reportGlassRects([]);
       return;
     }
-    // During dragging, main.ts translates the underlay atomically via MOVE_PREFIX.
+    // During dragging, main.ts moves the window and its underlay together.
     // Skip redundant DOM reads & glass-rects IPC unless the dock layout itself flipped/changed.
     if(dragging&&lastGlassRects.current&&lastGlassRects.current.length>0&&lastDragDockKey.current===dragDockKey){
       return;
@@ -474,11 +475,13 @@ function App(){
     document.documentElement.toggleAttribute('data-reduced-motion',reducedMotion);
   },[reducedMotion]);
 
-  // The card window is never throttled, so its endless shimmer has to be paused by hand.
-  const pauseAnimations=view==='card'&&animationsHidden(windowVisible,data?.state?.settings?.visible);
-  useLayoutEffect(()=>{
-    document.documentElement.toggleAttribute('data-window-hidden',pauseAnimations);
-  },[pauseAnimations]);
+  // The card window is never throttled, so its shimmer must not run while nobody can see it.
+  const shimmering=view==='card'&&!reducedMotion&&!animationsHidden(windowVisible,data?.state?.settings?.visible)&&
+    Boolean(data?.activities?.some((item:{status:string})=>['thinking','working'].includes(item.status)));
+  useEffect(()=>{
+    if(!shimmering||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+    return startShimmer(document.documentElement.style);
+  },[shimmering]);
 
   // Opening the menu focuses its first item by script; only real key use may show the focus ring.
   const cardMenuOpen=view==='card'&&Boolean(data?.menuOpen??data?.contextMenu);

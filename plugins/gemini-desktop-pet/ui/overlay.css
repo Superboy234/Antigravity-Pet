@@ -544,11 +544,6 @@
 }
 
 /* Restrained cool starlight shimmer when active/loading */
-@keyframes liquid-shimmer {
-  0% { background-position: 160% 0; }
-  45%, 100% { background-position: -80% 0; }
-}
-
 .activity-card[data-loading="true"] .card-copy :is(strong, span),
 .activity-card .card-copy[data-loading="true"] :is(strong, span) {
   background-image: linear-gradient(
@@ -562,7 +557,8 @@
   background-clip: text;
   -webkit-text-fill-color: transparent;
   text-shadow: none;
-  animation: liquid-shimmer 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  /* Moved by src/shimmer.ts. Without it the light rests outside the text. */
+  background-position: var(--shimmer-x, -80%) 0;
 }
 
 /* Hover-reveal Right Action Cluster (32×32px Codex Circles) + Text Fade Mask */
@@ -1120,17 +1116,19 @@
   transform: scale(0.98);
 }
 
-.context-menu .menu-sep,
-.menu-sep {
-  height: 1px;
-  margin: 4px 6px;
-  border: 0;
-  background: var(--codex-border-subtle);
+/* The close button shares the first row, so that row leaves room for it. */
+.context-menu .menu-item:first-child {
+  width: calc(100% - 32px);
 }
 
-:root[data-window-hidden] .activity-card[data-loading="true"] .card-copy :is(strong, span),
-:root[data-window-hidden] .activity-card .card-copy[data-loading="true"] :is(strong, span) {
-  animation-play-state: paused;
+.context-menu .menu-item.menu-close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+  color: var(--muted);
 }
 
 /* Forced colors drop the gradient but keep the transparent text fill */
@@ -1139,7 +1137,6 @@
   .activity-card .card-copy[data-loading="true"] :is(strong, span) {
     background-image: none;
     -webkit-text-fill-color: currentColor;
-    animation: none;
   }
 }
 
@@ -1149,7 +1146,6 @@
   .activity-card .card-copy[data-loading="true"] :is(strong, span) {
     background-image: none;
     -webkit-text-fill-color: currentColor;
-    animation: none;
   }
 }
 
@@ -1157,5 +1153,4 @@
 [data-reduced-motion] .activity-card .card-copy[data-loading="true"] :is(strong, span) {
   background-image: none;
   -webkit-text-fill-color: currentColor;
-  animation: none;
 }

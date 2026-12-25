@@ -136,6 +136,19 @@ export function physicalCard(_scaleFactor=1){return {width:cardWidth,height:56};
 export function notificationWidth(workAreaWidth:number,_scaleFactor=1){
  return Math.max(1,Math.min(cardWidth,Math.round(workAreaWidth-cardSafeMargin*2)));
 }
+/** The transparent room the card window keeps around its content for the shadow. */
+const menuInset={x:10,top:8,bottom:16};
+/** Opens the menu at the pointer like a native one: down and right of it, or towards the side with room. */
+export function menuWindowBounds(point:Point,workArea:Rect,card:{width:number;height:number}):Rect{
+ const width=Math.ceil(card.width),height=Math.ceil(card.height),margin=8;
+ const menu={width:width-menuInset.x*2,height:height-menuInset.top-menuInset.bottom};
+ const fit=(at:number,size:number,start:number,length:number)=>{
+  const end=start+length-margin;
+  return Math.max(start+margin,Math.min(at+size<=end?at:at-size,end-size));
+ };
+ return {x:Math.round(fit(point.x,menu.width,workArea.x,workArea.width)-menuInset.x),
+  y:Math.round(fit(point.y,menu.height,workArea.y,workArea.height)-menuInset.top),width,height};
+}
 export function cardWindowBounds(anchor:Rect,workArea:Rect,card:{width:number;height:number},controlsOnly=false):Rect{
  const margin=8;
  const gap=10;
