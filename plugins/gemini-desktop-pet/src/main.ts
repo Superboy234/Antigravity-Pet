@@ -1,10 +1,15 @@
 import {activitySummary,alreadyApplied,markUnconfirmed,reconcileActivity,markNativeUnconfirmed,reconcileNativeActivity} from './core';
 import {NativeObserver,observedIds,UnknownBackoff} from './native-observer';
-import {NEAR_MS,hoverSample} from './pointer-sampling';
-import {applyGlass,available,dcompAvailable,detectGlassEngine,type GlassEngine} from './windows-glass';
+import {hoverSample,pointerSampler} from './pointer-sampling';
+import {listActivities,type ActivityItem} from './activity-list';
+import {CardWindow} from './card-window';
+import {MiniMedia} from './mini-media';
+import {SystemNotices} from './system-notices';
+import {applyGlass,dcompAvailable,detectGlassEngine,type GlassEngine} from './windows-glass';
 import {DcompGlassManager,type GlassRectInput} from './dcomp-glass';
 import {DEFAULT_GLASS_PRESET,DEFAULT_GLASS_TRANSPARENCY,GLASS_PRESETS,clampGlassTransparency,glassBlurSigma,isGlassPresetId,resolveGlassPreset,type GlassPresetChoice} from './glass';
-import {checkUpdate,computeBuildHash,countPendingReceipts,hasRollbackBackup,readUpdaterPrefs,sourceDirPolicyError,writeUpdaterPrefs} from './hot-updater';
+import {computeBuildHash} from './hot-updater';
+import {hostControlDir,hostControlResultsDir,invokeHostControl} from './host-control';
 import {disconnectBridgeForTest} from './bridge';
 import {VisibilityGate} from './visibility';
 import {acquireInstanceLock,crashReloadDelay} from './window-lifecycle';
@@ -14,19 +19,18 @@ import {ChatReceipts} from './chat-receipts';
 import {CompanionHost,companionWindowOps} from './companion/host';
 import {hitPart,responseAction,touchAction} from './companion/presentation';
 import {app,BrowserWindow,Menu,Tray,clipboard,nativeImage,nativeTheme,screen,ipcMain,Notification,powerMonitor,dialog,protocol,net} from 'electron';
-import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+import fs from 'node:fs';import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {initial,apply,activities,preferred,PetState,Character,validateCharacter,ActionScheduler,UUID,defaults,acknowledge,acknowledgeViewed,activityAt,attentionNeeded,dismissActivity,dismissalEnds,errorExpiry,expireStaleActivity,pruneByConversation,ERROR_TTL,type ActivityDismissal,noticeDestination,noticeTitle,reconcileNoticeMetadata,conversationTitle,pruneConversations,toastExpired,type Activity,type NativeActivityObservation,type Notice,type PetEvent} from './core';
-import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch,UnreadableData} from './io';import {StateStore,UiStateWriter,loadState,pruneResults,pruneTemporary,type StateRecovery,type Urgency} from './state-store';import {FrameSender,windowConstants,windowFrame,type FrameRole} from './frames';import {navigate,windowsNoticeXml} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type FileTransferSource,type QuestionView} from './bridge';
+import {apply,activities,preferred,PetState,ActionScheduler,UUID,acknowledge,acknowledgeViewed,attentionNeeded,dismissActivity,dismissalEnds,errorExpiry,expireStaleActivity,pruneByConversation,ERROR_TTL,type ActivityDismissal,noticeDestination,noticeTitle,reconcileNoticeMetadata,pruneConversations,type NativeActivityObservation,type Notice,type PetEvent} from './core';
+import {DATA,atomic,read,diagnostic,pruneDiagnostics,inboxBatch,UnreadableData} from './io';import {StateStore,UiStateWriter,loadState,pruneResults,pruneTemporary,type StateRecovery,type Urgency} from './state-store';import {FrameSender,windowConstants,windowFrame,type FrameRole} from './frames';import {navigate} from './navigation';import {fontPresentation} from './fonts';import {DESKTOP_TYPEFACES,request,startBridge,stopBridge,type DesktopTypeface,type QuestionView} from './bridge';
 import {foreground,ForegroundTracker} from './foreground';
 import {activityDestination,addedNotice,composerTarget,replyMayUseComposer,requestedConversation} from './main-rules';
-import {randomUUID} from 'node:crypto';
-import {DragController,activityCardHeight,cardWindowBounds,menuWindowBounds,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
+import {DragController,activityCardHeight,questionCardHeight,clampOrigin,miniCompactHeight,miniComposerMaxHeight,notificationSide,notificationWidth,overlayPlacement,petRect,physicalCard,scaleRect,toolbarRect,type NoticeSide,type Rect} from './geometry';import {capabilities} from './capabilities';
 import {characterAssetPath,characters,importCharacter,type CharacterPack} from './characters';
 const retentionTimer=setInterval(()=>{pruneDiagnostics();pruneData();},3600000);retentionTimer.unref();pruneDiagnostics();
 const VERSION:string=require('../plugin.json').version;
 const launchedAt=Date.now();
-const ROOT=path.resolve(__dirname,'..');const glassPrefsPath=path.join(DATA,'glass-prefs.json');const uiStatePath=path.join(DATA,'ui-state.json');const commandResultsDir=path.join(DATA,'command-results');const actionResultsDir=path.join(DATA,'action-results');const hostControlDir=path.join(DATA,'host-control');const hostControlResultsDir=path.join(DATA,'host-control-results');
+const ROOT=path.resolve(__dirname,'..');const glassPrefsPath=path.join(DATA,'glass-prefs.json');const uiStatePath=path.join(DATA,'ui-state.json');const commandResultsDir=path.join(DATA,'command-results');const actionResultsDir=path.join(DATA,'action-results');
 // Display and diagnostics only: empty until the first window is up.
 let buildHash='';
 const BOOT_ID=process.env.GEMINI_PET_BOOT_ID||`standalone-${process.pid}`;
@@ -77,12 +81,16 @@ function applyWindowIcon(w:BrowserWindow){
 function syncDcompFor(prefix:'win'|'card'|'mini'){
  if(!useDcomp)return;
  if(quitting||glassPaused||visibility.active){dcomp.hidePrefix(prefix);return;}
- const target=prefix==='win'?win:prefix==='card'?cardWin:mini;
+ const target=prefix==='win'?win:prefix==='card'?cards.win:mini;
  if(!target||target.isDestroyed()||!target.isVisible()){dcomp.hidePrefix(prefix);return;}
  if(prefix==='card'&&miniActive()){dcomp.hidePrefix(prefix);return;}
  const entry=lastGlassRects.get(prefix);
  if(!entry||!entry.rects.length){dcomp.hidePrefix(prefix);return;}
  dcomp.syncWindow(prefix,target,entry.rects,entry.sigma);
+}
+/** Lets the glass follow a window that only moved, or rebuilds it when the helper cannot. */
+function moveGlass(prefix:'win'|'card'|'mini',window:BrowserWindow){
+ if(useDcomp&&!dcomp.moveWindow(prefix,window))syncDcompFor(prefix);
 }
 function updateGlassAvailability(){
  const paused=!dcompAvailable(dcomp.supported);
@@ -90,57 +98,8 @@ function updateGlassAvailability(){
  glassPaused=paused;
  for(const prefix of ['win','card','mini'] as const)syncDcompFor(prefix);
 }
-async function invokeHostControl(action:string,payload?:Record<string,unknown>):Promise<any>{
- const managed=Number.isSafeInteger(Number(process.env.GEMINI_PET_HOST_PID))&&Number(process.env.GEMINI_PET_HOST_PID)>0;
- const fallback=()=>{
-  if(action==='host-status'){
-   return {
-    ok:true,hostPid:null,childPid:process.pid,running:true,restarting:false,
-    bootId:BOOT_ID,version:VERSION,buildHash,glassEngine:currentGlassEngine,
-    avatarDataUri,pluginDir:ROOT,dataDir:DATA,sourceDir:readUpdaterPrefs(DATA).sourceDir,
-    hasRollback:hasRollbackBackup(DATA),pendingReceipts:countPendingReceipts(DATA),managed:false,
-    uiState:buildUiState(),
-   };
-  }
-  if(action==='check-update'){
-   const src=typeof payload?.sourceDir==='string'&&payload.sourceDir.trim()?payload.sourceDir.trim():readUpdaterPrefs(DATA).sourceDir;
-   return checkUpdate(ROOT,src);
-  }
-  if(action==='set-source-dir'){
-   const trimmed=typeof payload?.sourceDir==='string'?payload.sourceDir.trim():'';
-   if(trimmed){
-    const denied=sourceDirPolicyError(trimmed);
-    if(denied)return {ok:false,sourceDir:trimmed,error:denied};
-    try{if(!fs.statSync(trimmed).isDirectory())return {ok:false,sourceDir:trimmed,error:'來源路徑不是有效目錄'};}
-    catch{return {ok:false,sourceDir:trimmed,error:'來源目錄不存在'};}
-   }
-   const saved=writeUpdaterPrefs(DATA,{sourceDir:trimmed});
-   return {ok:true,sourceDir:saved.sourceDir};
-  }
-  return {ok:false,error:'目前非受管模式，請透過 Antigravity 啟動桌寵以使用背景熱重啟'};
- };
- if(!managed)return fallback();
- const id=randomUUID();
- const reqPath=path.join(hostControlDir,`${id}.json`);
- const resPath=path.join(hostControlResultsDir,`${id}.json`);
- try{atomic(reqPath,{id,action,payload:payload??{},at:Date.now()});}
- catch(err){return {ok:false,error:`寫入主管指令失敗：${(err as Error).message}`};}
- // An update may wait 45 s for the new pet and then still has to roll back.
- const timeoutMs=action==='hot-update'?90000:['hot-restart','rollback'].includes(action)?60000:3500;
- const deadline=Date.now()+timeoutMs;
- while(Date.now()<deadline){
-  if(fs.existsSync(resPath)){
-   const outcome=read<any>(resPath,null);
-   if(outcome&&typeof outcome==='object'){
-    try{fs.unlinkSync(resPath);}catch{}
-    return outcome;
-   }
-  }
-  await new Promise(resolve=>setTimeout(resolve,40).unref());
- }
- try{fs.unlinkSync(reqPath);}catch{/* The host has taken it; its own age check covers a late start. */}
- if(['host-status','check-update','set-source-dir'].includes(action))return fallback();
- return {ok:false,error:'背景熱操作逾時，請稍後再試'};
+function hostControl(action:string,payload?:Record<string,unknown>){
+ return invokeHostControl(ROOT,action,payload,()=>({bootId:BOOT_ID,version:VERSION,buildHash,glassEngine:currentGlassEngine,avatarDataUri,uiState:buildUiState()}));
 }
 let sourceDirPrompt:AbortController|undefined;
 /** The host asks before a page in the IDE may change what gets installed. Anything but a clear yes counts as no. */
@@ -276,7 +235,7 @@ function queueExternalAction(event:{id:string;at:number;actionId:string}){
 }
 function companionIdle(summary?:ReturnType<typeof activitySummary>){
  return {visible:!!win?.isVisible()&&!visibility.active,
-  blocked:pointer.armed||miniActive()||menuOpen||(summary?summary.activeCount>0||summary.needsAttention:
+  blocked:pointer.armed||miniActive()||cards.menuOpen||(summary?summary.activeCount>0||summary.needsAttention:
    activities(state).some(row=>['working','thinking'].includes(row.state)||attentionNeeded(row)))};
 }
 let openingActivityCid:string|undefined;
@@ -285,17 +244,15 @@ const answeringQuestions=new Set<string>();
 const attemptedQuestions=new Map<string,string>();
 const completedTools=new Map<string,string>();
 const titleReads=new Map<string,number>();
-let state:PetState;let win:BrowserWindow;let cardWin:BrowserWindow|undefined;let tray:Tray;let settingsWin:BrowserWindow|undefined;let companionWin:BrowserWindow|undefined;let scheduler:ActionScheduler;let receipts:ChatReceipts;
+let state:PetState;let win:BrowserWindow;let tray:Tray;let settingsWin:BrowserWindow|undefined;let companionWin:BrowserWindow|undefined;let scheduler:ActionScheduler;let receipts:ChatReceipts;
 let cardMaterial:'dcomp'|'acrylic'|'css'='css';
-let cardLayoutState={visible:false,width:0,height:0,radius:32,menu:false};
-let cardFocusRequested=false;
 let selectedActivityCid:string|undefined;
 let desktopTypeface:DesktopTypeface|undefined;let fontSyncRevision=0;
 let captureTimer:NodeJS.Timeout|undefined;let actionTimer:NodeJS.Timeout|undefined;
 let inboxWatcher:fs.FSWatcher|undefined;let inboxTimer:NodeJS.Timeout|undefined;let inboxPoll:NodeJS.Timeout|undefined;let fontTimer:NodeJS.Timeout|undefined;let staleTimer:NodeJS.Timeout|undefined;let errorTimer:NodeJS.Timeout|undefined;let parentTimer:NodeJS.Timeout|undefined;
-let requestedRects:Electron.Rectangle[]=[];let lastHover=false;let inFlight=new Set<string>();let quitting=false;let processed=0;
-let lastShape='';const pointer=new DragController();let menuOpen=false;let menuOpenedAt=0;let mini:BrowserWindow|undefined;let miniLastMode:string|undefined;let miniLastHeight:number|undefined;let miniFallbackDraft:string|undefined;let miniReady=false;let miniClosing=false;let miniTarget:string|undefined;let miniSelecting=false;let miniBusy=false;let miniHidden=false;let miniRequest:{cid?:string;fresh:boolean}|undefined;let miniOpened:((ready:boolean)=>void)|undefined;const foregroundView=new ForegroundTracker();let noticeExpanded=false;
-const miniMedia=new WeakMap<BrowserWindow,Set<string>>();
+let requestedRects:Electron.Rectangle[]=[];let inFlight=new Set<string>();let quitting=false;let processed=0;
+let lastShape='';const pointer=new DragController();let mini:BrowserWindow|undefined;let miniLastMode:string|undefined;let miniLastHeight:number|undefined;let miniFallbackDraft:string|undefined;let miniReady=false;let miniClosing=false;let miniTarget:string|undefined;let miniSelecting=false;let miniBusy=false;let miniHidden=false;let miniRequest:{cid?:string;fresh:boolean}|undefined;let miniOpened:((ready:boolean)=>void)|undefined;const foregroundView=new ForegroundTracker();let noticeExpanded=false;
+const miniMedia=new MiniMedia({current:owner=>mini===owner&&!owner.isDestroyed(),generation:()=>bridgeGeneration,connected:()=>!quitting&&bridgeTransport});
 /** Collapsed composers that hold a draft for another conversation. The draft lives only in its own renderer. */
 interface ParkedMini {window:BrowserWindow;target?:string;createOperation?:string;fallbackDraft?:string;mode?:string;height?:number;}
 const parkedMinis:ParkedMini[]=[];
@@ -308,8 +265,6 @@ const settingsOperations=new Set(['new','chat','configure','fonts','import-chara
 const companionOperations=new Set<string>(companionWindowOps);
 function miniVisible(){return !!mini&&!mini.isDestroyed()&&mini.isVisible();}
 function miniActive(){return !!mini&&!mini.isDestroyed()&&(mini.isVisible()||!miniReady);}
-let pointerTimer:NodeJS.Timeout|undefined;
-let pointerMode:'off'|'hover'|'drag'='off';
 let viewportSize={width:440,height:650};
 let characterSilhouette:Rect|null|undefined,silhouetteComplete=false;
 let expandedNoticeSide:NoticeSide='below';
@@ -319,102 +274,35 @@ function positionViewport(origin:{x:number;y:number}){
  // size back via setPosition grows the window on successive moves.
  win.setBounds({...origin,...viewportSize});
 }
-function setProximity(inside:boolean){
- if(inside===lastHover)return;
- lastHover=inside;
- if(!quitting&&!win.isDestroyed())win.webContents.send('pet:proximity',inside);
-}
-function sampleProximity(){
- if(measureResources)resourceCounters.hoverSamples++;
- const cursor=screen.getCursorScreenPoint(),bounds=win.getBounds();
- const {inside,delay}=hoverSample(requestedRects,cursor.x-bounds.x,cursor.y-bounds.y);
- setProximity(inside);
- return delay;
-}
-let hoverDelay=NEAR_MS;
-function sampleHover(){
- clearTimeout(pointerTimer);pointerTimer=undefined;
- if(quitting||pointerMode!=='hover'||win.isDestroyed())return;
- try{hoverDelay=sampleProximity();}
- finally{pointerTimer=setTimeout(sampleHover,hoverDelay).unref();}
-}
-function refreshPointerSampling(){
- const next=quitting||win.isDestroyed()||!win.isVisible()||miniActive()?'off':pointer.armed?'drag':requestedRects.length?'hover':'off';
- if(next===pointerMode){
-  // The regions or the window may have moved towards a pointer that was far away.
-  if(next==='hover'&&hoverDelay>NEAR_MS)sampleHover();
-  return;
- }
- clearInterval(pointerTimer);pointerTimer=undefined;pointerMode=next;
- if(next==='off'){setProximity(false);return;}
- if(next==='hover')sampleHover();
+const sampler=pointerSampler({
+ alive:()=>!quitting&&!win.isDestroyed(),
+ hover:()=>{
+  if(measureResources)resourceCounters.hoverSamples++;
+  const cursor=screen.getCursorScreenPoint(),bounds=win.getBounds();
+  return hoverSample(requestedRects,cursor.x-bounds.x,cursor.y-bounds.y);
+ },
+ proximity:inside=>{if(!quitting&&!win.isDestroyed())win.webContents.send('pet:proximity',inside);},
+ drag:sampleDrag,
  // Windows timers wake on a coarse grid, so 16ms often lasts two steps. Moving the windows from here takes longer than 8ms.
- else pointerTimer=setInterval(sampleDrag,useDcomp&&!glassPaused?8:16).unref();
+ dragInterval:()=>useDcomp&&!glassPaused?8:16,
+});
+function refreshPointerSampling(){
+ sampler.setMode(quitting||win.isDestroyed()||!win.isVisible()||miniActive()?'off':pointer.armed?'drag':requestedRects.length?'hover':'off');
 }
 function overlayCenter(bounds:Electron.Rectangle,pet:Electron.Rectangle){
  const anchor=state.settings.mini?toolbarRect(pet,true):characterSilhouette?scaleRect(pet,characterSilhouette):pet;
  return {x:Math.round(bounds.x+anchor.x+anchor.width/2),y:Math.round(bounds.y+anchor.y+anchor.height/2)};
 }
-interface ActivityItem {
- cid:string;status:Activity;title:string;caption:string;count:number;tool?:string;question?:QuestionView;answering:boolean;opening:boolean;
-}
 function activityList(summary=activitySummary(state),cap=capabilities()):ActivityItem[]{
  if(miniActive())return [];
- const now=Date.now();
- const WAITING_TTL=24*3600*1000;
- const REVIEW_TTL=7*24*3600*1000;
- const all=activities(state);
- if(!all.length)return [];
- const isAvailable=(question:QuestionView)=>question.permissionTarget!==undefined?cap.permissionAnswer:cap.questionAnswer;
- const preferredCid=summary.primary?.cid;
- const validQuestion=(cid:string,status:Activity)=>{
-  const offered=questions.get(cid);
-  return offered&&isAvailable(offered)&&status!=='unknown'&&attemptedQuestions.get(cid)!==offered.id?offered:undefined;
- };
- const unreadNoticeCids=new Set(state.notices.map(n=>n.cid));
- // Match Codex activity filtering: keep only waiting (permission/question), active running,
- // recent errors, and unread completions; drop all historical idle and stale unknown conversations.
- const candidates:Array<{conversation:typeof all[number];priority:number;question?:QuestionView}>=[];
- for(const c of all){
-  if(c.state==='idle')continue;
-  const q=validQuestion(c.cid,c.state);
-  if(!q&&dismissedActivityTurns.has(c.cid))continue;
-  if(q?.permissionTarget!==undefined){
-   candidates.push({conversation:c,priority:0,question:q});
-  }else if(q){
-   candidates.push({conversation:c,priority:1,question:q});
-  }else if(c.state==='waiting'&&now-activityAt(c)<=WAITING_TTL){
-   candidates.push({conversation:c,priority:1});
-  }else if(c.state==='error'&&now-c.at<=ERROR_TTL&&((c.attentionAt??c.at)>(c.handledAt??0)||c.unread||unreadNoticeCids.has(c.cid))){
-   candidates.push({conversation:c,priority:2});
-  }else if(c.state==='working'||c.state==='thinking'){
-   candidates.push({conversation:c,priority:3});
-  }else if(c.state==='done'&&(c.unread||unreadNoticeCids.has(c.cid))&&now-c.at<=REVIEW_TTL){
-   candidates.push({conversation:c,priority:4});
-  }
- }
- candidates.sort((a,b)=>{
-  if(a.priority!==b.priority)return a.priority-b.priority;
-  if(a.conversation.cid===preferredCid&&b.conversation.cid!==preferredCid)return -1;
-  if(b.conversation.cid===preferredCid&&a.conversation.cid!==preferredCid)return 1;
-  return b.conversation.at-a.conversation.at;
- });
- const count=candidates.length;
- return candidates.map(({conversation,question})=>{
-  const {cid,state:status}=conversation;
-  return {cid,status,title:conversationTitle(cid,conversation.title)??'未命名對話',caption:conversation.caption,count,
-   tool:status==='thinking'||status==='working'?completedTools.get(cid):undefined,
-   question,answering:answeringQuestions.has(cid),opening:openingActivityCid===cid};
- });
+ return listActivities(state,{primary:summary.primary?.cid,cap,questions,attempted:attemptedQuestions,answering:answeringQuestions,
+  dismissed:dismissedActivityTurns,completedTools,opening:openingActivityCid});
 }
+/** The selected activity, or the first one once that has left the list. */
 function resolveActivityIndex(list:ActivityItem[]){
- if(!list.length){selectedActivityCid=undefined;return 0;}
- if(selectedActivityCid){
-  const idx=list.findIndex(item=>item.cid===selectedActivityCid);
-  if(idx>=0)return idx;
-  selectedActivityCid=undefined;
- }
- return 0;
+ const index=list.findIndex(item=>item.cid===selectedActivityCid);
+ if(index<0)selectedActivityCid=undefined;
+ return Math.max(0,index);
 }
 function activityCard(summary=activitySummary(state),cap=capabilities()){
  const list=activityList(summary,cap);
@@ -437,62 +325,12 @@ function petScreenAnchor(){
   workArea:display.workArea,
  };
 }
-/** Where the menu was asked for. */
-let menuPoint:{x:number;y:number}|undefined;
-function cardShouldShow(){
- // The menu opens elsewhere than the cards, so the window waits until its content matches the place.
- return cardLayoutState.menu===menuOpen&&!quitting&&!visibility.active&&state.settings.visible&&win?.isVisible()===true&&!miniActive()&&
-  cardLayoutState.visible&&cardLayoutState.width>0&&cardLayoutState.height>0;
-}
-function nextCardBounds(){
- if(menuOpen&&menuPoint)return menuWindowBounds(menuPoint,screen.getDisplayNearestPoint(menuPoint).workArea,cardLayoutState);
- const {anchor,workArea}=petScreenAnchor();
- return cardWindowBounds(anchor,workArea,{width:cardLayoutState.width,height:cardLayoutState.height},state.settings.mini);
-}
-// At fractional DPI a window reports up to a pixel more than it was given, so its size only counts as changed
-// when another one is wanted or it no longer reports what it did after the last resize.
-let cardSize:{asked:Electron.Rectangle;got:Electron.Rectangle}|undefined;
-function cardSizeMatches(next:Electron.Rectangle,current:Electron.Rectangle){
- const same=(a:Electron.Rectangle,b:Electron.Rectangle)=>a.width===b.width&&a.height===b.height;
- if(same(next,current))return true;
- return !!cardSize&&same(next,cardSize.asked)&&Math.abs(current.width-cardSize.got.width)<=1&&Math.abs(current.height-cardSize.got.height)<=1;
-}
-function syncCardWindow(fastMove=false){
- if(!cardWin||cardWin.isDestroyed())return;
- if(!cardShouldShow()){
-  dcomp.hidePrefix('card');
-  if(cardWin.isVisible()){
-   if(cardFocusRequested||menuOpen)cardWin.setFocusable(false);
-   cardWin.hide();
-  }
-  return;
- }
- const isWindows=process.platform==='win32';
- const next=nextCardBounds();
- const current=cardWin.getBounds();
- const wasVisible=cardWin.isVisible();
- const sized=cardSizeMatches(next,current);
- if(fastMove&&wasVisible&&sized){
-  if(current.x!==next.x||current.y!==next.y)cardWin.setPosition(next.x,next.y,false);
-  if(useDcomp&&!dcomp.moveWindow('card',cardWin))syncDcompFor('card');
-  return;
- }
- if(current.x!==next.x||current.y!==next.y||!sized){cardWin.setBounds(next);cardSize={asked:next,got:cardWin.getBounds()};}
- const wantsFocus=menuOpen||cardFocusRequested;
- if(wantsFocus){
-  cardWin.setFocusable(true);
-  if(isWindows)cardWin.setSkipTaskbar(true);
-  if(!wasVisible)cardWin.show();
-  if(isWindows)cardWin.setAlwaysOnTop(true,'pop-up-menu');
-  cardWin.moveTop();
-  if(!wasVisible||!cardWin.isFocused())cardWin.focus();
- }else{
-  cardWin.setFocusable(false);
-  if(!wasVisible)cardWin.showInactive();
-  if(isWindows)cardWin.setAlwaysOnTop(true,'pop-up-menu');
- }
- syncDcompFor('card');
-}
+const cards=new CardWindow({
+ allowed:()=>!quitting&&!visibility.active&&state.settings.visible&&win?.isVisible()===true&&!miniActive(),
+ pet:()=>({...petScreenAnchor(),controlsOnly:state.settings.mini}),
+ workArea:point=>screen.getDisplayNearestPoint(point).workArea,
+ glass:{hide:()=>dcomp.hidePrefix('card'),sync:()=>syncDcompFor('card'),move:window=>moveGlass('card',window)},
+});
 // Position changes only need the height already sent to the overlay. Actions always
 // rebuild the current card and recheck capability and question identity.
 let displayedActivityHeight=0;
@@ -515,14 +353,14 @@ function dragTogether(position:{x:number;y:number}){
  const separately=()=>{dragOrigin=undefined;dcomp.settle();return false;};
  if(!useDcomp||glassPaused)return separately();
  const moves=[{prefix:'win',win,...position}];
- if(cardWin&&!cardWin.isDestroyed()){
-  const shown=cardWin.isVisible();
-  if(shown!==cardShouldShow())return separately();
+ if(cards.win&&!cards.win.isDestroyed()){
+  const shown=cards.win.isVisible();
+  if(shown!==cards.shouldShow())return separately();
   if(shown){
    dragOrigin=position;
-   const next=nextCardBounds(),current=cardWin.getBounds();
-   if(!cardSizeMatches(next,current))return separately();
-   moves.push({prefix:'card',win:cardWin,x:next.x,y:next.y});
+   const next=cards.nextBounds(),current=cards.win.getBounds();
+   if(!cards.sizeMatches(next,current))return separately();
+   moves.push({prefix:'card',win:cards.win,x:next.x,y:next.y});
   }
  }
  if(!dcomp.moveTogether(moves))return separately();
@@ -550,14 +388,14 @@ function sampleDrag(){
  if(!wasActive){
   if(process.platform==='win32')win.moveTop();
   if(!together){
-   syncCardWindow(true);
-   if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');
+   cards.sync(true);
+   moveGlass('win',win);
   }
   shape();win.webContents.send('pet:dragging',true);
   if(bubble)broadcast();
  }else if(moved&&!together){
-  syncCardWindow(true);
-  if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');
+  cards.sync(true);
+  moveGlass('win',win);
  }
 }
 function endDrag({released=false, notifyRenderer=true}={}){
@@ -568,7 +406,7 @@ function endDrag({released=false, notifyRenderer=true}={}){
  settleDrag();
  refreshPointerSampling();
  if(result.moved){constrain();saveBounds();}
- syncCardWindow();
+ cards.sync();
  syncDcompFor('win');
  if(win&&!win.isDestroyed()){
   if(result.moved){shape();sendLayout();}
@@ -632,7 +470,7 @@ function snapshotFrame(summary=activitySummary(state)){
   companionEnabled:companion?.enabled===true,activeCount:summary.activeCount,openingActivityCid,
   action,actionInstance:scheduler.current?.instance??0,actionBlocked:scheduler.refusal()!==undefined,profile:measureResources,windowReview,
   fonts:fontPresentation(state.settings,desktopTypeface),health,capabilities:cap,layout:win?layout(height):undefined,
-  contextMenu:menuOpen,menuOpen,compactBar:state.settings.mini,glassTransparency,glassPreset,
+  contextMenu:cards.menuOpen,menuOpen:cards.menuOpen,compactBar:state.settings.mini,glassTransparency,glassPreset,
   miniOpen:miniVisible(),miniTarget,miniBusy,miniUnknown:miniUnknown(receipt),
   miniPreviousSend:previousSendPending(),bridgeGeneration,
   noticeExpanded,notificationsOpen:noticeExpanded,openingNoticeId,
@@ -679,7 +517,7 @@ function broadcast({updateActivity=false}={}){
   if(!companion?.enabled||!idle.visible||idle.blocked)clearCompanionBubble();
  }
  const frame=snapshotFrame(summary);
- for(const [role,w] of [['overlay',win],['card',cardWin],['settings',settingsWin],['companion',companionWin],['mini',mini]] as const)
+ for(const [role,w] of [['overlay',win],['card',cards.win],['settings',settingsWin],['companion',companionWin],['mini',mini]] as const)
   if(w&&!w.isDestroyed()&&!w.webContents.isDestroyed())frames.deliver(w.webContents,frameConstants(role),snapshot(role,frame),role==='settings');
  scheduleUiStateWrite();
  clearTimeout(actionTimer);actionTimer=undefined;
@@ -750,7 +588,7 @@ function expireActivity(){
  dirty('activity');
  return true;
 }
-function consumeActivity(e:any){if(!e||!withinTestScope(e))return;const known=!!state.conversations[e.cid];if(apply(state,e,foregroundView.current())){reviewDismissal(e.cid,e.turnStarted===true);updateActivityDetails(e);expireActivity();processed++;const notice=state.notices.at(-1);dirty(notice?.id===e.id?'urgent':'activity');if(notice&&notice.id===e.id){queueSystemNotice(notice);titleReads.delete(notice.cid);void nativeObserver?.refresh();}else if(!known)void nativeObserver?.refresh();queueActivityBroadcast();}}
+function consumeActivity(e:any){if(!e||!withinTestScope(e))return;const known=!!state.conversations[e.cid];if(apply(state,e,foregroundView.current())){reviewDismissal(e.cid,e.turnStarted===true);updateActivityDetails(e);expireActivity();processed++;const notice=state.notices.at(-1);dirty(notice?.id===e.id?'urgent':'activity');if(notice&&notice.id===e.id){systemNotices.queue(notice);titleReads.delete(notice.cid);void nativeObserver?.refresh();}else if(!known)void nativeObserver?.refresh();queueActivityBroadcast();}}
 async function openNoticeConversation(id:string,fallback?:Notice){
  if(openingNoticeId||openingActivityCid)return;
  const notice=state.notices.find(n=>n.id===id)??fallback;
@@ -769,34 +607,7 @@ async function openNoticeConversation(id:string,fallback?:Notice){
   acknowledge(state,cid,[id]);dirty('urgent');
  }finally{openingNoticeId=undefined;broadcast({updateActivity:true});}
 }
-const pendingSystemNotices=new Map<string,NodeJS.Timeout>();
-function queueSystemNotice(notice:Notice){
- if(!state.settings.systemNotifications||!Notification.isSupported()||toastExpired(state,notice))return;
- if((foregroundView.confirmedAt()??0)>=notice.at){showSystemNotice(notice.id);return;}
- // Give the next foreground sample time to acknowledge a card before showing a toast.
- pendingSystemNotices.set(notice.id,setTimeout(()=>showSystemNotice(notice.id),4500).unref());
-}
-function showSystemNotice(id:string){
- clearTimeout(pendingSystemNotices.get(id));pendingSystemNotices.delete(id);
- const notice=state.notices.find(n=>n.id===id);
- if(quitting||!notice||!state.settings.notifications||!state.settings.systemNotifications||!state.settings.notificationTypes.includes(notice.kind))return;
- if(notice.kind==='waiting'&&toastExpired(state,notice))return;
- const target=noticeDestination(notice);
- if((foregroundView.confirmedAt()??0)>=notice.at&&foregroundView.current()===target)return;
- const body=notice.kind==='waiting'?'有工作需要你處理':notice.kind==='error'?'有工作發生錯誤':'有工作已完成';
- const title=(target!==notice.cid?noticeTitle(state,notice):undefined)??'Gemini 工作通知';
- let toastXml:string|undefined;
- if(process.platform==='win32'&&!process.env.GEMINI_PET_TEST){
-  const configRoot=path.join(os.homedir(),'.gemini','config'),links='local-conversation-links';
-  const settings=read<any>(path.join(configRoot,'config.json'),{});
-  if(settings?.plugins?.[links]?.enabled!==false&&settings?.sidecars?.[links+'/broker']?.enabled!==false&&
-    fs.existsSync(path.join(configRoot,'plugins',links,'plugin.json')))toastXml=windowsNoticeXml(target,title,body);
- }
- const toast=new Notification({title,body,silent:true,...(toastXml?{toastXml}:{})});
- toast.on('failed',()=>setHealth('notifications',false,'windows-notification-unavailable'));
- if(!toastXml)toast.on('click',()=>{if(!quitting)void openNoticeConversation(notice.id,notice).catch(()=>setHealth('navigation',false,'open-failed'));});
- toast.show();
-}
+const systemNotices=new SystemNotices({state:()=>state,foreground:foregroundView,open:notice=>openNoticeConversation(notice.id,notice),setHealth});
 function pollInbox(){try{ingest();}catch{setHealth('inbox',false,'unavailable');}}
 function scheduleIngest(ms:number){if(!quitting&&!inboxTimer)inboxTimer=setTimeout(()=>{inboxTimer=undefined;pollInbox();},ms).unref();}
 function ingest(){if(quitting)return;let removed=0;const dir=path.join(DATA,'inbox');
@@ -807,8 +618,8 @@ function ingest(){if(quitting)return;let removed=0;const dir=path.join(DATA,'inb
   if(process.env.GEMINI_PET_TEST&&e.event==='test-inspect'){
    const inspected=mini;
    const geometry=e.inspectGeometry===true?{layout:layout(),displays:screen.getAllDisplays().map(d=>({workArea:d.workArea,scaleFactor:d.scaleFactor})),armed:pointer.armed,dragging:pointer.active,
-    ...(pointerProfile?{pointerSampling:{mode:pointerMode,hover:resourceCounters.hoverSamples,drag:resourceCounters.dragSamples}}:{})}:undefined;
-   const observation={at:Date.now(),version:VERSION,buildHash,bootId:BOOT_ID,glassEngine:currentGlassEngine,glassPreset,connection:health.bridge,action:scheduler.resolve(),primary:preferred(state)?.cid,main:{bounds:win.getBounds(),visible:win.isVisible(),focused:win.isFocused(),title:win.getTitle()},card:cardWin&&!cardWin.isDestroyed()?{bounds:cardWin.getBounds(),visible:cardWin.isVisible(),focused:cardWin.isFocused(),material:cardMaterial,layout:cardLayoutState,title:cardWin.getTitle()}:null,mini:inspected&&!inspected.isDestroyed()?{bounds:inspected.getBounds(),visible:inspected.isVisible(),focused:inspected.isFocused(),loading:inspected.webContents.isLoading(),title:inspected.getTitle()}:null,contextMenu:menuOpen,menuOpen,notificationsOpen:noticeExpanded,glassTransparency,miniBusy,miniUnknown:miniUnknown(),miniTarget:miniTarget??null,miniPreviousSend:previousSendPending(),shapeRows:requestedRects.length,geometry};
+    ...(pointerProfile?{pointerSampling:{mode:sampler.mode,hover:resourceCounters.hoverSamples,drag:resourceCounters.dragSamples}}:{})}:undefined;
+   const observation={at:Date.now(),version:VERSION,buildHash,bootId:BOOT_ID,glassEngine:currentGlassEngine,glassPreset,connection:health.bridge,action:scheduler.resolve(),primary:preferred(state)?.cid,main:{bounds:win.getBounds(),visible:win.isVisible(),focused:win.isFocused(),title:win.getTitle()},card:cards.win&&!cards.win.isDestroyed()?{bounds:cards.win.getBounds(),visible:cards.win.isVisible(),focused:cards.win.isFocused(),material:cardMaterial,layout:cards.layout,title:cards.win.getTitle()}:null,mini:inspected&&!inspected.isDestroyed()?{bounds:inspected.getBounds(),visible:inspected.isVisible(),focused:inspected.isFocused(),loading:inspected.webContents.isLoading(),title:inspected.getTitle()}:null,contextMenu:cards.menuOpen,menuOpen:cards.menuOpen,notificationsOpen:noticeExpanded,glassTransparency,miniBusy,miniUnknown:miniUnknown(),miniTarget:miniTarget??null,miniPreviousSend:previousSendPending(),shapeRows:requestedRects.length,geometry};
    const report=path.join(DATA,'ui-test-observation.json');
    if(liveActivityReview&&e.inspectLive===true){
     const cid=foregroundView.current();
@@ -857,7 +668,7 @@ function ingest(){if(quitting)return;let removed=0;const dir=path.join(DATA,'inb
      if(next){
       showPet();scheduleUiStateWrite(true);
      }else{
-      companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty('urgent');win.hide();syncCardWindow();updateTrayMenu();broadcast();scheduleUiStateWrite(true);
+      hidePet();scheduleUiStateWrite(true);
      }
      result={visible:state.settings.visible,uiState:buildUiState()};
     }else if(cmdOp==='open-mini'){
@@ -895,10 +706,10 @@ function suppressWindows(reason:'capture'|'lock'){
  const visibleMini=miniClosing?undefined:shown(mini);
  visibility.suppress(reason,{main:win.isVisible(),panel:shown(settingsWin),mini:visibleMini,
   focusedMini:visibleMini?.isFocused()?visibleMini:undefined});
- auxVisibility.suppress(reason,{main:!!shown(cardWin),panel:shown(companionWin)});
+ auxVisibility.suppress(reason,{main:!!shown(cards.win),panel:shown(companionWin)});
  companion?.interact();clearCompanionBubble();cancelCompanionAction();
  endDrag();dcomp.hidePrefix('win');dcomp.hidePrefix('card');dcomp.hidePrefix('mini');
- for(const w of [win,cardWin,settingsWin,companionWin,mini])if(w&&!w.isDestroyed())w.hide();
+ for(const w of [win,cards.win,settingsWin,companionWin,mini])if(w&&!w.isDestroyed())w.hide();
 }
 function restoreWindows(reason:'capture'|'lock'){
  const before=visibility.resume(reason);
@@ -913,10 +724,11 @@ function restoreWindows(reason:'capture'|'lock'){
   else mini.showInactive();
   mini.webContents.send('pet:visibility',true);
  }
- shape();syncCardWindow();syncDcompFor('win');syncDcompFor('mini');broadcast();
+ shape();cards.sync();syncDcompFor('win');syncDcompFor('mini');broadcast();
 }
 function showMain(){if(!visibility.deferMain())win.showInactive();}
-function showPet(){state.settings.visible=true;dirty('urgent');showMain();syncCardWindow();updateTrayMenu();broadcast();}
+function showPet(){state.settings.visible=true;dirty('urgent');showMain();cards.sync();updateTrayMenu();broadcast();}
+function hidePet(){companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty('urgent');win.hide();cards.sync();updateTrayMenu();broadcast();}
 function showAuxiliary(window:BrowserWindow,kind:'settings'|'companion'|'mini'){
  if(window.isDestroyed())return;
  if(kind==='companion'){if(auxVisibility.defer('panel',window))return;}
@@ -930,23 +742,8 @@ function menuOrigin(){
  const {toolbar}=layout().placement;
  return {x:Math.round(bounds.x+toolbar.x+toolbar.width/2),y:Math.round(bounds.y+toolbar.y+toolbar.height)};
 }
-function setMenuOpen(open:boolean){
- if(menuOpen===open)return;
- menuOpen=open;
- menuPoint=open?menuOrigin():undefined;
- // Hidden until the card reports the content that belongs to its next place.
- syncCardWindow();
- if(!open){
-  menuOpenedAt=0;
-  if(!cardFocusRequested&&cardWin&&!cardWin.isDestroyed()){
-   cardWin.setFocusable(false);
-   if(cardWin.isFocused())cardWin.blur();
-  }
-  return;
- }
- menuOpenedAt=Date.now();
-}
-function dismissContextMenu(){if(menuOpen){setMenuOpen(false);broadcast();}}
+function setMenuOpen(open:boolean){if(cards.menuOpen!==open)cards.setMenu(open?menuOrigin():undefined);}
+function dismissContextMenu(){if(cards.menuOpen){setMenuOpen(false);broadcast();}}
 function miniBounds(mode?:string,composerHeight?:number){
  const bounds=win.getBounds(),{area,scaleFactor,placement:{toolbar}}=layout();
  const width=notificationWidth(area.width,scaleFactor);
@@ -976,7 +773,7 @@ function reopenMini(opened:BrowserWindow){
  miniClosing=false;miniHidden=false;opened.setIgnoreMouseEvents(false);
  opened.setBounds(miniBounds(miniLastMode,miniLastHeight));
  showAuxiliary(opened,'mini');
- shape();syncCardWindow();syncDcompFor('mini');
+ shape();cards.sync();syncDcompFor('mini');
  opened.webContents.send('pet:visibility',true);
  broadcast();checkMiniReceipt();
 }
@@ -1036,8 +833,8 @@ function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
  if(isWindows)opened.setAlwaysOnTop(true,'pop-up-menu');
  applyWindowIcon(opened);
  const material=floatingMaterial;
- miniMedia.set(opened,new Set());
- shape();syncCardWindow();secure(opened);opened.setContentProtection(!process.env.GEMINI_PET_TEST);
+ miniMedia.open(opened);
+ shape();cards.sync();secure(opened);opened.setContentProtection(!process.env.GEMINI_PET_TEST);
  if(process.env.GEMINI_PET_TEST)diagnostic('test','mini','created');
  // A busy PC can need well over five seconds; closing earlier made the click look ignored.
  const readyTimeout=setTimeout(()=>{if(mini===opened&&!miniReady){setHealth('mini',false,'load-timeout');opened.close();}},30000).unref();
@@ -1048,19 +845,19 @@ function openMini(requested?:unknown,fallbackDraft?:string,fresh=false){
  opened.webContents.on('render-process-gone',()=>{if(!opened.isDestroyed())opened.close();});
  opened.on('show',()=>{if(mini===opened&&!opened.isDestroyed())syncDcompFor('mini');});
  opened.on('hide',()=>{if(mini===opened)dcomp.hidePrefix('mini');});
- opened.on('move',()=>{if(mini===opened&&!opened.isDestroyed()){if(!useDcomp||!dcomp.moveWindow('mini',opened))syncDcompFor('mini');}});
+ opened.on('move',()=>{if(mini===opened&&!opened.isDestroyed())moveGlass('mini',opened);});
  opened.on('focus',()=>{if(mini===opened&&!opened.isDestroyed()){opened.moveTop();syncDcompFor('mini');}});
  opened.on('blur',()=>{if(process.env.GEMINI_PET_TEST)diagnostic('test','mini','blur');if(mini===opened&&!miniSelecting&&!visibility.active&&opened.isVisible())opened.webContents.send('pet:outside');});
  opened.on('closed',()=>{
   clearTimeout(readyTimeout);
   const parkedIndex=parkedMinis.findIndex(p=>p.window===opened);
-  if(parkedIndex>=0){parkedMinis.splice(parkedIndex,1);releaseMiniMedia(opened);return;}
+  if(parkedIndex>=0){parkedMinis.splice(parkedIndex,1);miniMedia.release(opened);return;}
   if(mini!==opened)return;
   if(process.env.GEMINI_PET_TEST)diagnostic('test','mini','closed');
   dcomp.removePrefix('mini');
-  if(!miniBusy)releaseMiniMedia(opened);
+  if(!miniBusy)miniMedia.release(opened);
   forgetMini();
-  shape();syncCardWindow();broadcast();runMiniRequest();
+  shape();cards.sync();broadcast();runMiniRequest();
  });
  broadcast();checkMiniReceipt();
 }
@@ -1144,11 +941,11 @@ function updateTrayMenu(){
   {label:'快速聊天',click:()=>openMini()},
   {label:'碎碎念…',click:()=>openCompanion()},
   {label:'只顯示控制列',type:'checkbox',checked:state.settings.mini,click:()=>{
-   state.settings.mini=!state.settings.mini;constrain();syncCardWindow();dirty('urgent');updateTrayMenu();broadcast();
+   state.settings.mini=!state.settings.mini;constrain();cards.sync();dirty('urgent');updateTrayMenu();broadcast();
   }},
   {label:state.settings.visible?'隱藏桌寵':'顯示桌寵',click:()=>{
    if(state.settings.visible){
-    companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty('urgent');win.hide();syncCardWindow();updateTrayMenu();broadcast();
+    hidePet();
    }else{
     showPet();
    }
@@ -1156,15 +953,15 @@ function updateTrayMenu(){
   {label:'設定…',click:()=>openSettings()},
   {type:'separator'},
   {label:'背景熱重啟桌寵',click:()=>{
-   void invokeHostControl('hot-restart').then(res=>{
+   void hostControl('hot-restart').then(res=>{
     if(!res?.ok)notifyTray(res?.error||'背景熱重啟失敗');
    });
   }},
   {label:'檢查並背景熱更新',click:()=>{
-   void invokeHostControl('check-update').then(async check=>{
+   void hostControl('check-update').then(async check=>{
     if(!check?.ok){notifyTray(check?.error||'無法檢查更新，請先在設定頁指定來源目錄');return;}
     if(!check.hasChanges){notifyTray(`目前已是最新版本 v${VERSION}${buildTag()}`);return;}
-    const res=await invokeHostControl('hot-update',{sourceDir:check.sourceDir});
+    const res=await hostControl('hot-update',{sourceDir:check.sourceDir});
     if(!res?.ok)notifyTray(res?.error||'背景熱更新失敗');
     else if(res.hostRestartRequired)notifyTray('桌寵已更新，部分內容會在重啟 Antigravity 後生效');
    });
@@ -1172,54 +969,6 @@ function updateTrayMenu(){
   {type:'separator'},
   {label:'結束',click:()=>app.quit()},
  ]));
-}
-function releaseMiniMedia(owner:BrowserWindow,ids?:unknown){
- const owned=miniMedia.get(owner);
- if(!owned)return;
- const released=ids===undefined?[...owned]:Array.isArray(ids)?ids.filter(id=>owned.has(id)):[];
- for(const id of released)owned.delete(id);
- if(released.length&&!quitting&&bridgeTransport)void request('context.release',{ids:released});
-}
-async function attachMiniFile(owner:BrowserWindow,kind:'file'|'folder',file:string,source?:FileTransferSource){
- const generation=bridgeGeneration;
- const reply=await request('context.attach',{kind,path:file,source});
- if(generation!==bridgeGeneration)return {code:'attachment-reconnect'};
- if(reply.status!=='confirmed')return {code:reply.code};
- if(kind==='file'&&typeof reply.value?.id==='string'){
-  if(mini!==owner||owner.isDestroyed()){
-   void request('context.release',{ids:[reply.value.id]});
-   return {code:'attachment-unavailable'};
-  }
-  miniMedia.get(owner)?.add(reply.value.id);
- }
- return {item:reply.value};
-}
-async function attachTransfer(owner:BrowserWindow,value:{source?:FileTransferSource;path?:unknown;name?:unknown;mimeType?:unknown;bytes?:unknown}){
- const {fileExtensions,fileTransfers}=capabilities();
- const source=value?.source;
- if(!source||!fileTransfers.includes(source))return {code:'file-transfer-unverified'};
- if(!fileExtensions.length)return {code:'media-type-unverified'};
- const attach=(file:string)=>{
-  if(mini!==owner||owner.isDestroyed())return {code:'attachment-unavailable'};
-  return attachMiniFile(owner,'file',file,source);
- };
- if(typeof value.path==='string')return attach(value.path);
- if(!(value.bytes instanceof Uint8Array)||!value.bytes.length||value.bytes.length>20*1024*1024)
-  return {code:'file-too-large'};
- const name=typeof value.name==='string'?path.basename(value.name):'';
- const imageExtension=value.mimeType==='image/png'?'png':value.mimeType==='image/jpeg'?'jpeg':value.mimeType==='image/webp'?'webp':'';
- const extension=path.extname(name).slice(1).toLowerCase()||imageExtension;
- if(!fileExtensions.includes(extension))return {code:'media-type-unverified'};
- const stem=path.basename(name,path.extname(name)).replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').slice(0,100);
- const scratch=await fs.promises.mkdtemp(path.join(os.tmpdir(),'agy-paste-'));
- const file=path.join(scratch,'clipboard'+(stem?'-'+stem:'')+'.'+extension);
- try{
-  await fs.promises.writeFile(file,value.bytes,{flag:'wx',mode:0o600});
-  return await attach(file);
- }finally{
-  await fs.promises.unlink(file).catch(()=>{});
-  await fs.promises.rmdir(scratch).catch(()=>{});
- }
 }
 function secure(w:BrowserWindow){w.webContents.on('did-finish-load',()=>{frames.forget(w.webContents);broadcast();});w.webContents.setWindowOpenHandler(()=>({action:'deny'}));w.webContents.on('will-navigate',e=>e.preventDefault());w.webContents.session.setPermissionRequestHandler((_,__,callback)=>callback(false));}
 function saveBounds(){const b=win.getBounds();if(b.x===state.settings.x&&b.y===state.settings.y)return;state.settings.x=b.x;state.settings.y=b.y;dirty('urgent');}
@@ -1237,7 +986,7 @@ function resizeViewport(preservePosition=true){
  const origin=boundsReady?clampOrigin(position,after,area,state.settings.mini,characterSilhouette):position;
  viewportSize={width,height};positionViewport(origin);
  if(boundsReady)saveBounds();
- shape();syncCardWindow();broadcast();
+ shape();cards.sync();broadcast();
 }
 function applyConfigure(p:any,immediate=false){
  if(!p||typeof p!=='object')throw Error('Invalid settings');
@@ -1276,7 +1025,7 @@ function applyConfigure(p:any,immediate=false){
   if(['enter','ctrl-enter'].includes(p.sendKey))state.settings.sendKey=p.sendKey;
   if(Array.isArray(p.notificationTypes))state.settings.notificationTypes=p.notificationTypes.filter((x:any)=>['waiting','error','done'].includes(x));
   if(typeof p.fontOverride==='boolean')void syncFonts();
-  constrain();syncCardWindow();if(state.settings.mini!==wasMini)updateTrayMenu();dirty('urgent');
+  constrain();cards.sync();if(state.settings.mini!==wasMini)updateTrayMenu();dirty('urgent');
  }
  broadcast();if(immediate)scheduleUiStateWrite(true);
  return {saved:true,glassTransparency,glassPreset,glassSigma:currentGlassSigma()};
@@ -1383,54 +1132,54 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
   // Electron's default floating level puts the overlay behind the Windows taskbar.
   if(isWindows)win.setAlwaysOnTop(true,'pop-up-menu');
   applyWindowIcon(win);
-  cardWin=new BrowserWindow({width:330,height:56,x:state.settings.x,y:state.settings.y,title:'Gemini 桌寵 · 浮動卡片',transparent:true,backgroundColor:'#00000000',frame:false,roundedCorners:false,alwaysOnTop:!isWindows,hasShadow:false,skipTaskbar:true,resizable:false,movable:false,show:false,focusable:false,webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
+  const cardWin=cards.win=new BrowserWindow({width:330,height:56,x:state.settings.x,y:state.settings.y,title:'Gemini 桌寵 · 浮動卡片',transparent:true,backgroundColor:'#00000000',frame:false,roundedCorners:false,alwaysOnTop:!isWindows,hasShadow:false,skipTaskbar:true,resizable:false,movable:false,show:false,focusable:false,webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
   if(isWindows)cardWin.setAlwaysOnTop(true,'pop-up-menu');
   applyWindowIcon(cardWin);
   secure(cardWin);
   cardWin.webContents.on('console-message',event=>{if(event.level==='error')console.error('CardRenderer:',event.message);});
   // Locking, capture and crashes hide the card directly, so its renderer follows the window events.
-  const sendCardVisibility=(visible:boolean)=>{if(cardWin&&!cardWin.isDestroyed()&&!cardWin.webContents.isDestroyed())cardWin.webContents.send('pet:visibility',visible);};
+  const sendCardVisibility=(visible:boolean)=>{if(!cardWin.isDestroyed()&&!cardWin.webContents.isDestroyed())cardWin.webContents.send('pet:visibility',visible);};
   cardWin.on('show',()=>{syncDcompFor('card');sendCardVisibility(true);});
   cardWin.on('hide',()=>{dcomp.hidePrefix('card');sendCardVisibility(false);});
-  cardWin.on('move',()=>{if(!cardWin||cardWin.isDestroyed())return;if(!useDcomp||!dcomp.moveWindow('card',cardWin))syncDcompFor('card');});
+  cardWin.on('move',()=>{if(!cardWin.isDestroyed())moveGlass('card',cardWin);});
   // Alt+F4 while the menu or a reply has focus. Nothing recreates this window.
   cardWin.on('close',event=>{
-   if(quitting||!cardWin)return;
+   if(quitting)return;
    event.preventDefault();
-   cardFocusRequested=false;
+   cards.focusRequested=false;
    cardWin.webContents.send('pet:outside');
    dismissContextMenu();cardWin.setFocusable(false);
   });
   cardWin.on('closed',()=>{lastGlassRects.delete('card');dcomp.removePrefix('card');});
   cardWin.on('blur',()=>{
-   if(menuOpen){
-    if(Date.now()-menuOpenedAt<320)return;
+   if(cards.menuOpen){
+    if(Date.now()-cards.menuOpenedAt<320)return;
     dismissContextMenu();
     return;
    }
-   if(cardFocusRequested&&cardWin&&!cardWin.isDestroyed()){
-    cardFocusRequested=false;
+   if(cards.focusRequested&&!cardWin.isDestroyed()){
+    cards.focusRequested=false;
     cardWin.setFocusable(false);
     cardWin.webContents.send('pet:outside');
    }
   });
   const cardCrashes:number[]=[];
   cardWin.webContents.on('render-process-gone',()=>{
-   if(quitting||!cardWin||cardWin.isDestroyed())return;
-   cardLayoutState={visible:false,width:0,height:0,radius:32,menu:false};cardFocusRequested=false;
+   if(quitting||cardWin.isDestroyed())return;
+   cards.reset();
    lastGlassRects.delete('card');dcomp.removePrefix('card');cardWin.hide();
    const delay=crashReloadDelay(cardCrashes);
    if(delay===0){cardWin.webContents.reload();return;}
    setHealth('card',false,'renderer-crashed');broadcast();
-   if(delay!==undefined)setTimeout(()=>{if(!quitting&&cardWin&&!cardWin.isDestroyed())cardWin.webContents.reload();},delay).unref();
+   if(delay!==undefined)setTimeout(()=>{if(!quitting&&!cardWin.isDestroyed())cardWin.webContents.reload();},delay).unref();
   });
   secure(win);win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});resizeViewport(false);
-  win.on('blur',()=>{endDrag();if(menuOpen&&Date.now()-menuOpenedAt>=320)dismissContextMenu();});win.on('resize',()=>{shape();syncDcompFor('win');});win.on('move',()=>{if(draggingViewport||dragOrigin)return;if(pointer.active){syncCardWindow(true);if(useDcomp&&!dcomp.moveWindow('win',win))syncDcompFor('win');return;}shape();syncCardWindow();syncDcompFor('win');sendLayout();});
-  win.on('hide',()=>{companion?.interact();clearCompanionBubble();cancelCompanionAction();cancelExternalAction('角色目前未顯示');endDrag();dismissContextMenu();dcomp.hidePrefix('win');dcomp.hidePrefix('card');syncCardWindow();refreshPointerSampling();win.webContents.send('pet:visibility',false);scheduleUiStateWrite();});
+  win.on('blur',()=>{endDrag();if(cards.menuOpen&&Date.now()-cards.menuOpenedAt>=320)dismissContextMenu();});win.on('resize',()=>{shape();syncDcompFor('win');});win.on('move',()=>{if(draggingViewport||dragOrigin)return;if(pointer.active){cards.sync(true);moveGlass('win',win);return;}shape();cards.sync();syncDcompFor('win');sendLayout();});
+  win.on('hide',()=>{companion?.interact();clearCompanionBubble();cancelCompanionAction();cancelExternalAction('角色目前未顯示');endDrag();dismissContextMenu();dcomp.hidePrefix('win');dcomp.hidePrefix('card');cards.sync();refreshPointerSampling();win.webContents.send('pet:visibility',false);scheduleUiStateWrite();});
   win.on('show',()=>{
     companion?.interact();
    if(isWindows)win.moveTop();
-   lastShape='';shape();syncCardWindow();syncDcompFor('win');win.webContents.send('pet:visibility',true);scheduleUiStateWrite();
+   lastShape='';shape();cards.sync();syncDcompFor('win');win.webContents.send('pet:visibility',true);scheduleUiStateWrite();
   });
   win.on('closed',()=>{lastGlassRects.delete('win');dcomp.removePrefix('win');refreshPointerSampling();});
   let lastRendererCrash=0;
@@ -1450,17 +1199,17 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       return;
     }
     if(!event.senderFrame||event.senderFrame!==event.sender.mainFrame)throw Error('Invalid sender');
-    const source=[win,cardWin,settingsWin,companionWin,mini].find(w=>w&&!w.isDestroyed()&&event.sender===w.webContents);
-    const allowed=source===win?overlayOperations:source===cardWin?cardOperations:source===mini?miniOperations:source===companionWin?companionOperations:settingsOperations;
+    const source=[win,cards.win,settingsWin,companionWin,mini].find(w=>w&&!w.isDestroyed()&&event.sender===w.webContents);
+    const allowed=source===win?overlayOperations:source===cards.win?cardOperations:source===mini?miniOperations:source===companionWin?companionOperations:settingsOperations;
     if(!source||op!=='snapshot'&&!allowed.has(op))throw Error('Unsupported operation');
-    if(op==='configure'&&(source===win||source===cardWin)){
+    if(op==='configure'&&(source===win||source===cards.win)){
       const keys=p&&typeof p==='object'?Object.keys(p):[];
       const valid=keys.length>0&&keys.every(k=>(k==='size'&&Number.isFinite(p.size))||((k==='compactBar'||k==='mini')&&typeof p[k]==='boolean')||(k==='glassTransparency'&&Number.isFinite(p.glassTransparency))||(k==='glassPreset'&&isGlassPresetId(p.glassPreset)));
       if(!valid)throw Error('Unsupported setting');
     }
     if(op==='foreground'){await foreground();return;}
     if(op==='snapshot'){
-     const role:FrameRole=source===win?'overlay':source===cardWin?'card':source===mini?'mini':source===companionWin?'companion':'settings';
+     const role:FrameRole=source===win?'overlay':source===cards.win?'card':source===mini?'mini':source===companionWin?'companion':'settings';
      frames.invalidate(event.sender);
      return {...frameConstants(role),...snapshot(role)};
     }
@@ -1473,36 +1222,20 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      return;
     }
     if(op==='card-layout'){
-      if(source!==cardWin)throw Error('Invalid sender');
+      if(source!==cards.win)throw Error('Invalid sender');
       if(health.card?.ok===false)setHealth('card',true,'ready');
-      const visible=p?.visible===true;
-      const width=Number.isFinite(p?.width)?Math.max(0,Math.min(600,Math.ceil(p.width))):0;
-      const height=Number.isFinite(p?.height)?Math.max(0,Math.min(800,Math.ceil(p.height))):0;
-      const radius=Number.isFinite(p?.radius)?Math.max(0,Math.min(200,Math.round(p.radius))):28;
-      cardLayoutState=visible&&width>0&&height>0?{visible:true,width,height,radius,menu:p.menu===true}:{visible:false,width:0,height:0,radius:0,menu:false};
-      if(visible&&visibility.active)auxVisibility.deferMain();
-      syncCardWindow();
+      cards.setLayout(p);
+      if(p?.visible===true&&visibility.active)auxVisibility.deferMain();
+      cards.sync();
       return {ok:true};
     }
     if(op==='card-focus'){
-      if(source!==cardWin||!cardWin||cardWin.isDestroyed())throw Error('Invalid sender');
-      const focusable=p?.focusable===true;
-      cardFocusRequested=focusable;
-      if(focusable){
-        if(!visibility.active&&cardWin.isVisible()){
-          cardWin.setFocusable(true);
-          if(isWindows)cardWin.setSkipTaskbar(true);
-          cardWin.moveTop();
-          cardWin.focus();
-        }
-      }else if(!menuOpen){
-        cardWin.setFocusable(false);
-        if(cardWin.isFocused())cardWin.blur();
-      }
+      if(source!==cards.win||!cards.win||cards.win.isDestroyed())throw Error('Invalid sender');
+      cards.requestFocus(p?.focusable===true,visibility.active);
       return {ok:true};
     }
     if(op==='inline-reply'){
-      if(source!==cardWin)throw Error('Invalid sender');
+      if(source!==cards.win)throw Error('Invalid sender');
       const rawCid=typeof p?.conversationId==='string'?p.conversationId:typeof p?.cid==='string'?p.cid:undefined;
       const cid=rawCid&&UUID.test(rawCid)?rawCid:undefined;
       const text=typeof p?.text==='string'?p.text.trim():'';
@@ -1570,7 +1303,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       return {ok:true};
     }
     if(op==='glass-rects'){
-      const prefix:'win'|'card'|'mini'|undefined=source===win?'win':source===cardWin?'card':source===mini?'mini':undefined;
+      const prefix:'win'|'card'|'mini'|undefined=source===win?'win':source===cards.win?'card':source===mini?'mini':undefined;
       if(!prefix)throw Error('Invalid sender');
       const rawRects=Array.isArray(p)?p:Array.isArray(p?.rects)?p.rects:[];
       const sigma=Number.isFinite(p?.sigma)?Math.max(0,Math.min(60,Number(p.sigma))):currentGlassSigma();
@@ -1587,7 +1320,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       return {ok:true,engine:currentGlassEngine};
     }
     if(op==='host-status'||op==='check-update'||op==='set-source-dir'||op==='hot-restart'||op==='hot-update'||op==='rollback'){
-      return invokeHostControl(op,p&&typeof p==='object'?p:undefined);
+      return hostControl(op,p&&typeof p==='object'?p:undefined);
     }
     if(op==='regions'){if(event.sender.id!==win.webContents.id||!Array.isArray(p)||p.length>300)return;requestedRects=p.filter((r:any)=>r&&[r.x,r.y,r.width,r.height].every(Number.isFinite));shape();return;}
     if(op==='character-bounds'){
@@ -1598,11 +1331,11 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         bounds.x+bounds.width>1+Number.EPSILON||bounds.y+bounds.height>1+Number.EPSILON))return;
       // A partial measurement may be replaced once its missing atlas loads.
       characterSilhouette=bounds;silhouetteComplete=p.complete!==false;
-      constrain();saveBounds();syncCardWindow();sendLayout();return;
+      constrain();saveBounds();cards.sync();sendLayout();return;
     }
-    if(op==='menu'){if((source!==win&&source!==cardWin)||miniActive()||!win.isVisible())return;endDrag();setMenuOpen(typeof p?.open==='boolean'?p.open:!menuOpen);broadcast();return;}
-    if(op==='menu-close'){if(source===win||source===cardWin)dismissContextMenu();return;}
-    if(op==='hide'){companion?.interact();endDrag();setMenuOpen(false);state.settings.visible=false;dirty('urgent');win.hide();syncCardWindow();updateTrayMenu();broadcast();return;}
+    if(op==='menu'){if((source!==win&&source!==cards.win)||miniActive()||!win.isVisible())return;endDrag();setMenuOpen(typeof p?.open==='boolean'?p.open:!cards.menuOpen);broadcast();return;}
+    if(op==='menu-close'){if(source===win||source===cards.win)dismissContextMenu();return;}
+    if(op==='hide'){hidePet();return;}
     if(op==='settings'){endDrag();setMenuOpen(false);openSettings();broadcast();return;}
     if(op==='chat'||op==='new'){openMini(p?.cid,undefined,op==='new');return;}
     if(op==='toggle-notifications'){
@@ -1615,7 +1348,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     }
     if(op==='navigate'){if(typeof p?.id!=='string')throw Error('Invalid notification');await openNoticeConversation(p.id);return;}
     if(op==='navigate-activity'){
-     if((source!==win&&source!==cardWin)||visibility.active||menuOpen||!win.isVisible()||openingActivityCid||openingNoticeId)return;
+     if((source!==win&&source!==cards.win)||visibility.active||cards.menuOpen||!win.isVisible()||openingActivityCid||openingNoticeId)return;
      const list=activityList();
      const card=list.find(c=>c.cid===p?.cid)??list[resolveActivityIndex(list)];
      if(!card||p?.cid!==card.cid)return;
@@ -1624,7 +1357,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      return;
     }
     if(op==='answer-activity'){
-     if((source!==win&&source!==cardWin)||visibility.active||menuOpen||!win.isVisible())return;
+     if((source!==win&&source!==cards.win)||visibility.active||cards.menuOpen||!win.isVisible())return;
      const question=activityList().find(c=>c.cid===p?.cid)?.question??activityCard()?.question;
      if(!question||p?.id!==question.id||p.cid!==question.cid||!question.options.some(option=>option.id===p.optionId)||answeringQuestions.has(question.cid)||openingActivityCid)return;
      answeringQuestions.add(question.cid);broadcast();
@@ -1663,7 +1396,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     }
     if(op==='mini-ready'){
       if(event.sender.id!==mini?.webContents.id||miniReady)return;
-      miniReady=true;setHealth('mini',true,'ready');showAuxiliary(mini,'mini');shape();syncCardWindow();syncDcompFor('mini');broadcast();miniOpened?.(true);miniOpened=undefined;return;
+      miniReady=true;setHealth('mini',true,'ready');showAuxiliary(mini,'mini');shape();cards.sync();syncDcompFor('mini');broadcast();miniOpened?.(true);miniOpened=undefined;return;
     }
     if(op==='mini-motion-origin'){
       if(event.sender.id!==mini?.webContents.id)return;
@@ -1689,7 +1422,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
         dcomp.hidePrefix('mini');
         mini.hide();
         mini.webContents.send('pet:visibility',false);
-        shape();syncCardWindow();broadcast();
+        shape();cards.sync();broadcast();
         // After this reply, so the renderer does not take its own hiding for the newer state.
         setImmediate(runMiniRequest);
         return {ok:true,hidden:true};
@@ -1718,11 +1451,11 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     if(op==='attach-transfer'){
       const owner=mini;
       if(!owner||event.sender.id!==owner.webContents.id||miniBusy||miniSelecting)return {code:'attachment-unavailable'};
-      return attachTransfer(owner,p);
+      return miniMedia.transfer(owner,p);
     }
     if(op==='release-media'){
       if(!mini||event.sender.id!==mini.webContents.id||!Array.isArray(p?.ids))return;
-      releaseMiniMedia(mini,p.ids);return;
+      miniMedia.release(mini,p.ids);return;
     }
     if(op==='attach'){
       if(event.sender.id!==mini?.webContents.id||!['file','folder'].includes(p?.kind))throw Error('Invalid attachment');
@@ -1743,7 +1476,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       }
       if(pick.canceled||mini!==owner||owner.isDestroyed())return null;
       if(generation!==bridgeGeneration)return {code:'attachment-reconnect'};
-      return attachMiniFile(owner,p.kind,pick.filePaths[0]);
+      return miniMedia.attach(owner,p.kind,pick.filePaths[0]);
     }
     if(op==='check-receipt'||op==='open-receipt'||op==='dismiss-receipt'){
       const receipt=miniReceipt();
@@ -1790,7 +1523,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
       }finally{
        inFlight.delete(key);
        if(mini===session)miniBusy=false;
-       else if(session)releaseMiniMedia(session);
+       else if(session)miniMedia.release(session);
        broadcast();
       }
     }
@@ -1806,7 +1539,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
     if(op==='action'){const result=scheduler.requestAction(String(p?.id));if(result.played)broadcast();return result;}
     if(op==='fonts'){await syncFonts();return;}
     if(op==='import-character'){const pick=await dialog.showOpenDialog({title:'匯入角色 manifest',properties:['openFile'],filters:[{name:'角色 manifest',extensions:['json']}]});if(!pick.canceled){const pack=importCharacter(pick.filePaths[0]);characterCatalog.set(pack.manifest.id,pack);selectCharacter(pack);dirty('urgent');broadcast();}return;}
-    if(op==='drag-start'){if(event.sender.id!==win.webContents.id||miniActive()||menuOpen||!win.isVisible()||visibility.active)return;const b=win.getBounds();if(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>b.width||p.y>b.height)throw Error('Invalid drag origin');companion?.interact();pointer.arm({x:b.x+p.x,y:b.y+p.y},b);refreshPointerSampling();if(externalAction||companionActionInstance!==undefined||bubble)broadcast();return;}
+    if(op==='drag-start'){if(event.sender.id!==win.webContents.id||miniActive()||cards.menuOpen||!win.isVisible()||visibility.active)return;const b=win.getBounds();if(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)||p.x<0||p.y<0||p.x>b.width||p.y>b.height)throw Error('Invalid drag origin');companion?.interact();pointer.arm({x:b.x+p.x,y:b.y+p.y},b);refreshPointerSampling();if(externalAction||companionActionInstance!==undefined||bubble)broadcast();return;}
     if(op==='drag-end'){
       if(event.sender.id!==win.webContents.id)return {moved:false,click:false};
       // The renderer has already released capture and may be handling the next press.
@@ -1830,7 +1563,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
   inboxPoll=setInterval(pollInbox,1500).unref();pollInbox();
   const onDisplaysChanged=()=>resizeViewport();
   screen.on('display-added',onDisplaysChanged);screen.on('display-removed',onDisplaysChanged);screen.on('display-metrics-changed',onDisplaysChanged);
-  powerMonitor.on('resume',()=>{companion?.interact();constrain();shape();syncCardWindow();broadcast();});
+  powerMonitor.on('resume',()=>{companion?.interact();constrain();shape();cards.sync();broadcast();});
   watchParent(()=>app.quit());
   nativeObserver=new NativeObserver({enabled:()=>bridgeTransport&&capabilities().activityRead,
    known:()=>{
@@ -1864,7 +1597,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      reviewDismissal(e.cid);
      changed=true;
      const notice=addedNotice(state.notices,prior);
-     if(notice){notified=true;queueSystemNotice(notice);}
+     if(notice){notified=true;systemNotices.queue(notice);}
     }
     for(const cid of requested){
      const c=state.conversations[cid];
@@ -1887,10 +1620,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    else if(event.kind==='foreground'){
     const view=foregroundView.accept(event.value);
     if(view&&acknowledgeViewed(state,view.cid,view.at)){dirty('urgent');broadcast({updateActivity:true});}
-    const confirmedAt=foregroundView.confirmedAt();
-    if(confirmedAt!==undefined){
-     for(const notice of state.notices)if(notice.at<=confirmedAt&&pendingSystemNotices.has(notice.id))showSystemNotice(notice.id);
-    }
+    systemNotices.foregroundSampled();
    }else if(event.kind==='health'){
     const v=event.value as any;
     let updateActivity=false;
@@ -1909,7 +1639,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
    if(wasConnected!==connected||wasNativeReady!==nativeBridgeReady){unknownReads.reset();nativeObserver?.reset();}
    void syncFonts();
    if(!connected){
-    if(wasConnected){bridgeGeneration++;for(const w of [mini,...parkedMinis.map(p=>p.window)])if(w)miniMedia.get(w)?.clear();}
+    if(wasConnected){bridgeGeneration++;for(const w of [mini,...parkedMinis.map(p=>p.window)])if(w)miniMedia.forget(w);}
     foregroundView.reset();questions.clear();completedTools.clear();if(markUnconfirmed(state))dirty('activity');
    }else if(!wasConnected)checkMiniReceipt();
    broadcast({updateActivity:true});
@@ -1925,7 +1655,7 @@ async function main(){app.setName('Gemini 桌寵');app.setAppUserModelId('com.ge
      if(!seen)reviewDismissal(e.cid,e.turnStarted===true);
      updateActivityDetails(e);changed=true;
      const notice=addedNotice(state.notices,prior);
-     if(notice){notified=true;queueSystemNotice(notice);}
+     if(notice){notified=true;systemNotices.queue(notice);}
     }
    }
    if(changed){expireActivity();dirty(notified?'urgent':'activity');broadcast({updateActivity:true});}
@@ -1955,10 +1685,10 @@ app.on('before-quit',()=>{
  if(quitting)return;
  quitting=true;
  cancelExternalAction('桌寵已關閉');sourceDirPrompt?.abort();
- for(const timer of [retentionTimer,pointerTimer,inboxPoll,fontTimer,staleTimer,parentTimer])clearInterval(timer);
- clearImmediate(queuedBroadcast);
- for(const timer of [actionTimer,errorTimer,captureTimer,inboxTimer,uiStateTimer,...pendingSystemNotices.values()])clearTimeout(timer);
- pendingSystemNotices.clear();clearTimeout(bubbleTimer);dcomp.dispose();companion?.dispose();inboxWatcher?.close();nativeObserver?.close();stopBridge();
+ for(const timer of [retentionTimer,inboxPoll,fontTimer,staleTimer,parentTimer])clearInterval(timer);
+ sampler.stop();clearImmediate(queuedBroadcast);
+ for(const timer of [actionTimer,errorTimer,captureTimer,inboxTimer,uiStateTimer])clearTimeout(timer);
+ systemNotices.close();clearTimeout(bubbleTimer);dcomp.dispose();companion?.dispose();inboxWatcher?.close();nativeObserver?.close();stopBridge();
  if(app.isReady())protocol.unhandle('pet-asset');
  try{store?.close();}catch(error){console.error(error);}
  if(tray)tray.destroy();
