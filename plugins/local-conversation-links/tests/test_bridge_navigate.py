@@ -151,6 +151,34 @@ class ForegroundDenied(unittest.TestCase):
         self.user.AttachThreadInput.assert_not_called()
         self.assertEqual(self.front, OTHER_WINDOW)
 
+    def test_window_is_brought_in_front_once_the_mouse_button_is_released(self):
+        self.user.GetAsyncKeyState.side_effect = lambda key: -0x8000 if self.now < .4 else 0
+        self.assertTrue(navigate.bring_forward(self.user, APP_WINDOW))
+        self.assertEqual((self.front, self.attached), (APP_WINDOW, False))
+
+    def test_another_window_chosen_while_waiting_is_left_in_front(self):
+        def key(_):
+            if self.now >= .4:
+                self.front = 3
+                return 0
+            return -0x8000
+        self.user.GetAsyncKeyState.side_effect = key
+        self.assertFalse(navigate.bring_forward(self.user, APP_WINDOW))
+        self.assertEqual(self.front, 3)
+        self.user.AttachThreadInput.assert_not_called()
+
+    def test_a_moment_without_a_foreground_window_is_waited_out(self):
+        self.user.GetForegroundWindow.side_effect = lambda: self.front if self.now >= .1 else None
+        self.assertTrue(navigate.bring_forward(self.user, APP_WINDOW))
+        self.assertEqual(self.front, APP_WINDOW)
+
+    def test_a_dialog_of_the_app_counts_as_the_app(self):
+        self.user.GetAncestor.side_effect = lambda hwnd, _: APP_WINDOW if hwnd == 7 else hwnd
+        self.front = 7
+        self.assertTrue(navigate.bring_forward(self.user, APP_WINDOW))
+        self.assertEqual(self.front, 7)
+        self.user.SetForegroundWindow.assert_not_called()
+
     def test_foreground_helper_still_restores_the_window(self):
         spec = importlib.util.spec_from_file_location('bridge_platform_foreground', SOURCE.with_name('foreground.py'))
         foreground = importlib.util.module_from_spec(spec)

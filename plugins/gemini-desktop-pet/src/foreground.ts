@@ -1,6 +1,14 @@
 import {request} from './bridge';
 import {UUID} from './core';
-export async function foreground(){const r=await request('navigation.foreground');if(r.status!=='confirmed')throw Error('尚未確認 Antigravity 已到前景（'+r.code+'）');}
+const foregroundFailures:Record<string,string>={
+ 'navigation-target-unavailable':'找不到 Antigravity 視窗，請先開啟 Antigravity',
+ 'navigation-result-unknown':'Antigravity 沒有切到最前面，請再點一次',
+ 'bridge-unavailable':'Bridge 沒有回應，暫時無法切換到 Antigravity',
+};
+export async function foreground(){
+ const r=await request('navigation.foreground');
+ if(r.status!=='confirmed')throw Error(foregroundFailures[r.code]??'無法切換到 Antigravity（'+r.code+'）');
+}
 
 // One 2.5 s sampling period plus delivery. Longer would hide notices after the user has already switched away.
 const observationLifetimeMs=3500;

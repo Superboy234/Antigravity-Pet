@@ -91,6 +91,8 @@ def window_api():
     user.ShowWindowAsync.argtypes=[ctypes.c_void_p,ctypes.c_int]
     user.SetForegroundWindow.argtypes=[ctypes.c_void_p]
     user.GetForegroundWindow.restype=ctypes.c_void_p
+    user.GetAncestor.argtypes=[ctypes.c_void_p,ctypes.c_uint]
+    user.GetAncestor.restype=ctypes.c_void_p
     user.IsIconic.argtypes=[ctypes.c_void_p]
     user.IsWindowVisible.argtypes=[ctypes.c_void_p]
     return user
@@ -107,10 +109,17 @@ def restore_window(user,hwnd):
     return False
 
 def foreground_matches(user,hwnd,confirmed):
-    return user.GetForegroundWindow()==hwnd and user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd) and confirmed() and user.GetForegroundWindow()==hwnd
+    # A dialog of the app in front of its main window is the app in front.
+    def in_front():
+        front=user.GetForegroundWindow()
+        return bool(front) and (front==hwnd or user.GetAncestor(front,3)==hwnd)  # GA_ROOTOWNER
+    return in_front() and user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd) and confirmed() and in_front()
 
 def bring_forward(user, hwnd):
-    original = user.GetForegroundWindow()
+    # Windows reports no foreground window for a moment while it changes.
+    deadline = time.monotonic() + 1
+    while not (original := user.GetForegroundWindow()) and time.monotonic() < deadline:
+        time.sleep(.02)
     if foreground_matches(user, hwnd, lambda: True):
         return True
     user.SetForegroundWindow(hwnd)
@@ -121,7 +130,7 @@ def bring_forward(user, hwnd):
 
     # The Bridge helper does not own the click delivered to the desktop pet.
     # Join the original foreground queue for the activation call only.
-    if not original or user.GetForegroundWindow() != original:
+    if not original:
         return False
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPDWORD]
     user.GetWindowThreadProcessId.restype = wintypes.DWORD
@@ -130,8 +139,14 @@ def bring_forward(user, hwnd):
     user.BringWindowToTop.argtypes = [wintypes.HWND]
     user.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user.GetAsyncKeyState.restype = ctypes.c_short
-    if any(user.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4, 16, 17, 18, 91, 92)):
-        return False
+    # The second press of a double click, or a slow release, is still down here.
+    deadline = time.monotonic() + 1
+    while any(user.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4, 16, 17, 18, 91, 92)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.02)
+    if user.GetForegroundWindow() != original:
+        return foreground_matches(user, hwnd, lambda: True)
     foreground_thread = user.GetWindowThreadProcessId(original, None)
     current_thread = ctypes.WinDLL('kernel32').GetCurrentThreadId()
     if not foreground_thread or foreground_thread == current_thread:
@@ -147,7 +162,7 @@ def bring_forward(user, hwnd):
     for _ in range(20):
         if foreground_matches(user, hwnd, lambda: True):
             return True
-        if user.GetForegroundWindow() not in (original, hwnd):
+        if user.GetForegroundWindow() not in (original, hwnd, None, 0):
             return False
         time.sleep(.05)
     return False
